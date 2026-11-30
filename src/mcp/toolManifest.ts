@@ -882,7 +882,7 @@ export const TOOLS: McpTool[] = [
       {
         name: 'reminderMinutesBeforeStart',
         type: 'number',
-        description: 'Minutes before the start that the reminder fires, a whole number from 0 to 20160. Omit for the mailbox default.',
+        description: 'Minutes before the start that the reminder fires, a whole number from 0 to 2147483647 (Graph Int32). Omit for the mailbox default.',
         required: false,
       },
       {
@@ -999,7 +999,7 @@ export const TOOLS: McpTool[] = [
       {
         name: 'reminderMinutesBeforeStart',
         type: 'number',
-        description: 'Minutes before the start that the reminder fires, a whole number from 0 to 20160.',
+        description: 'Minutes before the start that the reminder fires, a whole number from 0 to 2147483647 (Graph Int32).',
         required: false,
       },
     ],

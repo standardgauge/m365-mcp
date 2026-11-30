@@ -307,7 +307,17 @@ describe('reminder — isReminderOn and reminderMinutesBeforeStart', () => {
     expect(postBody()).toBeUndefined();
   });
 
-  it.each([-5, 1.5, 20161, '15'])('create_event refuses reminderMinutesBeforeStart=%p', async (m) => {
+  // Graph types reminderMinutesBeforeStart as Int32, so the accepted range is
+  // 0 to 2147483647: past Outlook's two-week picker, but no further than Graph.
+  it.each([1, 20160, 20161, 2147483647])('create_event accepts reminderMinutesBeforeStart=%p', async (m) => {
+    const res = await callTool('create_event', {
+      subject: 'x', start: '2026-12-01T09:00:00', end: '2026-12-01T09:30:00', reminderMinutesBeforeStart: m,
+    });
+    expect(toolResult(res).isError).toBe(false);
+    expect(postBody()?.reminderMinutesBeforeStart).toBe(m);
+  });
+
+  it.each([-1, -5, 1.5, 2147483648, Number.MAX_SAFE_INTEGER, '15'])('create_event refuses reminderMinutesBeforeStart=%p', async (m) => {
     const res = await callTool('create_event', {
       subject: 'x', start: '2026-12-01T09:00:00', end: '2026-12-01T09:30:00', reminderMinutesBeforeStart: m,
     });
@@ -332,9 +342,17 @@ describe('reminder — isReminderOn and reminderMinutesBeforeStart', () => {
     expect(Object.prototype.hasOwnProperty.call(patchBody(), 'reminderMinutesBeforeStart')).toBe(false);
   });
 
-  it('update_event refuses a bad reminderMinutesBeforeStart before patching', async () => {
-    const res = await callTool('update_event', { eventId: EVENT_ID, reminderMinutesBeforeStart: -1 });
-    expect(toolResult(res).isError).toBe(true);
+  it('update_event patches the Int32 maximum', async () => {
+    const res = await callTool('update_event', { eventId: EVENT_ID, reminderMinutesBeforeStart: 2147483647 });
+    expect(toolResult(res).isError).toBe(false);
+    expect(patchBody()).toEqual({ reminderMinutesBeforeStart: 2147483647 });
+  });
+
+  it.each([-1, 2147483648])('update_event refuses reminderMinutesBeforeStart=%p before patching', async (m) => {
+    const res = await callTool('update_event', { eventId: EVENT_ID, reminderMinutesBeforeStart: m });
+    const { isError, text } = toolResult(res);
+    expect(isError).toBe(true);
+    expect(text).toContain('0 to 2147483647');
     expect(patchBody()).toBeUndefined();
   });
 

@@ -15,8 +15,13 @@
 
 import { ToolCallError } from './toolCallError.js';
 
-/** The longest lead time Outlook offers for a reminder: two weeks, in minutes. */
-const MAX_REMINDER_MINUTES = 20160;
+/**
+ * The largest reminderMinutesBeforeStart accepted: Graph types the field as
+ * Int32, so this is the Int32 maximum. Outlook's own picker stops at two weeks
+ * (20160), but Graph stores longer lead times and a caller may want one, so
+ * the server enforces Graph's contract rather than a client's menu.
+ */
+export const MAX_REMINDER_MINUTES = 2_147_483_647;
 
 export interface EventReminderInput {
   isReminderOn?: unknown;
@@ -43,7 +48,7 @@ export function eventReminderFields(input: EventReminderInput): {
     const m = input.reminderMinutesBeforeStart;
     if (typeof m !== 'number' || !Number.isInteger(m) || m < 0 || m > MAX_REMINDER_MINUTES) {
       throw new ToolCallError(
-        `reminderMinutesBeforeStart must be a whole number of minutes from 0 to ${MAX_REMINDER_MINUTES}`,
+        `reminderMinutesBeforeStart must be a whole number of minutes from 0 to ${MAX_REMINDER_MINUTES} (Graph Int32)`,
       );
     }
     out.reminderMinutesBeforeStart = m;
