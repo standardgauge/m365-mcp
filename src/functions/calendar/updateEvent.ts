@@ -15,6 +15,7 @@ import {
 } from '../../services/outboundPolicy.js';
 import { toGraphAttendees, type GraphAttendee } from '../../services/calendarAttendees.js';
 import { ToolCallError } from '../../services/toolCallError.js';
+import { eventReminderFields } from '../../services/eventReminder.js';
 
 // Graph's free/busy status enum for an event (event.showAs). Writable on both
 // POST and PATCH; omitting it leaves the event's current status untouched.
@@ -32,6 +33,8 @@ interface UpdateEventRequest {
   attendees?: unknown[];
   isAllDay?: boolean;
   showAs?: ShowAs;
+  isReminderOn?: boolean;
+  reminderMinutesBeforeStart?: number;
 }
 
 async function updateEventHandler(
@@ -60,6 +63,13 @@ async function updateEventHandler(
       if (err instanceof ToolCallError) return { status: 400, jsonBody: { error: err.message } };
       throw err;
     }
+  }
+  let reminder: ReturnType<typeof eventReminderFields>;
+  try {
+    reminder = eventReminderFields(reqBody);
+  } catch (err: unknown) {
+    if (err instanceof ToolCallError) return { status: 400, jsonBody: { error: err.message } };
+    throw err;
   }
 
   const accessToken = await getValidAccessTokenForSession(auth.session);
@@ -96,6 +106,9 @@ async function updateEventHandler(
   // Free/busy status. Only patch it when supplied so an omitted showAs leaves
   // the event's current status untouched.
   if (reqBody.showAs !== undefined) patch.showAs = reqBody.showAs;
+  // Reminder. Each field only when supplied, so an omitted one leaves the
+  // event's current reminder untouched.
+  Object.assign(patch, reminder);
 
   const encEventId = encodeGraphId(eventId, 'eventId');
   const apiPath = calendarId

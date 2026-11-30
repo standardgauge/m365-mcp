@@ -42,7 +42,7 @@ async function getEventHandler(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const event: any = await graph
     .api(apiPath)
-    .select('id,subject,start,end,location,organizer,attendees,isAllDay,body,webLink')
+    .select('id,subject,start,end,location,organizer,attendees,isAllDay,isReminderOn,reminderMinutesBeforeStart,body,webLink')
     .get();
 
   return {
@@ -57,6 +57,8 @@ async function getEventHandler(
       // Type and response, so a caller can see whether a booked resource accepted.
       attendees: (event.attendees ?? []).map(shapeAttendee),
       isAllDay: event.isAllDay ?? false,
+      isReminderOn: event.isReminderOn ?? null,
+      reminderMinutesBeforeStart: event.reminderMinutesBeforeStart ?? null,
       body: event.body,
       webLink: event.webLink,
     },

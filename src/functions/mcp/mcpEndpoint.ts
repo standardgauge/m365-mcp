@@ -34,6 +34,7 @@ import { resolveMaxResults, toEnvelope, graphCollectionHasMore } from '../../ser
 import { normalizeGraphDateTime, resolveWindow } from '../../services/calendarWindow.js';
 import { resolveMailboxTimeZone } from '../../services/mailboxTimeZone.js';
 import { ATTENDEE_ITEM_SCHEMA, ATTENDEES_DESCRIPTION, toGraphAttendees, shapeAttendee } from '../../services/calendarAttendees.js';
+import { eventReminderFields } from '../../services/eventReminder.js';
 import { withSecurity } from '../../services/securityHeaders.js';
 import { withRateLimit } from '../../services/rateLimit.js';
 import { resolveAuthUrlBase } from '../../services/frontendUrl.js';
@@ -1736,7 +1737,7 @@ const tools: ToolDef[] = [
   },
   {
     name: 'get_event',
-    description: 'Fetch full details of a single calendar event (body, location, and each attendee with its type and response status)',
+    description: 'Fetch full details of a single calendar event (body, location, reminder settings, and each attendee with its type and response status)',
     inputSchema: {
       type: 'object',
       properties: { eventId: prop('string', 'Event ID'), calendarId: prop('string', 'Calendar ID (default: default calendar)') },
@@ -1753,14 +1754,17 @@ const tools: ToolDef[] = [
         ? `/me/calendars/${encodeGraphId(args.calendarId, 'calendarId')}/events/${encEventId}`
         : `/me/events/${encEventId}`;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const e: any = await graph.api(apiPath).select('id,subject,start,end,location,organizer,attendees,isAllDay,body,webLink').get();
+      const e: any = await graph.api(apiPath).select('id,subject,start,end,location,organizer,attendees,isAllDay,isReminderOn,reminderMinutesBeforeStart,body,webLink').get();
       return {
         id: e.id, subject: e.subject, start: e.start, end: e.end,
         location: e.location?.displayName ?? null,
         organizer: e.organizer?.emailAddress?.address ?? null,
         // Type and response, so a caller can see whether a booked resource accepted.
         attendees: (e.attendees ?? []).map(shapeAttendee),
-        isAllDay: e.isAllDay ?? false, body: e.body, webLink: e.webLink,
+        isAllDay: e.isAllDay ?? false,
+        isReminderOn: e.isReminderOn ?? null,
+        reminderMinutesBeforeStart: e.reminderMinutesBeforeStart ?? null,
+        body: e.body, webLink: e.webLink,
       };
     },
   },
@@ -1773,7 +1777,7 @@ const tools: ToolDef[] = [
       'the response then includes onlineMeetingUrl (the Teams "Join" URL) so you never have to ask "what\'s the link?".',
     inputSchema: {
       type: 'object',
-      properties: { subject: prop('string', 'Title'), start: prop('string', 'Start (ISO)'), end: prop('string', 'End (ISO)'), timeZone: prop('string', 'IANA or Windows time zone for start/end (default: the mailbox\u2019s configured time zone)'), location: prop('string', 'Location'), body: prop('string', 'Description'), bodyType: prop('string', 'text or html'), attendees: { type: 'array', items: ATTENDEE_ITEM_SCHEMA, description: ATTENDEES_DESCRIPTION }, isAllDay: prop('boolean', 'All-day'), showAs: prop('string', 'Free/busy status shown to others (default: Graph decides \u2014 busy for timed, free for all-day)', { enum: ['free', 'tentative', 'busy', 'oof', 'workingElsewhere', 'unknown'] }), isOnlineMeeting: prop('boolean', 'Set true to attach a Teams online meeting (returns onlineMeetingUrl)'), onlineMeetingProvider: prop('string', 'Online meeting provider (default: teamsForBusiness)', { enum: ['teamsForBusiness', 'skypeForBusiness', 'skypeForConsumer'] }), calendarId: prop('string', 'Calendar ID') },
+      properties: { subject: prop('string', 'Title'), start: prop('string', 'Start (ISO)'), end: prop('string', 'End (ISO)'), timeZone: prop('string', 'IANA or Windows time zone for start/end (default: the mailbox\u2019s configured time zone)'), location: prop('string', 'Location'), body: prop('string', 'Description'), bodyType: prop('string', 'text or html'), attendees: { type: 'array', items: ATTENDEE_ITEM_SCHEMA, description: ATTENDEES_DESCRIPTION }, isAllDay: prop('boolean', 'All-day'), showAs: prop('string', 'Free/busy status shown to others (default: Graph decides \u2014 busy for timed, free for all-day)', { enum: ['free', 'tentative', 'busy', 'oof', 'workingElsewhere', 'unknown'] }), isReminderOn: prop('boolean', 'Set false to create the event with no reminder (default: the mailbox default reminder)'), reminderMinutesBeforeStart: prop('number', 'Minutes before start the reminder fires, 0 to 2147483647 (default: the mailbox default)'), isOnlineMeeting: prop('boolean', 'Set true to attach a Teams online meeting (returns onlineMeetingUrl)'), onlineMeetingProvider: prop('string', 'Online meeting provider (default: teamsForBusiness)', { enum: ['teamsForBusiness', 'skypeForBusiness', 'skypeForConsumer'] }), calendarId: prop('string', 'Calendar ID') },
       required: ['subject', 'start', 'end'],
     },
     handler: async (args, session) => {
@@ -1792,6 +1796,8 @@ const tools: ToolDef[] = [
       if (args.attendees) event.attendees = toGraphAttendees(args.attendees);
       // Free/busy status. Only set it when supplied so an omitted showAs leaves Graph's default.
       if (args.showAs) event.showAs = args.showAs;
+      // Reminder. Each field only when supplied, so an omitted one leaves the mailbox default.
+      Object.assign(event, eventReminderFields(args));
       // Attach a Teams (or Skype) online meeting so the invite carries a join URL.
       if (args.isOnlineMeeting) {
         event.isOnlineMeeting = true;
@@ -1819,7 +1825,7 @@ const tools: ToolDef[] = [
     description: 'Update an existing calendar event',
     inputSchema: {
       type: 'object',
-      properties: { eventId: prop('string', 'Event ID'), subject: prop('string', 'New subject'), start: prop('string', 'New start'), end: prop('string', 'New end'), timeZone: prop('string', 'IANA or Windows time zone for start/end (default: the mailbox\u2019s configured time zone)'), location: prop('string', 'Location'), body: prop('string', 'Description'), bodyType: prop('string', 'text or html'), attendees: { type: 'array', items: ATTENDEE_ITEM_SCHEMA, description: ATTENDEES_DESCRIPTION }, isAllDay: prop('boolean', 'All-day'), showAs: prop('string', 'Free/busy status shown to others', { enum: ['free', 'tentative', 'busy', 'oof', 'workingElsewhere', 'unknown'] }), calendarId: prop('string', 'Calendar ID') },
+      properties: { eventId: prop('string', 'Event ID'), subject: prop('string', 'New subject'), start: prop('string', 'New start'), end: prop('string', 'New end'), timeZone: prop('string', 'IANA or Windows time zone for start/end (default: the mailbox\u2019s configured time zone)'), location: prop('string', 'Location'), body: prop('string', 'Description'), bodyType: prop('string', 'text or html'), attendees: { type: 'array', items: ATTENDEE_ITEM_SCHEMA, description: ATTENDEES_DESCRIPTION }, isAllDay: prop('boolean', 'All-day'), showAs: prop('string', 'Free/busy status shown to others', { enum: ['free', 'tentative', 'busy', 'oof', 'workingElsewhere', 'unknown'] }), isReminderOn: prop('boolean', 'Turn the reminder on or off'), reminderMinutesBeforeStart: prop('number', 'Minutes before start the reminder fires, 0 to 2147483647'), calendarId: prop('string', 'Calendar ID') },
       required: ['eventId'],
     },
     handler: async (args, session) => {
@@ -1845,6 +1851,8 @@ const tools: ToolDef[] = [
       if (args.attendees !== undefined) patch.attendees = toGraphAttendees(args.attendees);
       // Free/busy status. Only patch it when supplied so an omitted showAs leaves the current status untouched.
       if (args.showAs !== undefined) patch.showAs = args.showAs;
+      // Reminder. Each field only when supplied, so an omitted one leaves the current reminder untouched.
+      Object.assign(patch, eventReminderFields(args));
       const encUpdEventId = encodeGraphId(args.eventId, 'eventId');
       const apiPath = args.calendarId
         ? `/me/calendars/${encodeGraphId(args.calendarId, 'calendarId')}/events/${encUpdEventId}`

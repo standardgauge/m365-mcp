@@ -781,6 +781,7 @@ export const TOOLS: McpTool[] = [
     description:
       'Fetch full details of a specific calendar event including body, location, and each attendee with its ' +
       'type (required, optional, resource) and response status, so you can see whether a booked resource accepted. ' +
+      'It also returns the reminder settings (isReminderOn, reminderMinutesBeforeStart). ' +
       'Access is blocked if the calendar is on the deny list (by ID or name).',
     parameters: [
       {
@@ -871,6 +872,18 @@ export const TOOLS: McpTool[] = [
           'Free/busy status shown to others. Omit to let Graph default it (busy for timed events, free for all-day).',
         required: false,
         enum: ['free', 'tentative', 'busy', 'oof', 'workingElsewhere', 'unknown'],
+      },
+      {
+        name: 'isReminderOn',
+        type: 'boolean',
+        description: 'Set to false to create the event with no reminder. Omit to get the mailbox default reminder.',
+        required: false,
+      },
+      {
+        name: 'reminderMinutesBeforeStart',
+        type: 'number',
+        description: 'Minutes before the start that the reminder fires, a whole number from 0 to 2147483647 (Graph Int32). Omit for the mailbox default.',
+        required: false,
       },
       {
         name: 'isOnlineMeeting',
@@ -976,6 +989,18 @@ export const TOOLS: McpTool[] = [
         description: 'Free/busy status shown to others.',
         required: false,
         enum: ['free', 'tentative', 'busy', 'oof', 'workingElsewhere', 'unknown'],
+      },
+      {
+        name: 'isReminderOn',
+        type: 'boolean',
+        description: 'Turn the reminder on or off.',
+        required: false,
+      },
+      {
+        name: 'reminderMinutesBeforeStart',
+        type: 'number',
+        description: 'Minutes before the start that the reminder fires, a whole number from 0 to 2147483647 (Graph Int32).',
+        required: false,
       },
     ],
     endpoint: '/api/calendar/events/{eventId}',

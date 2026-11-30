@@ -70,6 +70,8 @@ function graphRespond(path: string, verb: string): unknown {
     organizer: { emailAddress: { address: 'me@x.com' } },
     attendees: eventAttendees,
     isAllDay: false,
+    isReminderOn: false,
+    reminderMinutesBeforeStart: 15,
     body: { contentType: 'text', content: '' },
     webLink: 'https://outlook.office365.com/owa/?itemid=ev',
   };
@@ -265,6 +267,100 @@ describe('showAs — free/busy status', () => {
     const patch = graphCalls.find((c) => c.verb === 'patch');
     expect(patch).toBeDefined();
     expect(Object.prototype.hasOwnProperty.call(patch!.body, 'showAs')).toBe(false);
+  });
+});
+
+describe('reminder — isReminderOn and reminderMinutesBeforeStart', () => {
+  const postBody = () => graphCalls.find((c) => c.verb === 'post' && c.path === '/me/events')?.body as Record<string, unknown> | undefined;
+  const patchBody = () => graphCalls.find((c) => c.verb === 'patch')?.body as Record<string, unknown> | undefined;
+
+  it('create_event passes isReminderOn=false through to the POST body', async () => {
+    const res = await callTool('create_event', {
+      subject: 'roll-up hold', start: '2026-12-01T09:00:00', end: '2026-12-01T09:30:00', isReminderOn: false,
+    });
+    expect(toolResult(res).isError).toBe(false);
+    expect(postBody()?.isReminderOn).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(postBody(), 'reminderMinutesBeforeStart')).toBe(false);
+  });
+
+  it('create_event passes reminderMinutesBeforeStart through, including 0', async () => {
+    await callTool('create_event', {
+      subject: 'x', start: '2026-12-01T09:00:00', end: '2026-12-01T09:30:00', isReminderOn: true, reminderMinutesBeforeStart: 0,
+    });
+    expect(postBody()?.isReminderOn).toBe(true);
+    expect(postBody()?.reminderMinutesBeforeStart).toBe(0);
+  });
+
+  it('create_event omits both fields when not supplied (mailbox default preserved)', async () => {
+    await callTool('create_event', { subject: 'x', start: '2026-12-01T09:00:00', end: '2026-12-01T09:30:00' });
+    expect(Object.prototype.hasOwnProperty.call(postBody(), 'isReminderOn')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(postBody(), 'reminderMinutesBeforeStart')).toBe(false);
+  });
+
+  it('create_event refuses a string isReminderOn before writing anything', async () => {
+    const res = await callTool('create_event', {
+      subject: 'x', start: '2026-12-01T09:00:00', end: '2026-12-01T09:30:00', isReminderOn: 'false',
+    });
+    const { isError, text } = toolResult(res);
+    expect(isError).toBe(true);
+    expect(text).toContain('isReminderOn must be true or false');
+    expect(postBody()).toBeUndefined();
+  });
+
+  // Graph types reminderMinutesBeforeStart as Int32, so the accepted range is
+  // 0 to 2147483647: past Outlook's two-week picker, but no further than Graph.
+  it.each([1, 20160, 20161, 2147483647])('create_event accepts reminderMinutesBeforeStart=%p', async (m) => {
+    const res = await callTool('create_event', {
+      subject: 'x', start: '2026-12-01T09:00:00', end: '2026-12-01T09:30:00', reminderMinutesBeforeStart: m,
+    });
+    expect(toolResult(res).isError).toBe(false);
+    expect(postBody()?.reminderMinutesBeforeStart).toBe(m);
+  });
+
+  it.each([-1, -5, 1.5, 2147483648, Number.MAX_SAFE_INTEGER, '15'])('create_event refuses reminderMinutesBeforeStart=%p', async (m) => {
+    const res = await callTool('create_event', {
+      subject: 'x', start: '2026-12-01T09:00:00', end: '2026-12-01T09:30:00', reminderMinutesBeforeStart: m,
+    });
+    expect(toolResult(res).isError).toBe(true);
+    expect(postBody()).toBeUndefined();
+  });
+
+  it('update_event patches the reminder off, and only that, when that is all it was given', async () => {
+    const res = await callTool('update_event', { eventId: EVENT_ID, isReminderOn: false });
+    expect(toolResult(res).isError).toBe(false);
+    expect(patchBody()).toEqual({ isReminderOn: false });
+  });
+
+  it('update_event patches reminderMinutesBeforeStart when supplied', async () => {
+    await callTool('update_event', { eventId: EVENT_ID, reminderMinutesBeforeStart: 30 });
+    expect(patchBody()).toEqual({ reminderMinutesBeforeStart: 30 });
+  });
+
+  it('update_event omits both fields from the patch when not supplied', async () => {
+    await callTool('update_event', { eventId: EVENT_ID, subject: 'renamed' });
+    expect(Object.prototype.hasOwnProperty.call(patchBody(), 'isReminderOn')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(patchBody(), 'reminderMinutesBeforeStart')).toBe(false);
+  });
+
+  it('update_event patches the Int32 maximum', async () => {
+    const res = await callTool('update_event', { eventId: EVENT_ID, reminderMinutesBeforeStart: 2147483647 });
+    expect(toolResult(res).isError).toBe(false);
+    expect(patchBody()).toEqual({ reminderMinutesBeforeStart: 2147483647 });
+  });
+
+  it.each([-1, 2147483648])('update_event refuses reminderMinutesBeforeStart=%p before patching', async (m) => {
+    const res = await callTool('update_event', { eventId: EVENT_ID, reminderMinutesBeforeStart: m });
+    const { isError, text } = toolResult(res);
+    expect(isError).toBe(true);
+    expect(text).toContain('0 to 2147483647');
+    expect(patchBody()).toBeUndefined();
+  });
+
+  it('get_event returns the reminder settings', async () => {
+    const { parsed, isError } = toolResult(await callTool('get_event', { eventId: EVENT_ID }));
+    expect(isError).toBe(false);
+    expect(parsed!.isReminderOn).toBe(false);
+    expect(parsed!.reminderMinutesBeforeStart).toBe(15);
   });
 });
 

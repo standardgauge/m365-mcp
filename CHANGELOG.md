@@ -25,5 +25,12 @@ forward on its image alone.
 - [docs/deployment-pattern.md](docs/deployment-pattern.md): the options for
   running an instance that stays current with this repository without a fork
   that drifts.
+- `create_event` and `update_event` take `isReminderOn` and
+  `reminderMinutesBeforeStart`, so an event can be written with its reminder
+  off or at a chosen lead time instead of always getting the mailbox default.
+  The lead time accepts any whole number from 0 to 2147483647, Graph's Int32
+  range, not only the two weeks Outlook's picker offers.
+  `get_event` returns both. The REST routes under `/api/calendar/events` accept
+  and return the same fields.
 
 [Unreleased]: https://github.com/standardgauge/m365-mcp/commits/main
