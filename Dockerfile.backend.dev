@@ -24,7 +24,7 @@ RUN npm run build
 # ── Stage 2: runtime ───────────────────────────────────────────────────────────
 # azure-functions/node images are amd64-only; runs under Rosetta on Apple Silicon.
 # Same host build as the production Dockerfile; bump the two together.
-FROM --platform=linux/amd64 mcr.microsoft.com/azure-functions/node:4.1055.300-8-node22@sha256:b214e061940bea8221e7146c8d279f71c04ad5afb4666d2e12989e1dab326204
+FROM --platform=linux/amd64 mcr.microsoft.com/azure-functions/node:4.1056.250-0-node22@sha256:6d2c616af2b4d84874fb12ad77e519ec16b07da6a98aad993c40cf57d107496c
 
 ENV AzureWebJobsScriptRoot=/home/site/wwwroot \
     AzureFunctionsJobHost__Logging__Console__IsEnabled=true \
