@@ -16,6 +16,7 @@ import {
 } from '../../services/outboundPolicy.js';
 import { toGraphAttendees, type GraphAttendee } from '../../services/calendarAttendees.js';
 import { ToolCallError } from '../../services/toolCallError.js';
+import { eventReminderFields } from '../../services/eventReminder.js';
 
 // Graph's free/busy status enum for an event (event.showAs). Writable on both
 // POST and PATCH; omitting it leaves Graph's own default (busy for timed
@@ -34,6 +35,8 @@ interface EventRequest {
   attendees?: unknown[];
   isAllDay?: boolean;
   showAs?: ShowAs;
+  isReminderOn?: boolean;
+  reminderMinutesBeforeStart?: number;
   calendarId?: string;
 }
 
@@ -59,6 +62,13 @@ async function createEventHandler(
       if (err instanceof ToolCallError) return { status: 400, jsonBody: { error: err.message } };
       throw err;
     }
+  }
+  let reminder: ReturnType<typeof eventReminderFields>;
+  try {
+    reminder = eventReminderFields(body);
+  } catch (err: unknown) {
+    if (err instanceof ToolCallError) return { status: 400, jsonBody: { error: err.message } };
+    throw err;
   }
 
   const accessToken = await getValidAccessTokenForSession(auth.session);
@@ -100,6 +110,9 @@ async function createEventHandler(
   if (body.showAs) {
     event.showAs = body.showAs;
   }
+  // Reminder. Each field only when supplied, so an omitted one leaves the
+  // mailbox default.
+  Object.assign(event, reminder);
 
   const apiPath = body.calendarId
     ? `/me/calendars/${encodeGraphId(body.calendarId, 'calendarId')}/events`
