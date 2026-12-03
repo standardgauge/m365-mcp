@@ -31,4 +31,12 @@ forward on its image alone.
   `get_event` returns both. The REST routes under `/api/calendar/events` accept
   and return the same fields.
 
+### Security
+
+- Cleared the open npm advisories: `cross-spawn` 7.1.2, `hono` 4.13.23,
+  `@hono/node-server` 2.1.11 and `fast-xml-parser` 5.12.1 in the lockfile, and
+  overrides that lift `glob` to 14.0.7, `minimatch` to 11.0.10 and
+  `@opentelemetry/instrumentation-http` to 0.223.2 past ranges their parents
+  pin. `npm audit` reports nothing.
+
 [Unreleased]: https://github.com/standardgauge/m365-mcp/commits/main
