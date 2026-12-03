@@ -303,7 +303,7 @@ curl -fsSL https://<your-host>/install.sh | bash        # macOS
 iwr -useb https://<your-host>/install.ps1 | iex         # Windows
 ```
 
-Claude Desktop users can install the extension from `https://<your-host>/install` instead.
+Claude Desktop users can install the extension from `https://<your-host>/install` instead. Claude Cowork sessions use that extension too; [docs/claude-cowork.md](docs/claude-cowork.md) covers the install and the instructions block that makes this server the source of truth.
 
 The shim (`src/install/m365-mcp-shim.js`, served at `/install/m365-mcp-shim.js`) is the stdio process the MCP client launches. It forwards JSON-RPC to `/api/mcp` with your session token, and needs only Node.js 18 or later. It also lets `create_draft` and `send_mail` attachments, and `write_onedrive_file`, name a local file by path instead of carrying base64, so the file never passes through the model's context. Local reads are limited to `~/Downloads`, `~/Documents` and the OneDrive sync folders, refuse hidden files, and cap at 10 MB. Set `M365_MCP_ATTACH_ROOTS` in the entry's `env` to change the folders.
 

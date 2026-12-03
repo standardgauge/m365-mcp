@@ -22,6 +22,9 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   cannot list equipment
 - [SharePoint search access controls](sharepoint-search-access-controls.md) —
   how deny lists and the site allow-list apply to both search surfaces
+- [Using this server from Claude Cowork](claude-cowork.md) — installing the
+  desktop extension for Cowork sessions, checking the connection, and the
+  instructions block that makes this server the source of truth
 - [Agent API keys](agent-api-keys.md) — a narrower credential a user mints for
   an app or agent, bound to their own session; policy, lifecycle, routes
 - [SharePoint MCP server spec](sharepoint-mcp-server-spec.md) — the SharePoint

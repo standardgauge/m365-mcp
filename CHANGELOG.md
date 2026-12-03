@@ -22,6 +22,10 @@ forward on its image alone.
   ([docs/releasing.md](docs/releasing.md)).
 - Issue forms for bug reports, feature or control requests, and deployment
   questions.
+- [docs/claude-cowork.md](docs/claude-cowork.md): connecting Claude Cowork
+  through the desktop extension, why a session cannot install it and a
+  claude.ai custom connector does not work, and a CLAUDE.md block that makes
+  this server the source of truth.
 - [docs/deployment-pattern.md](docs/deployment-pattern.md): the options for
   running an instance that stays current with this repository without a fork
   that drifts.
