@@ -37,12 +37,20 @@ Two other routes do not work here either:
 
 1. Open `https://mcp.contoso.com/install` in your browser and download the
    extension file (it ends in `.mcpb`).
-2. In Claude Desktop, open **Settings > Desktop App > Extensions**, choose
-   **Install from file**, and pick the downloaded file.
-3. Quit Claude Desktop completely and open it again.
-4. Start a **new** Cowork session. A session that was already open does not see
+2. In Claude Desktop, open **Settings > Desktop app** and select **Manage**
+   next to Extensions. In the older Settings layout, open **Settings >
+   Extensions** instead.
+3. Click **Advanced settings**, find the **Extension Developer** section, click
+   **Install Extension…**, pick the downloaded file and follow the prompts.
+   On a Claude Team or Enterprise plan, the organization's owners control
+   which extensions members can use. If the button is missing or the install
+   is refused, ask an owner to upload this extension for your team.
+   Anthropic's current steps are in [Getting started with local MCP servers on
+   Claude Desktop](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop).
+4. Quit Claude Desktop completely and open it again.
+5. Start a **new** Cowork session. A session that was already open does not see
    an extension installed after it started.
-5. The first time a tool is called, a browser window opens with a confirmation
+6. The first time a tool is called, a browser window opens with a confirmation
    code. Sign in with your work account in this tenant, enter the code when
    asked, and close the window.
 
