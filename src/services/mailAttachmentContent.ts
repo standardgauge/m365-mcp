@@ -17,6 +17,7 @@
  */
 
 import type { Client } from '@microsoft/microsoft-graph-client';
+import { chunksUntil, untilAborted, withSignal } from './deadline.js';
 
 type GraphLike = Pick<Client, 'api'>;
 
@@ -74,8 +75,7 @@ async function readStream(stream: AsyncIterable<unknown>, limit: number, signal?
   const chunks: Buffer[] = [];
   let total = 0;
   // Throwing out of for-await calls the iterator's return(), which destroys the stream.
-  for await (const chunk of stream) {
-    signal?.throwIfAborted();
+  for await (const chunk of chunksUntil(stream, signal)) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
     total += buf.length;
     if (total > limit) throw new AttachmentTooLargeError(limit);
@@ -103,8 +103,7 @@ export interface MailAttachmentBytes {
  */
 export async function readMailAttachmentBytes(graph: GraphLike, attachmentPath: string, limit = Infinity, signal?: AbortSignal): Promise<MailAttachmentBytes> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const att: any = await graph.api(attachmentPath).get();
-  signal?.throwIfAborted();
+  const att: any = await untilAborted(withSignal(graph.api(attachmentPath), signal).get() as Promise<unknown>, signal);
   const attachmentType = kindOf(att['@odata.type']);
   const meta = { id: att.id, name: att.name, size: att.size, attachmentType };
 
@@ -113,7 +112,9 @@ export async function readMailAttachmentBytes(graph: GraphLike, attachmentPath: 
   }
   if (attachmentType === 'item') {
     // An attached Outlook item has no contentBytes; its raw MIME is served at /$value.
-    const bytes = await readStream(await graph.api(`${attachmentPath}/$value`).getStream(), limit, signal);
+    const valueRequest = withSignal(graph.api(`${attachmentPath}/$value`), signal);
+    const stream = (await untilAborted(valueRequest.getStream() as Promise<unknown>, signal)) as AsyncIterable<unknown>;
+    const bytes = await readStream(stream, limit, signal);
     return { meta, contentType: att.contentType ?? 'message/rfc822', bytes };
   }
   const bytes = Buffer.from(att.contentBytes ?? '', 'base64');

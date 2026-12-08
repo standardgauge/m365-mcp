@@ -44,6 +44,32 @@ let inFlight = 0;
 let maxInFlight = 0;
 /** Delay before each streamed chunk, to make a download slow. */
 let streamDelayMs = 0;
+/** Paths whose request never answers: the call's promise never settles. `<path>?labels` is a message's label read. */
+let hangingRequests = new Set<string>();
+/** Drive item ids whose content stream opens and then never yields a chunk. */
+let stalledStreams = new Set<string>();
+/** How many stalled streams were closed after the deadline released the caller. */
+let stalledStreamsClosed = 0;
+/** Paths whose request had an abort signal attached through `.options({ signal })`. */
+const signalledPaths = new Set<string>();
+
+const never = <T>(): Promise<T> => new Promise<T>(() => undefined);
+
+/** A stream that opens and then never yields, counting when the caller closes it. */
+function stalledStream(): AsyncIterable<Buffer> & { destroy: () => void } {
+  let closed = false;
+  const close = () => {
+    if (!closed) stalledStreamsClosed++;
+    closed = true;
+  };
+  return {
+    destroy: close,
+    [Symbol.asyncIterator]: () => ({
+      next: () => never<IteratorResult<Buffer>>(),
+      return: async () => { close(); return { done: true, value: undefined }; },
+    }),
+  };
+}
 
 /** Stream `buf` as one chunk after a pause, counting the download while it is open. */
 async function* slowChunks(buf: Buffer): AsyncGenerator<Buffer> {
@@ -88,8 +114,13 @@ function graphApi(path: string) {
     top: () => chain,
     filter: () => chain,
     header: () => chain,
+    options: (o: { signal?: AbortSignal }) => {
+      if (o.signal) signalledPaths.add(path);
+      return chain;
+    },
     post: async () => {
       graphCalls.push(`POST ${path}`);
+      if (hangingRequests.has(path)) return never();
       const m = /\/items\/([^/]+)\/extractSensitivityLabels$/.exec(path);
       if (m && driveLabelFailures.has(m[1])) throw new Error('label read failed');
       if (m) return { value: { labels: (driveLabels[m[1]] ?? []).map((sensitivityLabelId) => ({ sensitivityLabelId })) } };
@@ -97,6 +128,8 @@ function graphApi(path: string) {
     },
     get: async () => {
       graphCalls.push(`GET ${path}`);
+      // `<path>?labels` stalls only the label read of a message or event, not its plain fetch.
+      if (hangingRequests.has(expanded ? `${path}?labels` : path)) return never();
       if (path.endsWith('/root/children')) return { value: DRIVE_CHILDREN };
       const driveItem = /\/drive\/items\/([^/]+)$/.exec(path);
       if (driveItem) return DRIVE_CHILDREN.find((c) => c.id === driveItem[1]);
@@ -123,9 +156,11 @@ function graphApi(path: string) {
     },
     getStream: async () => {
       graphCalls.push(`STREAM ${path}`);
+      if (hangingRequests.has(path)) return never();
       const drive = /\/items\/([^/]+)\/content$/.exec(path);
       if (drive) {
         if (driveDownloadFailures.has(drive[1])) throw new Error('download failed');
+        if (stalledStreams.has(drive[1])) return stalledStream();
         return Readable.from(slowChunks(driveBytes[drive[1]] ?? unlabelledDocx()));
       }
       const att = /\/attachments\/([^/]+)\/\$value$/.exec(path);
@@ -230,6 +265,10 @@ beforeEach(() => {
   inFlight = 0;
   maxInFlight = 0;
   streamDelayMs = 0;
+  hangingRequests = new Set();
+  stalledStreams = new Set();
+  stalledStreamsClosed = 0;
+  signalledPaths.clear();
   DRIVE_CHILDREN = BASE_DRIVE_CHILDREN;
   ATTACHMENTS = BASE_ATTACHMENTS;
   delete process.env.LABEL_LISTING_MAX_FILE_BYTES;
@@ -375,6 +414,53 @@ describe('drive folder listings', () => {
       expect(graphCalls.filter((c) => c.startsWith('STREAM')).length).toBeLessThan(5);
       expect(deniedRows().some((row) => /ran out of time/.test(String(row.reason)))).toBe(true);
     });
+
+    // The deadline has to release the listing when Graph stops answering, not only
+    // when a chunk arrives late: these requests and streams never settle at all.
+    describe('the deadline holds when Graph never answers', () => {
+      beforeEach(() => {
+        driveLabels = {};
+        process.env.LABEL_LISTING_DEADLINE_MS = '50';
+      });
+
+      it('a content request that never returns a stream: the file is dropped on time and the request carried the signal', async () => {
+        hangingRequests = new Set(['/me/drive/items/d1/content']);
+        const started = Date.now();
+        const r = await callTool('list_onedrive', {});
+        expect(Date.now() - started).toBeLessThan(2000);
+        const parsed = JSON.parse(r.text) as { items: Array<{ id: string }> };
+        // d2 comes after the stall and is dropped as out of time without a request.
+        expect(ids(parsed.items)).toEqual(['f1', 'd3']);
+        expect(signalledPaths).toContain('/me/drive/items/d1/content');
+        expect(graphCalls).not.toContain('STREAM /me/drive/items/d2/content');
+        const d1 = deniedRows().find((row) => row.resource === '/me/drive/items/d1');
+        expect(d1?.reason).toMatch(/ran out of time/);
+      });
+
+      it('a stream that opens and never yields a chunk: the file is dropped on time and the stream is closed', async () => {
+        stalledStreams = new Set(['d1']);
+        const started = Date.now();
+        const r = await callTool('list_onedrive', {});
+        expect(Date.now() - started).toBeLessThan(2000);
+        const parsed = JSON.parse(r.text) as { items: Array<{ id: string }> };
+        expect(ids(parsed.items)).toEqual(['f1', 'd3']);
+        expect(stalledStreamsClosed).toBe(1);
+        expect(deniedRows().find((row) => row.resource === '/me/drive/items/d1')?.reason).toMatch(/ran out of time/);
+      });
+
+      it('a label probe that never answers is inside the deadline too', async () => {
+        hangingRequests = new Set(['/me/drive/items/d1/extractSensitivityLabels']);
+        const started = Date.now();
+        const r = await callTool('list_onedrive', {});
+        expect(Date.now() - started).toBeLessThan(2000);
+        const parsed = JSON.parse(r.text) as { items: Array<{ id: string }> };
+        // d1's probe stalls and d2 waits on the budget behind it; neither is downloaded.
+        expect(ids(parsed.items)).toEqual(['f1', 'd3']);
+        expect(signalledPaths).toContain('/me/drive/items/d1/extractSensitivityLabels');
+        expect(graphCalls.filter((c) => c.startsWith('STREAM'))).toHaveLength(0);
+        expect(deniedRows().find((row) => row.resource === '/me/drive/items/d1')?.reason).toMatch(/ran out of time/);
+      });
+    });
   });
 
   it('MCP list_folders with includeFiles drops a blocked SharePoint file', async () => {
@@ -492,6 +578,45 @@ describe('attachment lists', () => {
     expect(maxInFlight).toBeLessThanOrEqual(1);
     const a3 = deniedRows().find((row) => row.resource === '/me/messages/m1/attachments/a3');
     expect(a3?.reason).toMatch(/over the size limit for reading its label in a listing/);
+  });
+
+  describe('the deadline holds when Graph never answers', () => {
+    beforeEach(() => {
+      process.env.LABEL_LISTING_DEADLINE_MS = '50';
+    });
+
+    it('an attachment read that never answers: the attachment is dropped on time and the request carried the signal', async () => {
+      hangingRequests = new Set(['/me/messages/m1/attachments/a1']);
+      const started = Date.now();
+      const r = await callTool('get_attachments', { messageId: 'm1' });
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(r.isError).toBe(false);
+      const parsed = JSON.parse(r.text) as { attachments: Array<{ id: string }> };
+      expect(ids(parsed.attachments)).toEqual(['a2']);
+      expect(signalledPaths).toContain('/me/messages/m1/attachments/a1');
+      expect(graphCalls).not.toContain('GET /me/messages/m1/attachments/a3');
+      expect(deniedRows().find((row) => row.resource === '/me/messages/m1/attachments/a1')?.reason).toMatch(/ran out of time/);
+    });
+
+    it('an attached email whose MIME request never answers is dropped on time', async () => {
+      hangingRequests = new Set(['/me/messages/m1/attachments/a3/$value']);
+      const started = Date.now();
+      const r = await callTool('get_attachments', { messageId: 'm1' });
+      expect(Date.now() - started).toBeLessThan(2000);
+      const parsed = JSON.parse(r.text) as { attachments: Array<{ id: string }> };
+      expect(ids(parsed.attachments)).toEqual(['a1', 'a2']);
+      expect(signalledPaths).toContain('/me/messages/m1/attachments/a3/$value');
+    });
+
+    it('a parent-message label read that never answers refuses the list on time', async () => {
+      hangingRequests = new Set(['/me/messages/m1?labels']);
+      const started = Date.now();
+      const r = await callTool('get_attachments', { messageId: 'm1' });
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain(LABEL_REFUSAL_PREFIX);
+      expect(signalledPaths).toContain('/me/messages/m1');
+    });
   });
 
   it('REST GET /api/mail/messages/{id}/attachments returns 403 for a blocked message and drops a blocked attachment otherwise', async () => {

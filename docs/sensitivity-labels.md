@@ -187,7 +187,13 @@ five at a time; the downloads run one at a time, so a listing holds at most one
 file in memory. Each listing also has a per-file cap, a total byte budget and a
 deadline, set by the settings below. A file over the per-file cap, one the
 remaining budget can't cover, and every file still unchecked at the deadline are
-dropped from the listing (fail closed) and audited with the reason. With the
+dropped from the listing (fail closed) and audited with the reason. The
+deadline starts before the listing's first label call and covers every Graph
+request the check makes: the label calls, an attachment list's parent-message
+label read, and the downloads. Its abort signal is attached to each request, and
+every wait on a request or on the next chunk of a stream is raced against it, so
+a request that never answers or a stream that stops yielding releases the
+listing at the deadline rather than at the ingress timeout. With the
 defaults a folder of 200 Office files downloads 64 MB at most, and large
 unlabelled files late in a big folder can drop out of its listing while label
 blocking is on. They stay readable by id, and an operator who needs them listed
@@ -197,7 +203,7 @@ can raise the budget.
 |---|---|---|
 | `LABEL_LISTING_MAX_FILE_BYTES` | `33554432` (32 MB) | Largest file or attachment a listing downloads to read its label. A listed size over it is dropped before any download, and a download stops as soon as its bytes cross it |
 | `LABEL_LISTING_MAX_TOTAL_BYTES` | `67108864` (64 MB) | Bytes one listing may download across all its files or attachments |
-| `LABEL_LISTING_DEADLINE_MS` | `60000` | Time one listing may spend on those downloads, well under the 240 second ingress timeout |
+| `LABEL_LISTING_DEADLINE_MS` | `60000` | Time one listing may spend reading labels, label calls and downloads together, well under the 240 second ingress timeout |
 
 Unset, `0` or invalid values use the default, so a typo never removes a bound.
 

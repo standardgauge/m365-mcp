@@ -38,6 +38,7 @@ import type { DenySubject } from './denyList.js';
 import { isLabelCapableFile, labelsFromMsipText, readEmbeddedFileLabels } from './embeddedLabels.js';
 import { readDriveFileContent, maxReadFileBytes, FileTooLargeError, type DriveFileMetadata } from './driveFileRead.js';
 import { readMailAttachmentBytes, AttachmentTooLargeError } from './mailAttachmentContent.js';
+import { untilAborted, withSignal } from './deadline.js';
 
 type GraphLike = Pick<Client, 'api'>;
 
@@ -181,10 +182,11 @@ export function outlookLabelProperties(item: { singleValueExtendedProperties?: E
 }
 
 /** Graph's extractSensitivityLabels result, or a reason it can't be trusted. */
-async function extractDriveItemLabels(graph: GraphLike, itemPath: string): Promise<{ labels: string[] } | { unreadable: string }> {
+async function extractDriveItemLabels(graph: GraphLike, itemPath: string, signal?: AbortSignal): Promise<{ labels: string[] } | { unreadable: string }> {
   try {
+    const request = withSignal(graph.api(`${itemPath}/extractSensitivityLabels`), signal);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const res: any = await graph.api(`${itemPath}/extractSensitivityLabels`).post(undefined);
+    const res: any = await untilAborted(request.post(undefined) as Promise<unknown>, signal);
     const list = res?.value?.labels ?? res?.labels;
     if (!Array.isArray(list)) return { unreadable: 'Microsoft Graph returned no label result for the file' };
     const labels = list
@@ -192,6 +194,7 @@ async function extractDriveItemLabels(graph: GraphLike, itemPath: string): Promi
       .filter((id: string | null): id is string => Boolean(id));
     return { labels };
   } catch (err) {
+    if (signal?.aborted) return { unreadable: LISTING_OUT_OF_TIME };
     const code = err instanceof GraphError && err.code ? err.code : err instanceof GraphError ? String(err.statusCode) : 'error';
     return { unreadable: `Microsoft Graph could not read the file's label (${code})` };
   }
@@ -385,16 +388,19 @@ export class LabelGate {
    * label for a file labelled before label support was on or while a new label
    * replicates. Folders carry no sensitivity label and pass. Each drop is audited.
    *
-   * The reported labels are read five files at a time. The downloads run one at a
-   * time under a ListingInspectionBudget, so a listing holds one bounded file in
-   * memory, pulls a bounded total, and stops by a deadline. A file the budget
-   * can't cover is dropped, not listed unchecked.
+   * The whole check runs under one ListingInspectionBudget, whose deadline starts
+   * before the first Graph call and is attached to every request. The reported
+   * labels are read five files at a time; the downloads run one at a time, so a
+   * listing holds one bounded file in memory, pulls a bounded total, and stops by
+   * the deadline even if a request or stream stalls. A file the budget can't cover
+   * is dropped, not listed unchecked.
    */
   async filterDriveListing<T extends { id?: string; name?: string; type: string; size?: number | null }>(graph: GraphLike, items: T[], itemPathOf: (item: T) => string | null): Promise<T[]> {
     const files = items.filter((it) => it.type === 'file');
     if (files.length === 0 || !(await this.active())) return items;
     type Verdict = { refusal: Refusal; resource: string };
     type Pending = { path: string; reported: { labels: string[] } | { unreadable: string } };
+    const budget = new ListingInspectionBudget();
     const first = await mapLimit(files, CHECK_CONCURRENCY, async (item): Promise<Verdict | Pending> => {
       const path = itemPathOf(item);
       if (!path) {
@@ -402,13 +408,13 @@ export class LabelGate {
         return { refusal: await this.judge([], 'the file could not be addressed to read its label'), resource: `item:${item.id ?? 'unknown'}` };
       }
       if (!isLabelCapableFile(item.name)) return { refusal: await this.judge([]), resource: path };
-      const reported = await extractDriveItemLabels(graph, path);
+      if (budget.signal.aborted) return { refusal: await this.judge([], `${LISTING_OUT_OF_TIME}, so the file's label was not read`), resource: path };
+      const reported = await extractDriveItemLabels(graph, path, budget.signal);
       // A blocked label Graph reports drops the file before a byte is pulled.
       const early = await this.judge('labels' in reported ? reported.labels : []);
       if (early) return { refusal: early, resource: path };
       return { path, reported };
     });
-    const budget = new ListingInspectionBudget();
     const verdicts: Verdict[] = [];
     for (let i = 0; i < files.length; i++) {
       // eslint-disable-next-line security/detect-object-injection -- i is a numeric index into the parallel local arrays
@@ -441,24 +447,26 @@ export class LabelGate {
     return this.judge(labels, unreadable);
   }
 
-  private async fetchOutlookLabels(graph: GraphLike, itemPath: string): Promise<{ singleValueExtendedProperties?: ExtendedProperty[] }> {
+  private async fetchOutlookLabels(graph: GraphLike, itemPath: string, signal?: AbortSignal): Promise<{ singleValueExtendedProperties?: ExtendedProperty[] }> {
+    const request = withSignal(graph.api(itemPath).select('id').expand(LABEL_PROPERTIES_EXPAND), signal);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return (await graph.api(itemPath).select('id').expand(LABEL_PROPERTIES_EXPAND).get()) as any;
+    return (await untilAborted(request.get() as Promise<unknown>, signal)) as any;
   }
 
   /**
    * Refuse a message or event (`itemPath` is its Graph path) whose label is
-   * blocked. A failed label read refuses the item.
+   * blocked. A failed label read refuses the item, and so does one still pending
+   * when `signal` (a listing's deadline) aborts.
    */
-  async assertOutlookItem(graph: GraphLike, itemPath: string): Promise<void> {
+  async assertOutlookItem(graph: GraphLike, itemPath: string, signal?: AbortSignal): Promise<void> {
     if (!(await this.active())) return;
     let refusal: Refusal;
     try {
-      refusal = await this.judgeOutlookItem(await this.fetchOutlookLabels(graph, itemPath));
+      refusal = await this.judgeOutlookItem(await this.fetchOutlookLabels(graph, itemPath, signal));
     } catch (err) {
       // An item that isn't there is the caller's own error to report.
       if (err instanceof GraphError && err.statusCode === 404) throw err;
-      refusal = await this.judge([], 'Microsoft Graph could not read the item\'s label');
+      refusal = await this.judge([], signal?.aborted ? LISTING_OUT_OF_TIME : 'Microsoft Graph could not read the item\'s label');
     }
     if (refusal) this.refuse(itemPath, refusal);
   }
@@ -513,13 +521,14 @@ export class LabelGate {
    * get_attachments would return. Each drop is audited. `messagePath` is the
    * message's Graph path; each attachment is read at `${messagePath}/attachments/{id}`.
    * The reads run one at a time under a ListingInspectionBudget, as for a folder
-   * listing, and an attachment the budget can't cover is dropped.
+   * listing, whose deadline covers the parent message's label read too, and an
+   * attachment the budget can't cover is dropped.
    */
   async filterAttachments<T extends { id?: string; name?: string; size?: number | null; '@odata.type'?: string }>(graph: GraphLike, messagePath: string, items: T[]): Promise<T[]> {
     if (!(await this.active())) return items;
-    await this.assertOutlookItem(graph, messagePath);
-    if (items.length === 0) return items;
     const budget = new ListingInspectionBudget();
+    await this.assertOutlookItem(graph, messagePath, budget.signal);
+    if (items.length === 0) return items;
     const verdicts: Array<{ refusal: Refusal; resource: string }> = [];
     for (const item of items) {
       const type = item['@odata.type'];
