@@ -75,7 +75,7 @@ anything. With none blocked, the check makes no Graph calls at all.
 | Event moves | `move_event` | | `msip_labels` on the source event. Graph has no native event move, so the tool copies the event and deletes the original, and the copy carries no label: a blocked or unreadable source is refused before anything is written |
 | Folder listings | `list_onedrive`, `list_folders` (with `includeFiles`) | `GET /api/onedrive/folders` | `extractSensitivityLabels` per listed file; a blocked file is dropped, name and all. Folders carry no file label and are listed. The REST SharePoint folder route lists folders only. |
 | Event lists | `list_events` | `GET /api/calendar/events` | `msip_labels` per listed event; a blocked one is dropped, subject and all |
-| Attachment lists | `get_attachments` without `attachmentId` | `GET /api/mail/messages/{id}/attachments` | The parent message's `msip_labels`, which refuses the whole list; then each attachment of a label-capable type, and each attached item, is fetched and judged by the label inside it, and dropped when blocked or unreadable |
+| Attachment lists | `get_attachments` without `attachmentId` | `GET /api/mail/messages/{id}/attachments` | The parent message's `msip_labels`, which refuses the whole list; then each file attachment, whatever its name, and each attached item, is fetched and judged by the label inside it, and dropped when blocked or unreadable |
 
 Which files are checked is decided by Microsoft's list of file types whose
 uploaded label SharePoint and OneDrive extract and display
@@ -87,6 +87,19 @@ Word `.doc .docx .docm .dot .dotx .dotm`, Excel `.xls .xlt .xla .xlc .xlm .xlw
 the formats the server can parse, so a type Graph labels is checked through
 Graph whether or not its bytes can be read here. A test pins it to Microsoft's
 list.
+
+A name is only a name, though. Renaming a labelled `.docx` to `report.zip`
+(`move_onedrive_item` with `newName`, or in the OneDrive web client) or
+attaching it to mail as `.bin` or with no extension changes nothing about its
+label, so a file of any other type is still checked. Graph is asked for every
+drive file's label, and a blocked label it reports refuses the file; an error
+from Graph for a type it doesn't label refuses nothing on its own. Whenever the
+bytes are in hand they are judged by what they are rather than what they are
+called: a compound file (the legacy Office formats, and every encrypted Office
+file), a zip that is an Open XML package (it has a `[Content_Types].xml` part),
+or a file that starts `%PDF-` is read as that format, and a blocked label inside
+it, or a label it can't read, refuses it. An ordinary zip archive or a text
+file is not one of those and is returned as before.
 
 The label inside a file is read from `docProps/custom.xml` or
 `docMetadata/LabelInfo.xml` for Word, Excel, PowerPoint and Visio (Open XML);

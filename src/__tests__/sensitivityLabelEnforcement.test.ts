@@ -23,6 +23,8 @@ const SECRET = 'TOP-SECRET-BODY';
 let fileLabels: string[] = [];
 /** Name of drive item `item-1`. */
 let fileName = 'deal.docx';
+/** Bytes drive item `item-1` downloads as. */
+let fileContent: Buffer = Buffer.from(SECRET);
 /** Label ids per drive item id, for listings; absent = `fileLabels`. */
 let fileLabelsById: Record<string, string[]> = {};
 /** Label header per event id; absent = unlabelled, `UNREADABLE` = the label read fails. */
@@ -68,11 +70,20 @@ function graphApi(path: string) {
     delete: async () => {
       graphCalls.push(`DELETE ${path}`);
     },
+    patch: async (body: { name?: string }) => {
+      graphCalls.push(`PATCH ${path}`);
+      if (path === '/me/drive/items/item-1') {
+        if (body.name) fileName = body.name;
+        return { id: 'item-1', name: fileName };
+      }
+      throw new Error(`unexpected PATCH ${path}`);
+    },
     get: async () => {
       graphCalls.push(`GET ${path}`);
       if (path === '/me/drive/items/item-1') {
         return { id: 'item-1', name: fileName, size: 10, file: { mimeType: 'application/octet-stream' }, parentReference: { path: '/drive/root:' } };
       }
+      if (path === '/me/drive/items/folder-1') return { id: 'folder-1', name: 'Board', folder: { childCount: 0 }, parentReference: { path: '/drive/root:' } };
       if (path.endsWith('/root/children')) {
         return {
           value: [
@@ -104,7 +115,9 @@ function graphApi(path: string) {
       if (path.endsWith('/messages')) return { value: [messageResource('m1'), messageResource('m2')] };
       const att = /\/attachments\/([^/]+)$/.exec(path);
       if (att) {
-        return { '@odata.type': '#microsoft.graph.fileAttachment', id: att[1], name: 'deal.docx', size: 10, contentType: 'application/octet-stream', contentBytes: labelledDocx(BLOCKED).toString('base64') };
+        // a2 is a real photo; every other attachment is a labelled document, a3 attached with no extension.
+        const [name, bytes] = att[1] === 'a2' ? ['photo.png', Buffer.from('\x89PNG image')] : [att[1] === 'a3' ? 'scan' : 'deal.docx', labelledDocx(BLOCKED)];
+        return { '@odata.type': '#microsoft.graph.fileAttachment', id: att[1], name, size: bytes.length, contentType: 'application/octet-stream', contentBytes: bytes.toString('base64') };
       }
       const ev = /\/events\/([^/]+)$/.exec(path);
       if (ev) {
@@ -119,7 +132,7 @@ function graphApi(path: string) {
     },
     getStream: async () => {
       graphCalls.push(`STREAM ${path}`);
-      return Readable.from([Buffer.from(SECRET)]);
+      return Readable.from([fileContent]);
     },
   };
   return chain;
@@ -207,6 +220,7 @@ function deniedRows(): Array<Record<string, unknown>> {
 
 beforeEach(() => {
   fileName = 'deal.docx';
+  fileContent = Buffer.from(SECRET);
   fileLabels = [];
   fileLabelsById = {};
   messageLabels = {};
@@ -257,6 +271,39 @@ describe('files', () => {
     const res = await route('readOneDriveFile')(restRequest({ itemId: 'item-1' }), ctx);
     expect(res.status).toBe(403);
     expect(JSON.stringify(res.jsonBody)).not.toContain(SECRET);
+  });
+
+  // A rename keeps the label: SharePoint still reports it, and the bytes still carry it.
+  it('MCP read_onedrive_file refuses a blocked file renamed by move_onedrive_item to an extension that carries no label', async () => {
+    fileLabels = [BLOCKED];
+    const moved = await callTool('move_onedrive_item', { itemId: 'item-1', destinationFolderId: 'folder-1', newName: 'report.zip' });
+    expect(moved.isError).toBe(false);
+    expect(fileName).toBe('report.zip');
+    const r = await callTool('read_onedrive_file', { itemId: 'item-1' });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(LABEL_REFUSAL_PREFIX);
+    expect(graphCalls).toContain('POST /me/drive/items/item-1/extractSensitivityLabels');
+    expect(graphCalls.some((c) => c.startsWith('STREAM'))).toBe(false);
+    expect(deniedRows()[0]).toMatchObject({ operation: 'read_onedrive_file', reason: `sensitivity label ${BLOCKED} blocked` });
+  });
+
+  it.each(['report.zip', 'report.bin', 'report'])('refuses a renamed file (%s) whose own bytes carry a blocked label Graph does not report, on MCP and REST', async (name) => {
+    fileName = name;
+    fileContent = labelledDocx(BLOCKED);
+    const r = await callTool('read_onedrive_file', { itemId: 'item-1' });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(LABEL_REFUSAL_PREFIX);
+    expect(r.text).not.toContain(fileContent.toString('base64'));
+    const res = await route('readOneDriveFile')(restRequest({ itemId: 'item-1' }), ctx);
+    expect(res.status).toBe(403);
+    expect(deniedRows().map((row) => row.reason)).toEqual([`sensitivity label ${BLOCKED} blocked`, `sensitivity label ${BLOCKED} blocked`]);
+  });
+
+  it('still reads a file of a type that carries no label', async () => {
+    fileName = 'notes.txt';
+    const r = await callTool('read_onedrive_file', { itemId: 'item-1' });
+    expect(r.isError).toBe(false);
+    expect(deniedRows()).toHaveLength(0);
   });
 
   it('REST GET /api/onedrive/files/{id} returns 403 for a blocked label', async () => {
@@ -362,6 +409,13 @@ describe('mail and calendar', () => {
     expect(r.isError).toBe(true);
     expect(r.text).toContain(LABEL_REFUSAL_PREFIX);
     expect(deniedRows()[0]).toMatchObject({ operation: 'get_attachments', resource: '/me/messages/m1/attachments/a1' });
+  });
+
+  it('MCP get_attachments refuses an attachment with no extension whose bytes carry a blocked label', async () => {
+    const r = await callTool('get_attachments', { messageId: 'm1', attachmentId: 'a3' });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(LABEL_REFUSAL_PREFIX);
+    expect(deniedRows()[0]).toMatchObject({ operation: 'get_attachments', resource: '/me/messages/m1/attachments/a3', reason: `sensitivity label ${BLOCKED} blocked` });
   });
 
   it('MCP reply_to_message refuses to quote a blocked message into a draft', async () => {

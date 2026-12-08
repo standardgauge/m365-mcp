@@ -65,8 +65,9 @@ export const GRAPH_LABEL_EXTENSIONS: ReadonlySet<string> = new Set([
  * File types that can carry a sensitivity label: everything Graph labels
  * (GRAPH_LABEL_EXTENSIONS), and the Office and Visio types whose bytes carry a
  * label Office wrote. Every one of these is checked through Graph, and one whose
- * label can't be read is refused. Any other file type is not checked, because
- * nothing in Microsoft 365 reports a label for it.
+ * label can't be read is refused. A file of any other type is still checked,
+ * by what Graph reports and by its bytes (sniffEmbeddedFileLabels), because a
+ * name is only a name: renaming a labelled file must not hide its label.
  */
 export function isLabelCapableFile(name: string | undefined | null): boolean {
   const ext = fileExtension(name);
@@ -788,15 +789,43 @@ function legacyOfficeLabels(bytes: Buffer): EmbeddedLabelResult {
   return { kind: 'labels', labels: unique(labels) };
 }
 
+const PDF_MAGIC = Buffer.from('%PDF-', 'latin1');
+
+/** True when a zip's directory names an Open XML package part list, the mark of an Office file. */
+function isOpenXmlPackage(bytes: Buffer): boolean {
+  try {
+    return zipEntries(bytes).some((e) => e.name.toLowerCase() === '[content_types].xml');
+  } catch {
+    return false;
+  }
+}
+
 /**
- * The labels a file carries in its own bytes, judged by its name's extension.
- * Types that can't carry a label are `not-applicable`.
+ * The labels in bytes whose name says nothing, judged by what they are: a
+ * compound file (legacy Office, or an encrypted Open XML file), an Open XML
+ * package, or a PDF. A labelled document renamed to `.zip` or `.bin`, or saved
+ * with no extension, keeps its label in its bytes, and is read here. Bytes of
+ * any other kind are `not-applicable`. A plain zip archive is not an Office
+ * package and isn't judged, so an ordinary archive is not refused for having no
+ * label.
+ */
+export function sniffEmbeddedFileLabels(bytes: Buffer): EmbeddedLabelResult {
+  if (bytes.subarray(0, 8).equals(OLE_MAGIC)) return legacyOfficeLabels(bytes);
+  if (bytes.length >= 4 && bytes.readUInt32LE(0) === ZIP_LOCAL && isOpenXmlPackage(bytes)) return ooxmlLabels(bytes);
+  if (bytes.subarray(0, 5).equals(PDF_MAGIC)) return pdfLabels(bytes);
+  return { kind: 'not-applicable' };
+}
+
+/**
+ * The labels a file carries in its own bytes. A label-capable name decides the
+ * format; any other name (or none) is judged by what the bytes are, so renaming
+ * a labelled file doesn't hide its label.
  */
 export function readEmbeddedFileLabels(name: string | undefined | null, bytes: Buffer): EmbeddedLabelResult {
   const ext = fileExtension(name);
   if (OOXML_EXTENSIONS.has(ext)) return ooxmlLabels(bytes);
   if (ext === 'pdf') return pdfLabels(bytes);
-  if (ext === 'mp4' || !isLabelCapableFile(name)) return { kind: 'not-applicable' };
+  if (ext === 'mp4' || !isLabelCapableFile(name)) return sniffEmbeddedFileLabels(bytes);
   // A legacy Office type, or one Graph labels that this reader has no format
   // for (.ppsxm): judged by what the bytes are.
   if (bytes.subarray(0, 8).equals(OLE_MAGIC)) return legacyOfficeLabels(bytes);

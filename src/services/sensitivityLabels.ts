@@ -194,6 +194,12 @@ export class LabelGate {
    * The verdict for a drive item from what Graph reports, plus the item's own
    * bytes when the caller has them. A label-capable file whose label Graph can't
    * read is refused, unless its bytes are in hand and carry a readable label.
+   *
+   * Every file is asked about, whatever it is called: a labelled document renamed
+   * to `.zip` keeps its label, in SharePoint and in its bytes. Graph reports no
+   * label for a type it doesn't label, so a failed Graph read of one says nothing
+   * and doesn't refuse it; a blocked label Graph does report, or one its bytes
+   * carry, does.
    */
   private async judgeDriveItem(
     graph: GraphLike,
@@ -202,10 +208,12 @@ export class LabelGate {
     bytes?: Buffer,
     alreadyReported?: { labels: string[] } | { unreadable: string },
   ): Promise<Refusal> {
-    if (!isLabelCapableFile(name)) return this.judge([]);
+    // A policy that can't be read refuses everything; Graph needn't be asked.
+    const unpoliced = await this.judge([]);
+    if (unpoliced) return unpoliced;
     const reported = alreadyReported ?? await extractDriveItemLabels(graph, itemPath);
     const labels = 'labels' in reported ? [...reported.labels] : [];
-    let unreadable = 'unreadable' in reported ? reported.unreadable : undefined;
+    let unreadable = 'unreadable' in reported && isLabelCapableFile(name) ? reported.unreadable : undefined;
     if (bytes) {
       const embedded = readEmbeddedFileLabels(name, bytes);
       if (embedded.kind === 'labels') {
@@ -233,16 +241,13 @@ export class LabelGate {
   /**
    * Download a drive file for a read tool, refusing it when its label is blocked
    * or can't be read. The label Graph reports is checked before the download;
-   * the label inside the bytes after it, before anything is returned.
+   * the label inside the bytes after it, before anything is returned. Both are
+   * checked for every file, not only those with a label-capable name.
    */
   async readDriveFile(graph: GraphLike, itemPath: string, metadata: DriveFileMetadata): Promise<Buffer> {
     if (!(await this.active())) return readDriveFileContent(graph, `${itemPath}/content`, metadata);
-    if (!isLabelCapableFile(metadata.name)) {
-      // Nothing reports a label for this type; only a policy that can't be read refuses it.
-      const refusal = await this.judge([]);
-      if (refusal) this.refuse(itemPath, refusal);
-      return readDriveFileContent(graph, `${itemPath}/content`, metadata);
-    }
+    const unpoliced = await this.judge([]);
+    if (unpoliced) this.refuse(itemPath, unpoliced);
     const reported = await extractDriveItemLabels(graph, itemPath);
     // A blocked label Graph reports stops the read before a byte is pulled.
     const early = await this.judge('labels' in reported ? reported.labels : []);
@@ -359,17 +364,18 @@ export class LabelGate {
 
   /**
    * Drop attachments from a message's attachment list whose own label is blocked
-   * or can't be read. Graph reports no label for an attachment, so a file of a
-   * label-capable type and an attached item are fetched and judged by their
-   * bytes; other file types and links to cloud files are kept. The parent message
-   * has already been checked with assertOutlookItem. Each drop is audited.
+   * or can't be read. Graph reports no label for an attachment, so every file
+   * attachment and attached item is fetched and judged by its bytes, whatever its
+   * name (a labelled document attached as `.bin` or with no extension still
+   * carries its label). Links to cloud files are kept. The parent message has
+   * already been checked with assertOutlookItem. Each drop is audited.
    */
   async filterAttachments<T extends { id?: string; name?: string; '@odata.type'?: string }>(graph: GraphLike, messagePath: string, items: T[]): Promise<T[]> {
     if (items.length === 0 || !(await this.active())) return items;
     const verdicts = await mapLimit(items, CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
       const kind: AttachmentKind = item['@odata.type'] === '#microsoft.graph.itemAttachment' ? 'item'
         : item['@odata.type'] === '#microsoft.graph.referenceAttachment' ? 'reference' : 'file';
-      if (kind === 'reference' || (kind === 'file' && !isLabelCapableFile(item.name))) return { refusal: await this.judge([]), resource: '' };
+      if (kind === 'reference') return { refusal: await this.judge([]), resource: '' };
       const resource = `${messagePath}/attachments/${item.id ?? ''}`;
       if (!item.id) return { refusal: await this.judge([], 'the attachment has no id to read its label by'), resource };
       let verdict: Refusal | undefined;
