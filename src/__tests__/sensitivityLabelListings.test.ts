@@ -38,24 +38,46 @@ let attachmentLabels: Record<string, string> = {};
 /** When set, the blocked-label policy can't be read. */
 let policyUnreadable = false;
 const graphCalls: string[] = [];
+/** Bytes streamed from drive content and attachment MIME, and the most downloads ever in flight at once. */
+let streamedBytes = 0;
+let inFlight = 0;
+let maxInFlight = 0;
+/** Delay before each streamed chunk, to make a download slow. */
+let streamDelayMs = 0;
 
-const DRIVE_CHILDREN = [
+/** Stream `buf` as one chunk after a pause, counting the download while it is open. */
+async function* slowChunks(buf: Buffer): AsyncGenerator<Buffer> {
+  inFlight++;
+  maxInFlight = Math.max(maxInFlight, inFlight);
+  try {
+    await new Promise((r) => setTimeout(r, streamDelayMs));
+    streamedBytes += buf.length;
+    yield buf;
+  } finally {
+    inFlight--;
+  }
+}
+
+const BASE_DRIVE_CHILDREN = [
   { id: 'f1', name: 'Board.docx', folder: { childCount: 2 }, parentReference: { path: '/drive/root:' }, lastModifiedDateTime: '2026-12-01T00:00:00Z' },
   { id: 'd1', name: 'Merger Plan.docx', file: { mimeType: 'application/octet-stream' }, size: 111, parentReference: { path: '/drive/root:' }, lastModifiedDateTime: '2026-12-02T00:00:00Z' },
   { id: 'd2', name: 'Budget.docx', file: { mimeType: 'application/octet-stream' }, size: 222, parentReference: { path: '/drive/root:' }, lastModifiedDateTime: '2026-12-03T00:00:00Z' },
   { id: 'd3', name: 'notes.txt', file: { mimeType: 'text/plain' }, size: 333, parentReference: { path: '/drive/root:' }, lastModifiedDateTime: '2026-12-04T00:00:00Z' },
 ];
+/** The folder the drive mock lists; a test can swap in a large page. */
+let DRIVE_CHILDREN: Array<{ id: string; name: string; size?: number; file?: unknown; folder?: unknown; parentReference: unknown; lastModifiedDateTime: string }> = BASE_DRIVE_CHILDREN;
 
 const EVENTS = [
   { id: 'e1', subject: 'Project Falcon acquisition review', start: { dateTime: '2026-12-09T10:00:00' }, end: { dateTime: '2026-12-09T11:00:00' }, attendees: [] },
   { id: 'e2', subject: 'Team standup', start: { dateTime: '2026-12-09T12:00:00' }, end: { dateTime: '2026-12-09T12:15:00' }, attendees: [] },
 ];
 
-const ATTACHMENTS = [
+const BASE_ATTACHMENTS = [
   { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a1', name: 'Term Sheet.docx', contentType: 'application/octet-stream', size: 10 },
   { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a2', name: 'readme.txt', contentType: 'text/plain', size: 20 },
   { '@odata.type': '#microsoft.graph.itemAttachment', id: 'a3', name: 'FW: Falcon pricing', contentType: 'message/rfc822', size: 30 },
 ];
+let ATTACHMENTS: Array<{ '@odata.type': string; id: string; name: string; contentType: string; size: number }> = BASE_ATTACHMENTS;
 
 function graphApi(path: string) {
   let expanded = false;
@@ -104,11 +126,11 @@ function graphApi(path: string) {
       const drive = /\/items\/([^/]+)\/content$/.exec(path);
       if (drive) {
         if (driveDownloadFailures.has(drive[1])) throw new Error('download failed');
-        return Readable.from([driveBytes[drive[1]] ?? unlabelledDocx()]);
+        return Readable.from(slowChunks(driveBytes[drive[1]] ?? unlabelledDocx()));
       }
       const att = /\/attachments\/([^/]+)\/\$value$/.exec(path);
       const label = att ? attachmentLabels[att[1]] : undefined;
-      return Readable.from([label ? labelledMime(label) : Buffer.from('Subject: hello\r\n\r\nbody')]);
+      return Readable.from(slowChunks(label ? labelledMime(label) : Buffer.from('Subject: hello\r\n\r\nbody')));
     },
   };
   return chain;
@@ -204,6 +226,15 @@ beforeEach(() => {
   attachmentLabels = {};
   policyUnreadable = false;
   graphCalls.length = 0;
+  streamedBytes = 0;
+  inFlight = 0;
+  maxInFlight = 0;
+  streamDelayMs = 0;
+  DRIVE_CHILDREN = BASE_DRIVE_CHILDREN;
+  ATTACHMENTS = BASE_ATTACHMENTS;
+  delete process.env.LABEL_LISTING_MAX_FILE_BYTES;
+  delete process.env.LABEL_LISTING_MAX_TOTAL_BYTES;
+  delete process.env.LABEL_LISTING_DEADLINE_MS;
   mockLogAccess.mockReset();
 });
 
@@ -282,6 +313,68 @@ describe('drive folder listings', () => {
       if (prev === undefined) delete process.env.MAX_READ_FILE_BYTES;
       else process.env.MAX_READ_FILE_BYTES = prev;
     }
+  });
+
+  describe('listing budget', () => {
+    const docxSize = unlabelledDocx().length;
+    const bigPage = (n: number) => Array.from({ length: n }, (_v, i) => ({
+      id: `p${i}`, name: `Report ${i}.docx`, file: { mimeType: 'application/octet-stream' }, size: docxSize,
+      parentReference: { path: '/drive/root:' }, lastModifiedDateTime: '2026-12-05T00:00:00Z',
+    }));
+
+    it('a 200-file page downloads one file at a time and never more than the listing byte budget; the rest are dropped, not listed unchecked', async () => {
+      driveLabels = {};
+      DRIVE_CHILDREN = bigPage(200);
+      process.env.LABEL_LISTING_MAX_TOTAL_BYTES = String(docxSize * 10);
+      streamDelayMs = 2;
+      const r = await callTool('list_onedrive', {});
+      expect(r.isError).toBe(false);
+      const parsed = JSON.parse(r.text) as { items: Array<{ id: string }> };
+      expect(maxInFlight).toBe(1);
+      expect(streamedBytes).toBeLessThanOrEqual(docxSize * 10);
+      expect(graphCalls.filter((c) => c.startsWith('STREAM'))).toHaveLength(10);
+      expect(ids(parsed.items)).toEqual(Array.from({ length: 10 }, (_v, i) => `p${i}`));
+      const rows = deniedRows();
+      expect(rows).toHaveLength(190);
+      expect(rows[0].reason).toMatch(/^sensitivity label unreadable: .*byte budget/);
+    });
+
+    it('a file over the per-file listing cap is dropped without a download, though a read would fetch it', async () => {
+      driveLabels = {};
+      DRIVE_CHILDREN = BASE_DRIVE_CHILDREN.map((c) => (c.id === 'd1' ? { ...c, size: docxSize } : c.id === 'd2' ? { ...c, size: docxSize * 3 } : c));
+      process.env.LABEL_LISTING_MAX_FILE_BYTES = String(docxSize * 2);
+      const r = await callTool('list_onedrive', {});
+      const parsed = JSON.parse(r.text) as { items: Array<{ id: string }> };
+      // d1 fits the listing cap and is checked; d2 is listed at three times it.
+      expect(ids(parsed.items)).toEqual(['f1', 'd1', 'd3']);
+      expect(graphCalls).not.toContain('STREAM /me/drive/items/d2/content');
+      const d2 = deniedRows().find((row) => row.resource === '/me/drive/items/d2');
+      expect(d2?.reason).toMatch(/over the size limit for reading its label in a listing/);
+    });
+
+    it('stops a download whose bytes run past the per-file cap when the listed size understates it', async () => {
+      driveLabels = {};
+      driveBytes = { d1: Buffer.concat([unlabelledDocx(), Buffer.alloc(4096)]) };
+      process.env.LABEL_LISTING_MAX_FILE_BYTES = String(docxSize + 100);
+      const r = await callTool('list_onedrive', {});
+      const parsed = JSON.parse(r.text) as { items: Array<{ id: string }> };
+      expect(ids(parsed.items)).not.toContain('d1');
+      const d1 = deniedRows().find((row) => row.resource === '/me/drive/items/d1');
+      expect(d1?.reason).toMatch(/over the size limit for reading its label in a listing/);
+    });
+
+    it('drops the files it could not check before the listing deadline', async () => {
+      driveLabels = {};
+      DRIVE_CHILDREN = bigPage(5);
+      process.env.LABEL_LISTING_DEADLINE_MS = '30';
+      streamDelayMs = 25;
+      const r = await callTool('list_onedrive', {});
+      expect(r.isError).toBe(false);
+      const parsed = JSON.parse(r.text) as { items: Array<{ id: string }> };
+      expect(parsed.items.length).toBeLessThan(5);
+      expect(graphCalls.filter((c) => c.startsWith('STREAM')).length).toBeLessThan(5);
+      expect(deniedRows().some((row) => /ran out of time/.test(String(row.reason)))).toBe(true);
+    });
   });
 
   it('MCP list_folders with includeFiles drops a blocked SharePoint file', async () => {
@@ -383,6 +476,22 @@ describe('attachment lists', () => {
     expect(ids(parsed.attachments)).toEqual(['a1', 'a2', 'a3']);
     expect(graphCalls.some((c) => c.endsWith('/attachments/a2'))).toBe(false);
     expect(deniedRows()).toHaveLength(0);
+  });
+
+  it('reads attachments one at a time, and drops one over the listing cap without reading it', async () => {
+    const cap = labelledDocx(ALLOWED).length * 2;
+    ATTACHMENTS = BASE_ATTACHMENTS.map((a) => (a.id === 'a3' ? { ...a, size: cap + 1 } : a));
+    process.env.LABEL_LISTING_MAX_FILE_BYTES = String(cap);
+    streamDelayMs = 2;
+    const r = await callTool('get_attachments', { messageId: 'm1' });
+    expect(r.isError).toBe(false);
+    const parsed = JSON.parse(r.text) as { attachments: Array<{ id: string }> };
+    // a3 is listed one byte over the cap and never fetched; a1 fits, is read and allowed.
+    expect(ids(parsed.attachments)).toEqual(['a1', 'a2']);
+    expect(graphCalls.some((c) => c.includes('/attachments/a3'))).toBe(false);
+    expect(maxInFlight).toBeLessThanOrEqual(1);
+    const a3 = deniedRows().find((row) => row.resource === '/me/messages/m1/attachments/a3');
+    expect(a3?.reason).toMatch(/over the size limit for reading its label in a listing/);
   });
 
   it('REST GET /api/mail/messages/{id}/attachments returns 403 for a blocked message and drops a blocked attachment otherwise', async () => {

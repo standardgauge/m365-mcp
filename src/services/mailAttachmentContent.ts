@@ -62,9 +62,25 @@ function encodeContent(bytes: Buffer, mime: string): { content: string; encoding
   return { content: bytes.toString('base64'), encoding: 'base64' };
 }
 
-async function readStream(stream: AsyncIterable<unknown>): Promise<Buffer> {
+/** An attachment over the byte limit a caller passed to readMailAttachmentBytes. */
+export class AttachmentTooLargeError extends Error {
+  constructor(readonly limit: number) {
+    super(`The attachment is over the ${limit}-byte limit for this read`);
+    this.name = 'AttachmentTooLargeError';
+  }
+}
+
+async function readStream(stream: AsyncIterable<unknown>, limit: number, signal?: AbortSignal): Promise<Buffer> {
   const chunks: Buffer[] = [];
-  for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+  let total = 0;
+  // Throwing out of for-await calls the iterator's return(), which destroys the stream.
+  for await (const chunk of stream) {
+    signal?.throwIfAborted();
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    total += buf.length;
+    if (total > limit) throw new AttachmentTooLargeError(limit);
+    chunks.push(buf);
+  }
   return Buffer.concat(chunks);
 }
 
@@ -80,11 +96,15 @@ export interface MailAttachmentBytes {
  * Fetch one attachment's raw bytes: a file attachment's `contentBytes`, an
  * attached item's raw MIME from `/$value`, nothing for a reference attachment.
  * Used by readMailAttachment and by the sensitivity label check on attachment
- * lists, which needs the bytes but never returns them.
+ * lists, which needs the bytes but never returns them, and passes a `limit` and a
+ * deadline `signal`. Over the limit throws AttachmentTooLargeError: an attached
+ * item's MIME stream stops as soon as it crosses it, and a file attachment, whose
+ * bytes arrive inline in one response, is refused once they are decoded.
  */
-export async function readMailAttachmentBytes(graph: GraphLike, attachmentPath: string): Promise<MailAttachmentBytes> {
+export async function readMailAttachmentBytes(graph: GraphLike, attachmentPath: string, limit = Infinity, signal?: AbortSignal): Promise<MailAttachmentBytes> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const att: any = await graph.api(attachmentPath).get();
+  signal?.throwIfAborted();
   const attachmentType = kindOf(att['@odata.type']);
   const meta = { id: att.id, name: att.name, size: att.size, attachmentType };
 
@@ -93,10 +113,12 @@ export async function readMailAttachmentBytes(graph: GraphLike, attachmentPath: 
   }
   if (attachmentType === 'item') {
     // An attached Outlook item has no contentBytes; its raw MIME is served at /$value.
-    const bytes = await readStream(await graph.api(`${attachmentPath}/$value`).getStream());
+    const bytes = await readStream(await graph.api(`${attachmentPath}/$value`).getStream(), limit, signal);
     return { meta, contentType: att.contentType ?? 'message/rfc822', bytes };
   }
-  return { meta, contentType: att.contentType ?? 'application/octet-stream', bytes: Buffer.from(att.contentBytes ?? '', 'base64') };
+  const bytes = Buffer.from(att.contentBytes ?? '', 'base64');
+  if (bytes.length > limit) throw new AttachmentTooLargeError(limit);
+  return { meta, contentType: att.contentType ?? 'application/octet-stream', bytes };
 }
 
 /**

@@ -59,12 +59,14 @@ export interface DriveFileMetadata {
  * Download the content at `contentPath` (a Graph `.../items/{id}/content` path), refusing
  * with FileTooLargeError when `metadata.size` or the streamed byte count exceeds the cap.
  * The caller has already fetched `metadata` and run the deny-list and is-a-file checks.
+ * An aborted `signal` stops the download between chunks with the signal's reason.
  */
 export async function readDriveFileContent(
   graph: GraphLike,
   contentPath: string,
   metadata: DriveFileMetadata,
   limit: number = maxReadFileBytes(),
+  signal?: AbortSignal,
 ): Promise<Buffer> {
   const name = metadata.name ?? '';
   if (typeof metadata.size === 'number' && metadata.size > limit) {
@@ -76,6 +78,8 @@ export async function readDriveFileContent(
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of stream) {
+    // A caller with a deadline (the label check on a listing) stops between chunks.
+    signal?.throwIfAborted();
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
     total += buf.length;
     // The metadata size can be stale or absent; don't trust it to bound the download.

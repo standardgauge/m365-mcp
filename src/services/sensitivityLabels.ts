@@ -36,8 +36,8 @@ import { logAccess, auditActor } from './auditLog.js';
 import { loadBlockedLabelIds } from './labelPolicy.js';
 import type { DenySubject } from './denyList.js';
 import { isLabelCapableFile, labelsFromMsipText, readEmbeddedFileLabels } from './embeddedLabels.js';
-import { readDriveFileContent, FileTooLargeError, type DriveFileMetadata } from './driveFileRead.js';
-import { readMailAttachmentBytes } from './mailAttachmentContent.js';
+import { readDriveFileContent, maxReadFileBytes, FileTooLargeError, type DriveFileMetadata } from './driveFileRead.js';
+import { readMailAttachmentBytes, AttachmentTooLargeError } from './mailAttachmentContent.js';
 
 type GraphLike = Pick<Client, 'api'>;
 
@@ -82,7 +82,7 @@ export const MESSAGE_CLASS_PROPERTY_ID = 'String 0x001A';
 export const LABEL_PROPERTIES_EXPAND =
   `singleValueExtendedProperties($filter=id eq '${MSIP_LABELS_PROPERTY_ID}' or id eq '${MESSAGE_CLASS_PROPERTY_ID}')`;
 
-/** Parallel Graph calls when checking a page of items. */
+/** Parallel Graph label calls when checking a page of items. Downloads run one at a time. */
 const CHECK_CONCURRENCY = 5;
 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
@@ -97,6 +97,65 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   });
   await Promise.all(workers);
   return out;
+}
+
+/**
+ * Bounds on the downloads one listing makes to read the labels inside its files
+ * and attachments. A listing returns no content, so it gets a far smaller allowance
+ * than a read (MAX_READ_FILE_BYTES): without one, a folder of 200 large Office
+ * files would download all of them, several at once, in a single call.
+ */
+export const DEFAULT_LISTING_LABEL_FILE_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_LISTING_LABEL_TOTAL_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_LISTING_LABEL_DEADLINE_MS = 60_000;
+
+/** A positive integer setting, or the default when unset or invalid, so a typo never removes a bound. */
+function positiveIntSetting(name: string, raw: string | undefined, fallback: number): number {
+  const v = (raw ?? '').trim();
+  if (v === '') return fallback;
+  if (!/^\d+$/.test(v) || Number(v) === 0 || !Number.isSafeInteger(Number(v))) {
+    console.error(`[sensitivityLabels] Ignoring invalid ${name}=${JSON.stringify(v)}; using ${fallback}`);
+    return fallback;
+  }
+  return Number(v);
+}
+
+const LISTING_OUT_OF_TIME = 'the listing ran out of time to read the labels inside its files';
+const LISTING_FILE_TOO_LARGE = 'the file is over the size limit for reading its label in a listing';
+
+/**
+ * What one listing may spend reading labels inside items: a per-item byte cap
+ * (LABEL_LISTING_MAX_FILE_BYTES), a total across the listing
+ * (LABEL_LISTING_MAX_TOTAL_BYTES) and a deadline (LABEL_LISTING_DEADLINE_MS, well
+ * under the ingress timeout). Callers download one item at a time, so at most one
+ * capped item is in memory. An item the budget can't cover is refused.
+ */
+export class ListingInspectionBudget {
+  private remaining: number;
+  private readonly perItem: number;
+  readonly signal: AbortSignal;
+
+  constructor() {
+    this.perItem = positiveIntSetting('LABEL_LISTING_MAX_FILE_BYTES', process.env.LABEL_LISTING_MAX_FILE_BYTES, DEFAULT_LISTING_LABEL_FILE_BYTES);
+    this.remaining = positiveIntSetting('LABEL_LISTING_MAX_TOTAL_BYTES', process.env.LABEL_LISTING_MAX_TOTAL_BYTES, DEFAULT_LISTING_LABEL_TOTAL_BYTES);
+    this.signal = AbortSignal.timeout(positiveIntSetting('LABEL_LISTING_DEADLINE_MS', process.env.LABEL_LISTING_DEADLINE_MS, DEFAULT_LISTING_LABEL_DEADLINE_MS));
+  }
+
+  /** The byte limit for the next download, or why the item may not be downloaded. `size` is the listed size, when known. */
+  allow(size: number | undefined): { limit: number } | { refused: string } {
+    if (this.signal.aborted) return { refused: LISTING_OUT_OF_TIME };
+    if (size !== undefined && size > this.perItem) return { refused: LISTING_FILE_TOO_LARGE };
+    const limit = Math.min(this.perItem, this.remaining);
+    if (limit <= 0 || (size !== undefined && size > limit)) {
+      return { refused: 'the listing used up its byte budget for reading the labels inside its files' };
+    }
+    return { limit };
+  }
+
+  /** Count bytes a download pulled (or may have pulled, when it failed) against the total. */
+  charge(bytes: number): void {
+    this.remaining -= bytes;
+  }
 }
 
 /** True for a message class whose body is encrypted (S/MIME envelope or Rights Management). */
@@ -286,23 +345,35 @@ export class LabelGate {
   }
 
   /**
-   * The verdict a read of this drive item would reach (readDriveFile), without
-   * returning anything: the label Graph reports, then, unless that is already
-   * blocked, the label inside the file's bytes. A download that fails, including
-   * a file over the read cap, leaves the label unknown and refuses the item.
+   * The verdict a read would reach on a listed file whose reported label is not
+   * blocked: the label inside its bytes, downloaded under the listing's budget. A
+   * download the budget doesn't allow, or that fails, leaves the label unknown and
+   * refuses the item.
    */
-  private async judgeDriveItemAsRead(graph: GraphLike, itemPath: string, name: string | undefined, size: number | undefined): Promise<Refusal> {
-    if (!isLabelCapableFile(name)) return this.judge([]);
-    const reported = await extractDriveItemLabels(graph, itemPath);
-    const early = await this.judge('labels' in reported ? reported.labels : []);
-    if (early) return early;
+  private async judgeListedDriveBytes(
+    graph: GraphLike,
+    budget: ListingInspectionBudget,
+    itemPath: string,
+    name: string | undefined,
+    size: number | undefined,
+    reported: { labels: string[] } | { unreadable: string },
+  ): Promise<Refusal> {
+    if (size !== undefined && size > maxReadFileBytes()) {
+      return this.judge([], 'the file is over the read size limit, so the label inside it could not be read');
+    }
+    const allowance = budget.allow(size);
+    if ('refused' in allowance) return this.judge([], `${allowance.refused}, so the label inside the file was not read`);
     let bytes: Buffer;
     try {
-      bytes = await readDriveFileContent(graph, `${itemPath}/content`, { name, size });
+      bytes = await readDriveFileContent(graph, `${itemPath}/content`, { name, size }, allowance.limit, budget.signal);
     } catch (err) {
-      const why = err instanceof FileTooLargeError ? 'the file is over the read size limit' : 'the file could not be downloaded';
+      budget.charge(Math.min(size ?? allowance.limit, allowance.limit));
+      const why = budget.signal.aborted
+        ? LISTING_OUT_OF_TIME
+        : err instanceof FileTooLargeError ? LISTING_FILE_TOO_LARGE : 'the file could not be downloaded';
       return this.judge([], `${why}, so the label inside it could not be read`);
     }
+    budget.charge(bytes.length);
     return this.judgeDriveItem(graph, itemPath, name, bytes, reported);
   }
 
@@ -313,19 +384,44 @@ export class LabelGate {
    * label Graph reports and the label inside its bytes, because Graph reports no
    * label for a file labelled before label support was on or while a new label
    * replicates. Folders carry no sensitivity label and pass. Each drop is audited.
+   *
+   * The reported labels are read five files at a time. The downloads run one at a
+   * time under a ListingInspectionBudget, so a listing holds one bounded file in
+   * memory, pulls a bounded total, and stops by a deadline. A file the budget
+   * can't cover is dropped, not listed unchecked.
    */
   async filterDriveListing<T extends { id?: string; name?: string; type: string; size?: number | null }>(graph: GraphLike, items: T[], itemPathOf: (item: T) => string | null): Promise<T[]> {
     const files = items.filter((it) => it.type === 'file');
     if (files.length === 0 || !(await this.active())) return items;
-    const verdicts = await mapLimit(files, CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
+    type Verdict = { refusal: Refusal; resource: string };
+    type Pending = { path: string; reported: { labels: string[] } | { unreadable: string } };
+    const first = await mapLimit(files, CHECK_CONCURRENCY, async (item): Promise<Verdict | Pending> => {
       const path = itemPathOf(item);
       if (!path) {
         if (!isLabelCapableFile(item.name)) return { refusal: await this.judge([]), resource: '' };
         return { refusal: await this.judge([], 'the file could not be addressed to read its label'), resource: `item:${item.id ?? 'unknown'}` };
       }
-      const size = typeof item.size === 'number' ? item.size : undefined;
-      return { refusal: await this.judgeDriveItemAsRead(graph, path, item.name, size), resource: path };
+      if (!isLabelCapableFile(item.name)) return { refusal: await this.judge([]), resource: path };
+      const reported = await extractDriveItemLabels(graph, path);
+      // A blocked label Graph reports drops the file before a byte is pulled.
+      const early = await this.judge('labels' in reported ? reported.labels : []);
+      if (early) return { refusal: early, resource: path };
+      return { path, reported };
     });
+    const budget = new ListingInspectionBudget();
+    const verdicts: Verdict[] = [];
+    for (let i = 0; i < files.length; i++) {
+      // eslint-disable-next-line security/detect-object-injection -- i is a numeric index into the parallel local arrays
+      const v = first[i];
+      // eslint-disable-next-line security/detect-object-injection -- i is a numeric index into the parallel local arrays
+      const item = files[i];
+      if ('resource' in v) {
+        verdicts.push(v);
+        continue;
+      }
+      const size = typeof item.size === 'number' ? item.size : undefined;
+      verdicts.push({ refusal: await this.judgeListedDriveBytes(graph, budget, v.path, item.name, size, v.reported), resource: v.path });
+    }
     const dropped = new Set<T>();
     files.forEach((item, i) => {
       // eslint-disable-next-line security/detect-object-injection -- i is the forEach index into the parallel verdicts array
@@ -416,24 +512,45 @@ export class LabelGate {
    * that label is blocked or unreadable, so the list names only what
    * get_attachments would return. Each drop is audited. `messagePath` is the
    * message's Graph path; each attachment is read at `${messagePath}/attachments/{id}`.
+   * The reads run one at a time under a ListingInspectionBudget, as for a folder
+   * listing, and an attachment the budget can't cover is dropped.
    */
-  async filterAttachments<T extends { id?: string; name?: string; '@odata.type'?: string }>(graph: GraphLike, messagePath: string, items: T[]): Promise<T[]> {
+  async filterAttachments<T extends { id?: string; name?: string; size?: number | null; '@odata.type'?: string }>(graph: GraphLike, messagePath: string, items: T[]): Promise<T[]> {
     if (!(await this.active())) return items;
     await this.assertOutlookItem(graph, messagePath);
     if (items.length === 0) return items;
-    const verdicts = await mapLimit(items, CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
+    const budget = new ListingInspectionBudget();
+    const verdicts: Array<{ refusal: Refusal; resource: string }> = [];
+    for (const item of items) {
       const type = item['@odata.type'];
       const plainFile = type === '#microsoft.graph.fileAttachment' && !isLabelCapableFile(item.name);
-      if (type === '#microsoft.graph.referenceAttachment' || plainFile) return { refusal: await this.judge([]), resource: messagePath };
-      if (!item.id) return { refusal: await this.judge([], 'the attachment has no id to read its label by'), resource: messagePath };
-      const path = `${messagePath}/attachments/${item.id}`;
-      try {
-        const { meta, bytes } = await readMailAttachmentBytes(graph, path);
-        return { refusal: bytes ? await this.judgeAttachment({ name: meta.name, attachmentType: meta.attachmentType }, bytes) : await this.judge([]), resource: path };
-      } catch {
-        return { refusal: await this.judge([], 'Microsoft Graph could not read the attachment to check its label'), resource: path };
+      if (type === '#microsoft.graph.referenceAttachment' || plainFile) {
+        verdicts.push({ refusal: await this.judge([]), resource: messagePath });
+        continue;
       }
-    });
+      if (!item.id) {
+        verdicts.push({ refusal: await this.judge([], 'the attachment has no id to read its label by'), resource: messagePath });
+        continue;
+      }
+      const path = `${messagePath}/attachments/${item.id}`;
+      const size = typeof item.size === 'number' ? item.size : undefined;
+      const allowance = budget.allow(size);
+      if ('refused' in allowance) {
+        verdicts.push({ refusal: await this.judge([], `${allowance.refused}, so the label inside the attachment was not read`), resource: path });
+        continue;
+      }
+      try {
+        const { meta, bytes } = await readMailAttachmentBytes(graph, path, allowance.limit, budget.signal);
+        budget.charge(bytes?.length ?? 0);
+        verdicts.push({ refusal: bytes ? await this.judgeAttachment({ name: meta.name, attachmentType: meta.attachmentType }, bytes) : await this.judge([]), resource: path });
+      } catch (err) {
+        budget.charge(Math.min(size ?? allowance.limit, allowance.limit));
+        const why = budget.signal.aborted
+          ? LISTING_OUT_OF_TIME
+          : err instanceof AttachmentTooLargeError ? LISTING_FILE_TOO_LARGE : 'Microsoft Graph could not read the attachment';
+        verdicts.push({ refusal: await this.judge([], `${why}, so the label inside it could not be read`), resource: path });
+      }
+    }
     return items.filter((_item, i) => {
       // eslint-disable-next-line security/detect-object-injection -- i is the filter index into the parallel verdicts array
       const v = verdicts[i];

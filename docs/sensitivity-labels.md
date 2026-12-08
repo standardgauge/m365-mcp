@@ -146,7 +146,9 @@ A refusal is the default whenever the label is in doubt:
 - A failed read of a message's or event's label refuses the item. A list drops it.
   The same goes for a listed file or attachment whose label read fails, and
   for a listed file that can't be downloaded to read the label inside it,
-  including one over the read size limit (`MAX_READ_FILE_BYTES`).
+  including one over the read size limit (`MAX_READ_FILE_BYTES`), and for a
+  listed file or attachment the listing's download budget can't cover (see
+  Cost).
 - If the blocked-label list itself can't be read from storage, every checked item
   is refused, the same way the deny list fails closed.
 
@@ -175,11 +177,33 @@ With a label blocked, each checked file is one extra Graph call
 search with `maxResults` 25 makes up to 26 extra calls. A folder listing checks
 each file of a type that carries labels on the page the way a read does: one
 `extractSensitivityLabels` call, then a download to read the label inside the
-file, unless the reported label is already blocked. So a folder of 200 Office
-files makes 200 extra calls and 200 downloads. Checking only what Graph reports
-would name files a read refuses: Graph reports no label for a file labelled
-before label support was on, or while a new label replicates. An attachment list reads each Office or PDF
-attachment and each attached email to find its label, which downloads it. A hit,
+file, unless the reported label is already blocked. Checking only what Graph
+reports would name files a read refuses: Graph reports no label for a file
+labelled before label support was on, or while a new label replicates.
+
+Those downloads are bounded per listing, because a listing returns no content
+and must not cost what 200 reads would. The `extractSensitivityLabels` calls run
+five at a time; the downloads run one at a time, so a listing holds at most one
+file in memory. Each listing also has a per-file cap, a total byte budget and a
+deadline, set by the settings below. A file over the per-file cap, one the
+remaining budget can't cover, and every file still unchecked at the deadline are
+dropped from the listing (fail closed) and audited with the reason. With the
+defaults a folder of 200 Office files downloads 64 MB at most, and large
+unlabelled files late in a big folder can drop out of its listing while label
+blocking is on. They stay readable by id, and an operator who needs them listed
+can raise the budget.
+
+| Setting | Default | Bounds |
+|---|---|---|
+| `LABEL_LISTING_MAX_FILE_BYTES` | `33554432` (32 MB) | Largest file or attachment a listing downloads to read its label. A listed size over it is dropped before any download, and a download stops as soon as its bytes cross it |
+| `LABEL_LISTING_MAX_TOTAL_BYTES` | `67108864` (64 MB) | Bytes one listing may download across all its files or attachments |
+| `LABEL_LISTING_DEADLINE_MS` | `60000` | Time one listing may spend on those downloads, well under the 240 second ingress timeout |
+
+Unset, `0` or invalid values use the default, so a typo never removes a bound.
+
+An attachment list reads each Office or PDF
+attachment and each attached email to find its label, which downloads it,
+under the same one-at-a-time budget. A hit,
 message, file, event or attachment dropped for its label leaves the page short
 rather than fetching more.
 
