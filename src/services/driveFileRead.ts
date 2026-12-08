@@ -15,6 +15,7 @@
  */
 
 import type { Client } from '@microsoft/microsoft-graph-client';
+import { chunksUntil, untilAborted, withSignal } from './deadline.js';
 
 type GraphLike = Pick<Client, 'api'>;
 
@@ -59,12 +60,15 @@ export interface DriveFileMetadata {
  * Download the content at `contentPath` (a Graph `.../items/{id}/content` path), refusing
  * with FileTooLargeError when `metadata.size` or the streamed byte count exceeds the cap.
  * The caller has already fetched `metadata` and run the deny-list and is-a-file checks.
+ * A `signal` is attached to the request and raced against every await, so an abort
+ * rejects with its reason even when the request or the stream has stalled.
  */
 export async function readDriveFileContent(
   graph: GraphLike,
   contentPath: string,
   metadata: DriveFileMetadata,
   limit: number = maxReadFileBytes(),
+  signal?: AbortSignal,
 ): Promise<Buffer> {
   const name = metadata.name ?? '';
   if (typeof metadata.size === 'number' && metadata.size > limit) {
@@ -72,10 +76,13 @@ export async function readDriveFileContent(
   }
 
   // Throwing out of for-await calls the iterator's return(), which destroys the stream.
-  const stream = (await graph.api(contentPath).getStream()) as AsyncIterable<unknown>;
+  const request = withSignal(graph.api(contentPath), signal);
+  const stream = (await untilAborted(request.getStream() as Promise<unknown>, signal)) as AsyncIterable<unknown>;
   const chunks: Buffer[] = [];
   let total = 0;
-  for await (const chunk of stream) {
+  // A caller with a deadline (the label check on a listing) is released on time,
+  // whether the stream is still yielding or has stopped.
+  for await (const chunk of chunksUntil(stream, signal)) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
     total += buf.length;
     // The metadata size can be stale or absent; don't trust it to bound the download.

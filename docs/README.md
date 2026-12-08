@@ -22,6 +22,10 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   cannot list equipment
 - [SharePoint search access controls](sharepoint-search-access-controls.md) —
   how deny lists and the site allow-list apply to both search surfaces
+- [Sensitivity label blocking](sensitivity-labels.md) — refusing files, mail
+  and events that carry a Purview label the organization blocks from AI: setting
+  the list, what is checked, fail-closed rules, tenant prerequisites, how
+  encrypted files come back through Graph, and what is not covered
 - [Using this server from Claude Cowork](claude-cowork.md) — installing the
   desktop extension for Cowork sessions, checking the connection, and the
   instructions block that makes this server the source of truth

@@ -19,6 +19,7 @@ import { authenticateRequest, AuthResult } from './authMiddleware.js';
 import { logAccess } from './auditLog.js';
 import { auditClientAddress } from './clientAddress.js';
 import { ValidationError } from './opaqueId.js';
+import { SensitivityLabelBlockedError } from './sensitivityLabels.js';
 import { SessionStoreUnavailableError, SESSION_STORE_RETRY_AFTER_S } from './sessionStoreError.js';
 
 export type ServiceCategory = 'mail' | 'sharepoint' | 'onedrive' | 'calendar' | 'onenote' | 'contacts' | 'teams' | 'planner';
@@ -389,6 +390,10 @@ export function withPolicyEnforcement(
       context.error(`[${service}] handler error:`, message);
       if (err instanceof ValidationError) {
         return { status: 400, jsonBody: { error: message } };
+      }
+      // A blocked or unreadable sensitivity label. The gate has already audited it.
+      if (err instanceof SensitivityLabelBlockedError) {
+        return { status: 403, jsonBody: { error: message } };
       }
       // Storage could not authenticate the request: a server error, never a 401.
       if (err instanceof SessionStoreUnavailableError) {

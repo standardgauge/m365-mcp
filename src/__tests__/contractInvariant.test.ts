@@ -64,6 +64,9 @@ function makeChain(path: string) {
 
 const mockAuthenticateRequest = jest.fn<() => Promise<unknown>>();
 
+// No blocked sensitivity labels: the label gate stays out of the way (sensitivityLabels.ts).
+jest.mock('../services/labelPolicy.js', () => ({ loadBlockedLabelIds: async () => new Set<string>() }));
+
 jest.mock('../services/telemetry.js', () => ({}));
 jest.mock('../services/authMiddleware.js', () => ({
   authenticateRequest: () => mockAuthenticateRequest(),

@@ -102,6 +102,9 @@ const mockCreateGraphClient = jest.fn(() => ({ api: (path: string) => makeChain(
 
 // telemetry.js patches console at import time — stub it.
 // The outbound policy is covered in outboundPolicy.test.ts; here it allows everything.
+// No blocked sensitivity labels: the label gate stays out of the way (sensitivityLabels.ts).
+jest.mock('../services/labelPolicy.js', () => ({ loadBlockedLabelIds: async () => new Set<string>() }));
+
 jest.mock('../services/outboundPolicy.js', () => ({
   ...jest.requireActual<typeof import('../services/outboundPolicy.js')>('../services/outboundPolicy.js'),
   enforceOutboundPolicy: () => Promise.resolve(),

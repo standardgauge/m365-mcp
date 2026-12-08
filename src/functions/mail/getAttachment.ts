@@ -7,6 +7,7 @@ import { withPolicyEnforcement } from '../../services/policyEnforcement.js';
 import { resolveMailFolderName } from '../../services/containerResolver.js';
 import { assertOpaqueId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
+import { LabelGate } from '../../services/sensitivityLabels.js';
 import { withSecurity } from '../../services/securityHeaders.js';
 import { readMailAttachment } from '../../services/mailAttachmentContent.js';
 
@@ -50,9 +51,13 @@ async function getAttachmentHandler(
     }
   }
 
+  const gate = new LabelGate({ tenantId: await getTenantId(userId), session: auth.session, subject: denySubject, operation: 'mail.get', source: 'http' });
   if (attachmentId) {
-    // Fetch a specific attachment (file bytes, or raw MIME for an attached email)
-    const attachment = await readMailAttachment(graph, `${basePath}/attachments/${attachmentId}`);
+    // Fetch a specific attachment (file bytes, or raw MIME for an attached email),
+    // refused when the message or the attachment carries a blocked sensitivity label.
+    await gate.assertOutlookItem(graph, basePath);
+    const attachmentPath = `${basePath}/attachments/${attachmentId}`;
+    const attachment = await readMailAttachment(graph, attachmentPath, (att, bytes) => gate.assertAttachment(attachmentPath, att, bytes));
     return { status: 200, jsonBody: attachment };
   } else {
     // List all attachments on the message
@@ -61,8 +66,10 @@ async function getAttachmentHandler(
       .select('id,name,contentType,size')
       .get();
 
+    // Names and sizes are metadata: refuse a blocked message's list, drop attachments whose own label is blocked.
+    const listed = await gate.filterAttachments(graph, basePath, result.value ?? []);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const attachments = (result.value ?? []).map((a: any) => ({
+    const attachments = listed.map((a: any) => ({
       id: a.id,
       name: a.name,
       contentType: a.contentType,
