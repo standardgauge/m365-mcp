@@ -6,6 +6,7 @@ import { withPolicyEnforcement } from '../../services/policyEnforcement.js';
 import { assertOpaqueId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
 import { withSecurity } from '../../services/securityHeaders.js';
+import { LabelGate } from '../../services/sensitivityLabels.js';
 
 interface OneDriveItem {
   id: string;
@@ -64,7 +65,11 @@ async function listOneDriveItemsHandler(
     };
   });
 
-  const allowed = await filterDeniedPaths(await getTenantId(userId), userId, 'onedrive', items);
+  const tenantId = await getTenantId(userId);
+  const denied = await filterDeniedPaths(tenantId, userId, 'onedrive', items);
+  // A file whose sensitivity label is blocked is dropped, name and all.
+  const allowed = await new LabelGate({ tenantId, session: auth.session, subject: userId, operation: 'onedrive.list', source: 'http' })
+    .filterDriveItems(graph, denied, (it) => `/me/drive/items/${it.id}`);
 
   const folders = allowed.filter(i => i.type === 'folder');
   const files = allowed.filter(i => i.type === 'file');

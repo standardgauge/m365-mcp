@@ -42,6 +42,14 @@ An agent connected through this server can never:
    or edit keys, change email settings, or sign its owner out.
 8. **Reach another tenant.** Each instance serves one Entra tenant and refuses
    accounts whose home tenant is different.
+9. **Read a file, message or event carrying a blocked sensitivity label.** An
+   administrator lists the Purview labels agents may never read. A OneDrive or
+   SharePoint file, an email, an attachment or a calendar event carrying one is
+   refused before its content, its preview, a search hit, its name in a listing
+   or a reply quoting it is returned, and the refusal is audited with the label id. When the label can't
+   be read, for a file type that carries labels or an encrypted message, the item
+   is refused. Users and agent keys can add labels; only an administrator removes
+   the administrator's. See [sensitivity label blocking](sensitivity-labels.md).
 
 ## What gets recorded
 
@@ -68,10 +76,18 @@ These are gaps, stated so nobody reads them as covered.
 - **Conditional Access is evaluated at sign-in**, not each time an agent key is
   used, so a copied key keeps working from a non-compliant device until it is
   revoked or expires.
-- **No sensitivity-label awareness and no DLP.** The server applies Graph
-  permissions and its own deny lists. An encrypted or labelled file comes back
-  as Graph returns it to that user, and nothing inspects content for regulated
-  data before it reaches the model.
+- **No DLP.** Nothing inspects content for regulated data before it reaches
+  the model. Sensitivity label blocking (item 9) checks labels, not content, so
+  unlabelled content is returned as Graph gives it to the user.
+- **Sensitivity labels are not checked everywhere.** Item 9 covers content
+  reads, previews, search hits, attachments, reply drafts, and the file, event
+  and attachment listings. Writes, moves and deletes of labelled items are not
+  refused, and OneNote, Planner, Teams, contacts and SharePoint list items carry
+  no label check. Only Office files (Open XML and legacy binary) and PDF are
+  checked. The check also depends on the
+  tenant having sensitivity labels for SharePoint and OneDrive turned on. Nothing
+  is checked until an administrator lists a label. The
+  [label doc](sensitivity-labels.md#what-it-does-not-cover) has the full list.
 - **Draft mode binds the agent, not the user's token.** The web UI's
   settings route accepts send mode from anyone holding the user's session
   token, because that is how the user changes it. No tool returns that token,
@@ -101,7 +117,7 @@ point to. It never means the requirement is met.
 
 | Requirement | What the server does | Gap, or left to you |
 |---|---|---|
-| (a)(1) Access control | Delegated tokens only, so Graph applies each user's own permissions. Deny lists, per-service read-only, the SharePoint allow-list and agent keys narrow what an agent reaches below that. | Who has access to what in Microsoft 365 itself is the tenant's configuration. |
+| (a)(1) Access control | Delegated tokens only, so Graph applies each user's own permissions. Deny lists, per-service read-only, the SharePoint allow-list and agent keys narrow what an agent reaches below that. Blocked sensitivity labels keep labelled content from agents altogether. | Who has access to what in Microsoft 365 itself is the tenant's configuration, and labelling the content is the tenant's Purview programme. |
 | (a)(2)(i) Unique user identification | Every user signs in individually through Entra. Each device gets its own session, and each agent key is named on its audit rows. | None in the server. |
 | (a)(2)(ii) Emergency access procedure | Nothing specific. | Gap. Yours to define. |
 | (a)(2)(iii) Automatic logoff | 30-day absolute session cap; keys expire on their chosen lifetime; logout and key revocation end a session on every replica within 30 seconds while storage is reachable. | Gap: no idle timeout. |
@@ -115,6 +131,6 @@ point to. It never means the requirement is met.
 
 | Theme | What the server does | Gap, or left to you |
 |---|---|---|
-| Access to customer information (Regulation S-P safeguards, 17 CFR 248.30) | The same access controls as above: delegated tokens, deny lists, read-only services, the site allow-list, agent keys no wider than their owner. | Written policies, incident response and vendor oversight are the firm's. |
+| Access to customer information (Regulation S-P safeguards, 17 CFR 248.30) | The same access controls as above: delegated tokens, deny lists, read-only services, the site allow-list, agent keys no wider than their owner, and blocked sensitivity labels. | Written policies, incident response and vendor oversight are the firm's. |
 | Supervision (FINRA Rule 3110) | Draft mode puts a person between the agent and delivery, and can be enforced by an administrator. The outbound policy limits invitations and Teams messages to internal recipients or blocks them. The audit log gives a supervisor a record of what each agent did and was refused. | Gap: the server does no supervisory review. A user in send mode, or a channel the policy allows, delivers without one. |
 | Books and records (SEC Rules 17a-4 and 204-2, FINRA Rule 4511) | Mail and Teams messages are sent from the user's own account in your tenant, so the tenant's journaling and retention see them like any other. | Gap: the server keeps no archive, and the REST send route can skip Sent Items. Capture and retention belong to your archiving. |

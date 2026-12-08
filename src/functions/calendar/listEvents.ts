@@ -7,6 +7,7 @@ import { assertOpaqueId, encodeGraphId } from '../../services/opaqueId.js';
 import { resolveWindow } from '../../services/calendarWindow.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
 import { withSecurity } from '../../services/securityHeaders.js';
+import { LabelGate } from '../../services/sensitivityLabels.js';
 
 async function listEventsHandler(
   request: HttpRequest,
@@ -58,7 +59,7 @@ async function listEventsHandler(
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const events = (result.value ?? []).map((e: any) => ({
+  const mapped = (result.value ?? []).map((e: any) => ({
     id: e.id,
     subject: e.subject,
     start: e.start,
@@ -69,6 +70,9 @@ async function listEventsHandler(
     isAllDay: e.isAllDay ?? false,
     webLink: e.webLink,
   }));
+  // An event whose sensitivity label is blocked is dropped, subject and all.
+  const events = await new LabelGate({ tenantId, session: auth.session, subject: userId, operation: 'calendar.list', source: 'http' })
+    .filterOutlookItems(graph, '/me/events', mapped as { id?: string }[]);
 
   return { status: 200, jsonBody: { events, count: events.length } };
 }

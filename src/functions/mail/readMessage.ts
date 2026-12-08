@@ -7,6 +7,7 @@ import { withPolicyEnforcement } from '../../services/policyEnforcement.js';
 import { resolveMailFolderName } from '../../services/containerResolver.js';
 import { assertOpaqueId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
+import { LabelGate } from '../../services/sensitivityLabels.js';
 import { withSecurity } from '../../services/securityHeaders.js';
 
 async function readMessageHandler(
@@ -49,6 +50,9 @@ async function readMessageHandler(
       };
     }
   }
+
+  const gate = new LabelGate({ tenantId: await getTenantId(userId), session: auth.session, subject: denySubject, operation: 'mail.get', source: 'http' });
+  await gate.assertOutlookItem(graph, `${base}/messages/${messageId}`);
 
   return {
     status: 200,

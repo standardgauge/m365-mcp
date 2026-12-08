@@ -34,6 +34,18 @@ forward on its image alone.
   off or at a chosen lead time instead of always getting the mailbox default.
   `get_event` returns both. The REST routes under `/api/calendar/events` accept
   and return the same fields.
+- Sensitivity label blocking. An administrator lists Purview label ids
+  (admin console, Global Deny List > Blocked Sensitivity Labels, or deny-list
+  type `label`; `DEFAULT_BLOCKED_SENSITIVITY_LABELS` for a deployment default),
+  and any OneDrive or SharePoint file, message, attachment or event carrying one
+  is refused before its content, preview, search hit or reply draft is returned,
+  and dropped from file, event and attachment listings. Office files are checked
+  in both Open XML and legacy binary formats, and PDF labels are read from
+  compressed metadata too.
+  Users and agent keys can add labels but not remove the administrator's. It
+  fails closed when a label can't be read, and every refusal is audited with the
+  label id. Off until a label is listed, and then it costs one Graph call per
+  checked item ([docs/sensitivity-labels.md](docs/sensitivity-labels.md)).
 
 ### Security
 

@@ -73,7 +73,16 @@ async function readStream(stream: AsyncIterable<unknown>): Promise<Buffer> {
  * attachment resource, e.g. `/me/messages/{messageId}/attachments/{attachmentId}`.
  * The caller is responsible for the deny-list check on the parent message.
  */
-export async function readMailAttachment(graph: GraphLike, attachmentPath: string): Promise<MailAttachmentContent> {
+/**
+ * Called with an attachment's raw bytes before they are encoded for the response.
+ * Throwing refuses the attachment; the sensitivity label gate uses it.
+ */
+export type AttachmentInspector = (
+  attachment: { name?: string; attachmentType: AttachmentKind; contentType: string },
+  bytes: Buffer,
+) => Promise<void>;
+
+export async function readMailAttachment(graph: GraphLike, attachmentPath: string, inspect?: AttachmentInspector): Promise<MailAttachmentContent> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const att: any = await graph.api(attachmentPath).get();
   const attachmentType = kindOf(att['@odata.type']);
@@ -87,9 +96,12 @@ export async function readMailAttachment(graph: GraphLike, attachmentPath: strin
     // An attached Outlook item has no contentBytes; its raw MIME is served at /$value.
     const mime: string = att.contentType ?? 'message/rfc822';
     const bytes = await readStream(await graph.api(`${attachmentPath}/$value`).getStream());
+    if (inspect) await inspect({ name: att.name, attachmentType, contentType: mime }, bytes);
     return { ...meta, contentType: mime, ...encodeContent(bytes, mime) };
   }
 
   const mime: string = att.contentType ?? 'application/octet-stream';
-  return { ...meta, contentType: mime, ...encodeContent(Buffer.from(att.contentBytes ?? '', 'base64'), mime) };
+  const bytes = Buffer.from(att.contentBytes ?? '', 'base64');
+  if (inspect) await inspect({ name: att.name, attachmentType, contentType: mime }, bytes);
+  return { ...meta, contentType: mime, ...encodeContent(bytes, mime) };
 }

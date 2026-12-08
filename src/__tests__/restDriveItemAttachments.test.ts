@@ -43,6 +43,9 @@ function graphApi(path: string) {
   return chain;
 }
 
+// No blocked sensitivity labels: the label gate stays out of the way (sensitivityLabels.ts).
+jest.mock('../services/labelPolicy.js', () => ({ loadBlockedLabelIds: async () => new Set<string>() }));
+
 jest.mock('../services/tokenCache.js', () => ({
   getValidAccessTokenForSession: () => Promise.resolve('access-token'),
   getTenantIdFromSession: () => 'test-tenant',

@@ -8,10 +8,12 @@ import {
   searchFetchSize,
   siteRelativePathFromWebUrl,
   filterHitsToAllowedSites,
+  searchHitItemPath,
 } from '../../services/sharepointSearch.js';
 import { withPolicyEnforcement } from '../../services/policyEnforcement.js';
 import { assertOpaqueId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
+import { LabelGate } from '../../services/sensitivityLabels.js';
 import { withSecurity } from '../../services/securityHeaders.js';
 
 interface SearchResult {
@@ -97,7 +99,10 @@ async function searchSharepointHandler(
   // the deny list), then deny-list. Slice to maxResults last (over-fetch).
   const siteFiltered = filterHitsToAllowedSites(items, scopeSites);
   const pathResolved = siteFiltered.filter((it) => typeof it.path === 'string' && it.path.length > 0);
-  const allowed = (await filterDeniedSearchHits(tenantId, userId, pathResolved)).slice(0, maxResults);
+  const candidates = (await filterDeniedSearchHits(tenantId, userId, pathResolved)).slice(0, maxResults);
+  // A hit carries a content summary: drop hits whose sensitivity label is blocked or unreadable.
+  const allowed = await new LabelGate({ tenantId, session: auth.session, subject: userId, operation: 'sharepoint.get', source: 'http' })
+    .filterDriveItems(graph, candidates, (it) => searchHitItemPath(hits, it.id));
 
   return { status: 200, jsonBody: { results: allowed, count: allowed.length } };
 }
