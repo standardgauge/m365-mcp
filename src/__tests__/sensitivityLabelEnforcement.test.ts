@@ -25,8 +25,9 @@ let fileLabels: string[] = [];
 let fileName = 'deal.docx';
 /** Label ids per drive item id, for listings; absent = `fileLabels`. */
 let fileLabelsById: Record<string, string[]> = {};
-/** Label header per event id; absent = unlabelled. */
+/** Label header per event id; absent = unlabelled, `UNREADABLE` = the label read fails. */
 let eventLabels: Record<string, string> = {};
+const UNREADABLE = 'unreadable';
 /** Label header per message id; absent = unlabelled. */
 let messageLabels: Record<string, string> = {};
 const graphCalls: string[] = [];
@@ -61,7 +62,11 @@ function graphApi(path: string) {
         const labels = fileLabelsById[id] ?? fileLabels;
         return { value: { labels: labels.map((sensitivityLabelId) => ({ sensitivityLabelId })) } };
       }
+      if (path.endsWith('/events')) return { id: 'e-new' };
       throw new Error(`unexpected POST ${path}`);
+    },
+    delete: async () => {
+      graphCalls.push(`DELETE ${path}`);
     },
     get: async () => {
       graphCalls.push(`GET ${path}`);
@@ -105,6 +110,7 @@ function graphApi(path: string) {
       if (ev) {
         if (expanded) {
           const header = eventLabels[ev[1]];
+          if (header === UNREADABLE) throw Object.assign(new Error('label read failed'), { statusCode: 500 });
           return { id: ev[1], singleValueExtendedProperties: header ? [{ id: 'String {00020386-0000-0000-C000-000000000046} Name msip_labels', value: header }] : [] };
         }
         return { id: ev[1], subject: 'Board', body: { content: SECRET } };
@@ -151,6 +157,10 @@ jest.mock('../services/denyList.js', () => ({
 }));
 jest.mock('../services/mailboxOwner.js', () => ({ resolveDenySubject: async (_g: unknown, userId: string) => userId }));
 jest.mock('../services/calendarAccess.js', () => ({ checkCalendarAccess: async () => null }));
+jest.mock('../services/outboundPolicy.js', () => ({
+  ...jest.requireActual<typeof import('../services/outboundPolicy.js')>('../services/outboundPolicy.js'),
+  enforceOutboundPolicy: () => Promise.resolve(),
+}));
 jest.mock('../services/tokenCache.js', () => ({
   getTenantId: () => Promise.resolve(TENANT),
   getTenantIdFromSession: () => TENANT,
@@ -374,5 +384,32 @@ describe('mail and calendar', () => {
     expect(r.isError).toBe(true);
     expect(r.text).not.toContain(SECRET);
     expect(deniedRows()[0]).toMatchObject({ operation: 'get_event', reason: `sensitivity label ${BLOCKED} blocked` });
+  });
+
+  it('MCP move_event refuses to copy a blocked event into an unlabelled one', async () => {
+    const r = await callTool('move_event', { eventId: 'e1', calendarId: 'cal-a', targetCalendarId: 'cal-b' });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(LABEL_REFUSAL_PREFIX);
+    expect(r.text).not.toContain(SECRET);
+    expect(graphCalls.filter((c) => c.startsWith('POST') || c.startsWith('DELETE'))).toEqual([]);
+    expect(deniedRows()[0]).toMatchObject({ operation: 'move_event', resource: '/me/calendars/cal-a/events/e1', reason: `sensitivity label ${BLOCKED} blocked` });
+  });
+
+  it('MCP move_event fails closed when the source label cannot be read', async () => {
+    eventLabels = { e1: UNREADABLE };
+    const r = await callTool('move_event', { eventId: 'e1', calendarId: 'cal-a', targetCalendarId: 'cal-b' });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(LABEL_REFUSAL_PREFIX);
+    expect(graphCalls.filter((c) => c.startsWith('POST') || c.startsWith('DELETE'))).toEqual([]);
+    expect(deniedRows()[0]).toMatchObject({ operation: 'move_event', reason: expect.stringMatching(/^sensitivity label unreadable/) });
+  });
+
+  it('MCP move_event moves an unlabelled event', async () => {
+    eventLabels = {};
+    const r = await callTool('move_event', { eventId: 'e2', calendarId: 'cal-a', targetCalendarId: 'cal-b' });
+    expect(r.isError).toBe(false);
+    expect(JSON.parse(r.text)).toMatchObject({ status: 'moved', eventId: 'e-new' });
+    expect(graphCalls).toEqual(expect.arrayContaining(['POST /me/calendars/cal-b/events', 'DELETE /me/calendars/cal-a/events/e2']));
+    expect(deniedRows()).toEqual([]);
   });
 });

@@ -72,6 +72,7 @@ anything. With none blocked, the check makes no Graph calls at all.
 | Replies and forwards | `reply_to_message`, `reply_all_to_message`, `forward_message` | | `msip_labels` on the source message, because the draft quotes it |
 | Attachment content | `get_attachments` with `attachmentId` | `GET /api/mail/messages/{id}/attachments?attachmentId=` | The parent message's `msip_labels`, then the label inside the attachment: Office and PDF metadata for a file, the `msip_labels` header for an attached email |
 | Event body | `get_event` | `GET /api/calendar/events/{id}` | The event's `msip_labels` property |
+| Event moves | `move_event` | | `msip_labels` on the source event. Graph has no native event move, so the tool copies the event and deletes the original, and the copy carries no label: a blocked or unreadable source is refused before anything is written |
 | Folder listings | `list_onedrive`, `list_folders` (with `includeFiles`) | `GET /api/onedrive/folders` | `extractSensitivityLabels` per listed file; a blocked file is dropped, name and all. Folders carry no file label and are listed. The REST SharePoint folder route lists folders only. |
 | Event lists | `list_events` | `GET /api/calendar/events` | `msip_labels` per listed event; a blocked one is dropped, subject and all |
 | Attachment lists | `get_attachments` without `attachmentId` | `GET /api/mail/messages/{id}/attachments` | The parent message's `msip_labels`, which refuses the whole list; then each attachment of a label-capable type, and each attached item, is fetched and judged by the label inside it, and dropped when blocked or unreadable |
@@ -243,7 +244,9 @@ blocked, and that belongs in this doc. Record what you find here.
   listed by name; the cloud file it points to is checked when it is read.
 - **Writes and moves.** Overwriting, moving, renaming or deleting a labelled file
   or message is not refused. Read-only mode and the deny lists are the controls
-  for that.
+  for that. The exception is `move_event`: it moves an event by copying it, and
+  the copy would come out unlabelled, so a blocked event is refused rather than
+  laundered into one `get_event` would return.
 - **OneNote, Planner, Teams and contacts.** No label is read on these.
 - **SharePoint list items** (`list_sharepoint_list_items`) are returned as fields,
   and lists carry no file label.
