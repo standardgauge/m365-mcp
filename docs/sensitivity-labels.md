@@ -116,14 +116,22 @@ A refusal is the default whenever the label is in doubt:
   legacy Office file protected with Rights Management (a `\x06DataSpaces`
   storage) that carries no readable label, and a compound file the reader can't
   parse.
-- A PDF with no label in clear text and a metadata or object stream whose
-  encoding the reader can't positively establish is refused. Only no `/Filter`
-  and a direct `/FlateDecode` without a predictor are decoded. A filter chain,
-  another filter, a `/Filter`, `/DecodeParms` or `/Predictor` given as an
-  indirect reference, an external-file stream, a corrupt stream, and a stream
-  whose `/Type` is itself a reference all count as undecodable. Such a PDF is
-  refused because the label could be in that stream. This is what applies to a
-  PDF mail attachment, which has no Graph report to fall back on.
+- A PDF with no label in clear text and a stream the reader can't decode is
+  refused. The reader tokenizes the file the way a PDF reader does (comments,
+  `#xx` name escapes, strings, nested dictionaries, indirect references), and
+  decodes **every** stream, not only those whose dictionary says they are
+  metadata, because a label reader follows the catalog's `/Metadata` reference
+  to whichever stream it names. A filter or parameter given by reference is
+  resolved. No filter and `/FlateDecode`, with or without a PNG predictor, are
+  decoded. The only streams left unread are images whose filters are all image
+  codecs (`/DCTDecode`, `/JPXDecode`, `/CCITTFaxDecode`, `/JBIG2Decode`). Any
+  other filter or filter chain, a reference that doesn't resolve (an object
+  inside an object stream included), a duplicated dictionary key, an
+  external-file stream, a corrupt or truncated stream, a file the tokenizer
+  can't read, and a `stream` keyword in the raw bytes that the tokenizer didn't
+  reach all make the PDF unreadable. Such a PDF is refused because the label
+  could be in the part that wasn't read. This is what applies to a PDF mail
+  attachment, which has no Graph report to fall back on.
 - A message whose class marks it encrypted (S/MIME envelope, Rights Management)
   and that carries no readable label is refused. A signed-only message is not.
 - A failed read of a message's or event's label refuses the item. A list drops it.

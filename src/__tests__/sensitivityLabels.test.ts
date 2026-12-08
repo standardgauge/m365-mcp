@@ -185,22 +185,75 @@ describe('embedded labels', () => {
     expect(readEmbeddedFileLabels('a.pdf', corrupt)).toMatchObject({ kind: 'unreadable' });
   });
 
-  it('fails closed on a PDF stream whose encoding is given by reference or is not plain Flate', () => {
+  it('resolves a PDF stream filter given by reference, and fails closed when it cannot', () => {
     const deflated = deflateSync(labelledXmp(BLOCKED));
     const filterObj = '2 0 obj\n/FlateDecode\nendobj\n';
-    // codex's reproduction: /Filter as an indirect reference to /FlateDecode.
-    expect(readEmbeddedFileLabels('a.pdf', pdfWithStream('/Type /Metadata /Subtype /XML /Filter 2 0 R', deflated, filterObj))).toMatchObject({ kind: 'unreadable' });
+    // codex's round-two reproduction: /Filter as an indirect reference to /FlateDecode.
+    expect(readEmbeddedFileLabels('a.pdf', pdfWithStream('/Type /Metadata /Subtype /XML /Filter 2 0 R', deflated, filterObj))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(readEmbeddedFileLabels('a.pdf', pdfWithStream('/Type /Metadata /Filter [2 0 R]', deflated, filterObj))).toEqual({ kind: 'labels', labels: [BLOCKED] });
     for (const dict of [
       '/Type /Metadata /Filter [/FlateDecode /ASCIIHexDecode]',
-      '/Type /Metadata /Filter [2 0 R]',
+      '/Type /Metadata /Filter [9 0 R]',
       '/Type /Metadata /Filter /FlateDecode /DecodeParms 3 0 R',
       '/Type /Metadata /Filter /FlateDecode /DecodeParms << /Predictor 2 0 R >>',
       '/Type /Metadata /Filter /FlateDecode /DecodeParms << /Predictor 12 >>',
+      '/Type /Metadata /Filter /FlateDecode /DecodeParms << /Predictor 2 >>',
       '/Type /Metadata /F (meta.xml) /Filter /FlateDecode',
-      // The type is a reference, so the stream might be metadata.
       '/Type 4 0 R /Filter /FlateDecode /Foo 2 0 R',
       '/Type /Metadata /Filter /FlateDecode /DecodeParms << /Columns 4 >> /Filter /LZWDecode',
+      // Every stream is decoded, not only those whose dictionary says metadata.
+      '/Type /XObject /Subtype /Form /Filter /LZWDecode',
+      '/Filter /ASCII85Decode',
     ]) expect({ dict, result: readEmbeddedFileLabels('a.pdf', pdfWithStream(dict, Buffer.from('compressed bytes'))) }).toMatchObject({ dict, result: { kind: 'unreadable' } });
+  });
+
+  it('finds a compressed PDF label however the stream dictionary is spelled', () => {
+    const deflated = deflateSync(labelledXmp(BLOCKED));
+    for (const dict of [
+      // codex's reproduction: comments between the dictionary's tokens.
+      '/Type % comment\n /Metadata /Subtype % comment\n /XML /Filter /FlateDecode',
+      '/Type%c\r/Metadata/Subtype%c\n/XML/Filter%c\n/FlateDecode',
+      '/Filter % c\n [ % c\n /FlateDecode % c\n ]',
+      // A stream that doesn't say what it is, or claims to be something else.
+      '/Filter /FlateDecode',
+      '/Type /XObject /Subtype /Form /Filter /FlateDecode',
+      '/Subtype /Image /Filter /FlateDecode',
+    ]) expect({ dict, result: readEmbeddedFileLabels('a.pdf', pdfWithStream(dict, deflated)) }).toEqual({ dict, result: { kind: 'labels', labels: [BLOCKED] } });
+  });
+
+  it('undoes a PNG predictor on a Flate stream', () => {
+    const xmp = labelledXmp(BLOCKED);
+    const columns = 8;
+    const padded = Buffer.concat([xmp, Buffer.alloc((columns - (xmp.length % columns)) % columns, 0x20)]);
+    const rows: Buffer[] = [];
+    for (let r = 0; r * columns < padded.length; r++) {
+      const row = padded.subarray(r * columns, (r + 1) * columns);
+      const prev = r > 0 ? padded.subarray((r - 1) * columns, r * columns) : Buffer.alloc(columns);
+      // PNG "Up" filter, as xref and object streams are often written.
+      rows.push(Buffer.concat([Buffer.from([2]), Buffer.from(row.map((b, i) => (b - prev[i]) & 0xff))]));
+    }
+    const data = deflateSync(Buffer.concat(rows));
+    expect(data.toString('latin1')).not.toContain('MSIP_Label_');
+    expect(readEmbeddedFileLabels('a.pdf', pdfWithStream(`/Type /Metadata /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns ${columns} >>`, data)))
+      .toEqual({ kind: 'labels', labels: [BLOCKED] });
+  });
+
+  it('passes an unlabelled PDF with images, and fails closed on a PDF it cannot tokenize', () => {
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x28, 0x3e, 0x00, 0xff, 0xd9]);
+    const content = deflateSync(Buffer.from('BT /F1 12 Tf (Hello) Tj ET', 'latin1'));
+    const pdf = Buffer.concat([
+      Buffer.from(`%PDF-1.7\n%\xe2\xe3\xcf\xd3\n2 0 obj\n<< /Type /XObject /Subtype /Image /Filter /DCTDecode /Length ${jpeg.length} >>\nstream\n`, 'latin1'),
+      jpeg,
+      Buffer.from(`\nendstream\nendobj\n3 0 obj\n<< /Length 4 0 R /Filter /FlateDecode >>\nstream\n`, 'latin1'),
+      content,
+      Buffer.from(`\nendstream\nendobj\n4 0 obj\n${content.length}\nendobj\ntrailer << /Root 1 0 R /ID [<ab12> <cd34>] >>\n%%EOF`, 'latin1'),
+    ]);
+    expect(readEmbeddedFileLabels('a.pdf', pdf)).toEqual({ kind: 'labels', labels: [] });
+    // An unterminated string, a duplicated key, and a stream the tokenizer never reached.
+    expect(readEmbeddedFileLabels('a.pdf', Buffer.from('%PDF-1.7\n1 0 obj\n<< /Title (open >>\nendobj\n%%EOF', 'latin1'))).toMatchObject({ kind: 'unreadable' });
+    expect(readEmbeddedFileLabels('a.pdf', pdfWithStream('/Filter /FlateDecode /Filter /FlateDecode', content))).toMatchObject({ kind: 'unreadable' });
+    const hidden = Buffer.concat([Buffer.from('%PDF-1.7\n1 0 obj\n(a\nstream\n', 'latin1'), content, Buffer.from('\nendstream)\nendobj\n%%EOF', 'latin1')]);
+    expect(readEmbeddedFileLabels('a.pdf', hidden)).toMatchObject({ kind: 'unreadable' });
   });
 
   it('reads PDF names written with # escapes, and counts a label whose value it cannot read', () => {
