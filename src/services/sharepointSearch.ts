@@ -75,6 +75,22 @@ export const SEARCH_DRIVE_ITEM_FIELDS = [
 ] as const;
 
 /**
+ * The Graph item path of a search hit, for the sensitivity label check, from the
+ * raw hits' `parentReference.driveId`. Null when the hit can't be found or
+ * carries no drive, which the label gate treats as unreadable.
+ */
+export function searchHitItemPath(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  hits: Array<{ resource?: any }>,
+  id: string | undefined,
+): string | null {
+  if (!id) return null;
+  const hit = hits.find((h) => h.resource?.id === id);
+  const driveId = hit?.resource?.parentReference?.driveId;
+  return typeof driveId === 'string' && driveId ? `/drives/${driveId}/items/${id}` : null;
+}
+
+/**
  * The widest `size` we will ever ask Microsoft Search for in a single request.
  * The Graph `/search/query` per-request ceiling is 500; we cap well under it so
  * the over-fetch stays cheap while giving the allow-list / deny-list post-filters

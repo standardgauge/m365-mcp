@@ -5,6 +5,7 @@ import { withPolicyEnforcement } from '../../services/policyEnforcement.js';
 import { checkCalendarAccess } from '../../services/calendarAccess.js';
 import { assertOpaqueId, encodeGraphId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
+import { LabelGate } from '../../services/sensitivityLabels.js';
 import { withSecurity } from '../../services/securityHeaders.js';
 import { shapeAttendee } from '../../services/calendarAttendees.js';
 
@@ -44,6 +45,8 @@ async function getEventHandler(
     .api(apiPath)
     .select('id,subject,start,end,location,organizer,attendees,isAllDay,isReminderOn,reminderMinutesBeforeStart,body,webLink')
     .get();
+  await new LabelGate({ tenantId, session: auth.session, subject: userId, operation: 'calendar.get', source: 'http' })
+    .assertOutlookItem(graph, apiPath);
 
   return {
     status: 200,

@@ -55,7 +55,8 @@ jest.mock('../services/denyList.js', () => ({
   clearUserDenyList: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
   agentKeyDenySubject: (keyId: string) => `key:${keyId}`,
   isAgentKeyDenySubject: (s: string) => s.startsWith('key:'),
-  DENY_LIST_TYPES: ['sharepoint', 'mail', 'calendar', 'onedrive', 'onenote', 'contacts', 'teams'],
+  DENY_LIST_TYPES: ['sharepoint', 'mail', 'calendar', 'onedrive', 'onenote', 'contacts', 'teams', 'planner', 'label'],
+  validateDenyEntryValue: jest.requireActual<typeof import('../services/denyList.js')>('../services/denyList.js').validateDenyEntryValue,
 }));
 
 jest.mock('@azure/functions', () => ({
@@ -269,5 +270,30 @@ describe('DELETE /api/manage/deny-list/user — IDOR guard (pre-existing)', () =
 
     expect(res.status).toBe(403);
     expect(mockRemoveUserDenyEntry).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/manage/deny-list/user — sensitivity label entries', () => {
+  const LABEL = '5feba255-812e-446a-ac59-a7044ef827b5';
+
+  it('stores a user-added label id in canonical form', async () => {
+    mockAuthenticateRequest.mockResolvedValue(makeAuth(REQUESTER));
+    const res = await handler(makePostRequest({ type: 'label', path: `{${LABEL.toUpperCase()}}` }), makeContext());
+    expect(res.status).toBe(200);
+    expect(mockAddUserDenyEntry).toHaveBeenCalledWith(REQUESTER, 'label', LABEL, undefined);
+  });
+
+  it('refuses a label entry that is not a label id, so it cannot sit there matching nothing', async () => {
+    mockAuthenticateRequest.mockResolvedValue(makeAuth(REQUESTER));
+    const res = await handler(makePostRequest({ type: 'label', path: 'Highly Confidential' }), makeContext());
+    expect(res.status).toBe(400);
+    expect(mockAddUserDenyEntry).not.toHaveBeenCalled();
+  });
+
+  it('refuses an unknown deny-list type', async () => {
+    mockAuthenticateRequest.mockResolvedValue(makeAuth(REQUESTER));
+    const res = await handler(makePostRequest({ type: 'nonsense', path: 'x' }), makeContext());
+    expect(res.status).toBe(400);
+    expect(mockAddUserDenyEntry).not.toHaveBeenCalled();
   });
 });

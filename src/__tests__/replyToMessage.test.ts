@@ -60,6 +60,9 @@ const mockCreateGraphClient = jest.fn(() => ({
 // telemetry.js has import-time side effects (patches console) — stub it out
 // Routing tests: the delegated-mailbox owner lookup (its own Graph call) is
 // covered by mailboxOwner.test.ts and delegatedDenyList.test.ts.
+// No blocked sensitivity labels: the label gate stays out of the way (sensitivityLabels.ts).
+jest.mock('../services/labelPolicy.js', () => ({ loadBlockedLabelIds: async () => new Set<string>() }));
+
 jest.mock('../services/mailboxOwner.js', () => ({
   resolveDenySubject: (_g: unknown, callerId: string) => Promise.resolve(callerId),
 }));

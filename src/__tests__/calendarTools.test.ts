@@ -45,6 +45,9 @@ const mockCreateGraphClient = jest.fn(() => ({
 }));
 
 // telemetry.js has import-time side effects (patches console) — stub it out
+// No blocked sensitivity labels: the label gate stays out of the way (sensitivityLabels.ts).
+jest.mock('../services/labelPolicy.js', () => ({ loadBlockedLabelIds: async () => new Set<string>() }));
+
 jest.mock('../services/telemetry.js', () => ({}));
 
 jest.mock('../services/authMiddleware.js', () => ({

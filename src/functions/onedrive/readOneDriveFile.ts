@@ -6,7 +6,8 @@ import { withPolicyEnforcement } from '../../services/policyEnforcement.js';
 import { assertOpaqueId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
 import { withSecurity } from '../../services/securityHeaders.js';
-import { FileTooLargeError, readDriveFileContent } from '../../services/driveFileRead.js';
+import { FileTooLargeError } from '../../services/driveFileRead.js';
+import { LabelGate } from '../../services/sensitivityLabels.js';
 
 const TEXT_MIME_PREFIXES = ['text/', 'application/json', 'application/xml', 'application/javascript'];
 
@@ -39,7 +40,8 @@ async function readOneDriveFileHandler(
   const parentPath: string = metadata.parentReference?.path ?? '';
   const filePath = parentPath ? `${parentPath}/${metadata.name}` : `/${metadata.name}`;
 
-  const denied = await isPathDenied(await getTenantId(userId), userId, 'onedrive', filePath);
+  const tenantId = await getTenantId(userId);
+  const denied = await isPathDenied(tenantId, userId, 'onedrive', filePath);
   if (denied) {
     return {
       status: 403,
@@ -53,7 +55,9 @@ async function readOneDriveFileHandler(
 
   let fileBuffer: Buffer;
   try {
-    fileBuffer = await readDriveFileContent(graph, `/me/drive/items/${itemId}/content`, metadata);
+    // Refused first if its sensitivity label is blocked.
+    const gate = new LabelGate({ tenantId, session: auth.session, subject: userId, operation: 'onedrive.get', source: 'http' });
+    fileBuffer = await gate.readDriveFile(graph, `/me/drive/items/${itemId}`, metadata);
   } catch (err) {
     if (err instanceof FileTooLargeError) return { status: 413, jsonBody: { error: err.message } };
     throw err;

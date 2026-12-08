@@ -1,0 +1,253 @@
+/**
+ * Sensitivity label blocking, end to end through the MCP endpoint and the REST
+ * routes: a blocked label stops content before it reaches the caller, on every
+ * surface that returns content or a preview, and each refusal is audited with the
+ * label id. The gate's own rules are in sensitivityLabels.test.ts.
+ */
+
+import { jest } from '@jest/globals';
+import { Readable } from 'node:stream';
+import type { HttpRequest, InvocationContext } from '@azure/functions';
+import type { AuthResult } from '../services/authMiddleware.js';
+import { labelledDocx, msipLabelsHeader } from './fixtures/labelledFiles.js';
+
+const TENANT = 'label-tenant';
+const USER = 'user-label';
+const SESSION = { userId: USER, tenantId: TENANT, email: 'label@example.com' };
+const BLOCKED = '5feba255-812e-446a-ac59-a7044ef827b5';
+const ALLOWED = 'fa781fdf-68c8-43ec-ae08-c4813deb2144';
+const SECRET = 'TOP-SECRET-BODY';
+
+// ── Graph mock ──
+
+let fileLabels: string[] = [];
+/** Label header per message id; absent = unlabelled. */
+let messageLabels: Record<string, string> = {};
+const graphCalls: string[] = [];
+
+function messageResource(id: string) {
+  return {
+    id,
+    subject: `subject ${id}`,
+    from: { emailAddress: { address: 'a@example.com' } },
+    toRecipients: [],
+    ccRecipients: [],
+    receivedDateTime: '2026-12-01T00:00:00Z',
+    bodyPreview: `${SECRET} preview ${id}`,
+    body: { contentType: 'text', content: `${SECRET} ${id}` },
+    parentFolderId: '',
+  };
+}
+
+function graphApi(path: string) {
+  let expanded = false;
+  const chain = {
+    select: () => chain,
+    expand: () => { expanded = true; return chain; },
+    orderby: () => chain,
+    top: () => chain,
+    filter: () => chain,
+    header: () => chain,
+    post: async () => {
+      graphCalls.push(`POST ${path}`);
+      if (path.endsWith('/extractSensitivityLabels')) {
+        return { value: { labels: fileLabels.map((sensitivityLabelId) => ({ sensitivityLabelId })) } };
+      }
+      throw new Error(`unexpected POST ${path}`);
+    },
+    get: async () => {
+      graphCalls.push(`GET ${path}`);
+      if (path === '/me/drive/items/item-1') {
+        return { id: 'item-1', name: 'deal.docx', size: 10, file: { mimeType: 'application/octet-stream' }, parentReference: { path: '/drive/root:' } };
+      }
+      const msg = /\/messages\/([^/]+)$/.exec(path);
+      if (msg) {
+        if (expanded) {
+          const header = messageLabels[msg[1]];
+          return { id: msg[1], singleValueExtendedProperties: header ? [{ id: 'String {00020386-0000-0000-c000-000000000046} Name msip_labels', value: header }] : [] };
+        }
+        return messageResource(msg[1]);
+      }
+      if (path.endsWith('/messages')) return { value: [messageResource('m1'), messageResource('m2')] };
+      const att = /\/attachments\/([^/]+)$/.exec(path);
+      if (att) {
+        return { '@odata.type': '#microsoft.graph.fileAttachment', id: att[1], name: 'deal.docx', size: 10, contentType: 'application/octet-stream', contentBytes: labelledDocx(BLOCKED).toString('base64') };
+      }
+      const ev = /\/events\/([^/]+)$/.exec(path);
+      if (ev) {
+        if (expanded) return { id: ev[1], singleValueExtendedProperties: [{ id: 'String {00020386-0000-0000-C000-000000000046} Name msip_labels', value: msipLabelsHeader(BLOCKED) }] };
+        return { id: ev[1], subject: 'Board', body: { content: SECRET } };
+      }
+      throw new Error(`unexpected GET ${path}`);
+    },
+    getStream: async () => {
+      graphCalls.push(`STREAM ${path}`);
+      return Readable.from([Buffer.from(SECRET)]);
+    },
+  };
+  return chain;
+}
+
+const mockLogAccess = jest.fn();
+
+jest.mock('../services/labelPolicy.js', () => ({ loadBlockedLabelIds: async () => new Set([BLOCKED]) }));
+jest.mock('../services/telemetry.js', () => ({}));
+jest.mock('../services/authMiddleware.js', () => ({
+  authenticateRequest: () => Promise.resolve({ userId: USER, session: SESSION } as unknown as AuthResult),
+  checkGlobalAdmin: () => Promise.resolve(false),
+}));
+jest.mock('../services/serviceSettings.js', () => ({
+  getEnabledServices: () => Promise.resolve(['sharepoint', 'onedrive', 'mail', 'calendar']),
+  getReadOnlyServices: () => Promise.resolve([]),
+  getAllowedSites: () => Promise.resolve([]),
+}));
+jest.mock('../services/userServiceOverrides.js', () => ({
+  isServiceDisabledForUser: () => Promise.resolve(false),
+  getUserServiceOverrides: () => Promise.resolve([]),
+}));
+jest.mock('../services/userMailConfig.js', () => ({ isMailIndexingDisabled: () => Promise.resolve(false) }));
+jest.mock('../services/userEmailSettings.js', () => ({
+  getUserEmailSettings: () => Promise.resolve({ emailOutputMode: 'draft' }),
+  setUserEmailSettings: () => Promise.resolve(undefined),
+}));
+jest.mock('../services/auditLog.js', () => ({
+  logAccess: (e: unknown) => mockLogAccess(e),
+  auditActor: (s: { tenantId?: string; userId: string; email: string }) => ({ tenantId: s.tenantId, userId: s.userId, userEmail: s.email }),
+}));
+jest.mock('../services/denyList.js', () => ({
+  isPathDenied: () => Promise.resolve(false),
+  filterDeniedPaths: (_t: string, _u: string, _s: string, items: unknown[]) => Promise.resolve(items),
+}));
+jest.mock('../services/mailboxOwner.js', () => ({ resolveDenySubject: async (_g: unknown, userId: string) => userId }));
+jest.mock('../services/calendarAccess.js', () => ({ checkCalendarAccess: async () => null }));
+jest.mock('../services/tokenCache.js', () => ({
+  getTenantId: () => Promise.resolve(TENANT),
+  getTenantIdFromSession: () => TENANT,
+  getValidAccessTokenForSession: () => Promise.resolve('fake-token'),
+}));
+jest.mock('../services/graphClient.js', () => ({ createGraphClient: () => ({ api: graphApi }) }));
+jest.mock('../services/securityHeaders.js', () => ({ withSecurity: (handler: unknown) => handler }));
+jest.mock('@azure/functions', () => ({ app: { http: jest.fn() } }));
+
+import { app } from '@azure/functions';
+import '../functions/mcp/mcpEndpoint.js';
+import '../functions/onedrive/readOneDriveFile.js';
+import '../functions/mail/readMessage.js';
+import { LABEL_REFUSAL_PREFIX } from '../services/sensitivityLabels.js';
+
+type Handler = (req: HttpRequest, ctx: InvocationContext) => Promise<{ status: number; jsonBody?: unknown }>;
+const httpMock = app.http as unknown as jest.Mock<(name: string, opts: { handler: Handler }) => void>;
+const routes = new Map(httpMock.mock.calls.map((c) => [c[0], c[1].handler]));
+const route = (name: string): Handler => {
+  const h = routes.get(name);
+  if (!h) throw new Error(`${name} not registered`);
+  return h;
+};
+const ctx = { error: jest.fn(), warn: jest.fn(), log: jest.fn() } as unknown as InvocationContext;
+
+async function callTool(name: string, args: Record<string, unknown>) {
+  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+  const req = { method: 'POST', headers: new Map<string, string>(), text: () => Promise.resolve(body) } as unknown as HttpRequest;
+  const res = await route('mcpEndpoint')(req, ctx);
+  const result = (res.jsonBody as { result?: { content?: Array<{ text: string }>; isError?: boolean } }).result;
+  return { text: result?.content?.[0]?.text ?? '', isError: result?.isError ?? false };
+}
+
+function restRequest(params: Record<string, string>): HttpRequest {
+  return { method: 'GET', url: 'https://example.com/api', query: new URLSearchParams(), params, headers: new Map<string, string>() } as unknown as HttpRequest;
+}
+
+function deniedRows(): Array<Record<string, unknown>> {
+  return mockLogAccess.mock.calls.map((c) => c[0] as Record<string, unknown>).filter((r) => r.result === 'denied');
+}
+
+beforeEach(() => {
+  fileLabels = [];
+  messageLabels = {};
+  graphCalls.length = 0;
+  mockLogAccess.mockReset();
+});
+
+describe('files', () => {
+  it('MCP read_onedrive_file refuses a blocked label before downloading, and audits the label id', async () => {
+    fileLabels = [BLOCKED];
+    const r = await callTool('read_onedrive_file', { itemId: 'item-1' });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(LABEL_REFUSAL_PREFIX);
+    expect(r.text).not.toContain(SECRET);
+    expect(graphCalls.some((c) => c.startsWith('STREAM'))).toBe(false);
+    const rows = deniedRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ operation: 'read_onedrive_file', source: 'mcp', reason: `sensitivity label ${BLOCKED} blocked`, resource: '/me/drive/items/item-1' });
+  });
+
+  it('MCP read_onedrive_file still reads a file whose label is allowed', async () => {
+    fileLabels = [ALLOWED];
+    const r = await callTool('read_onedrive_file', { itemId: 'item-1' });
+    expect(r.isError).toBe(false);
+    expect(deniedRows()).toHaveLength(0);
+  });
+
+  it('REST GET /api/onedrive/files/{id} returns 403 for a blocked label', async () => {
+    fileLabels = [BLOCKED];
+    const res = await route('readOneDriveFile')(restRequest({ itemId: 'item-1' }), ctx);
+    expect(res.status).toBe(403);
+    expect(JSON.stringify(res.jsonBody)).toContain(LABEL_REFUSAL_PREFIX);
+    expect(deniedRows()[0]).toMatchObject({ operation: 'onedrive.get', source: 'http', reason: `sensitivity label ${BLOCKED} blocked` });
+  });
+});
+
+describe('mail and calendar', () => {
+  it('MCP read_message refuses a message with a blocked label', async () => {
+    messageLabels = { m1: msipLabelsHeader(BLOCKED) };
+    const r = await callTool('read_message', { messageId: 'm1' });
+    expect(r.isError).toBe(true);
+    expect(r.text).not.toContain(SECRET);
+    expect(deniedRows()[0]).toMatchObject({ operation: 'read_message', resource: '/me/messages/m1', reason: `sensitivity label ${BLOCKED} blocked` });
+  });
+
+  it('MCP read_message returns an unlabelled message', async () => {
+    const r = await callTool('read_message', { messageId: 'm1' });
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain(SECRET);
+  });
+
+  it('MCP list_messages drops a blocked message and its preview, and keeps the rest', async () => {
+    messageLabels = { m2: msipLabelsHeader(BLOCKED) };
+    const r = await callTool('list_messages', {});
+    expect(r.isError).toBe(false);
+    const parsed = JSON.parse(r.text) as { items: Array<{ id: string }> };
+    expect(parsed.items.map((m) => m.id)).toEqual(['m1']);
+    expect(r.text).not.toContain('preview m2');
+    expect(deniedRows()[0]).toMatchObject({ operation: 'list_messages', resource: '/me/messages/m2' });
+  });
+
+  it('MCP get_attachments refuses an attachment whose own bytes carry a blocked label', async () => {
+    const r = await callTool('get_attachments', { messageId: 'm1', attachmentId: 'a1' });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(LABEL_REFUSAL_PREFIX);
+    expect(deniedRows()[0]).toMatchObject({ operation: 'get_attachments', resource: '/me/messages/m1/attachments/a1' });
+  });
+
+  it('MCP reply_to_message refuses to quote a blocked message into a draft', async () => {
+    messageLabels = { m1: msipLabelsHeader(BLOCKED) };
+    const r = await callTool('reply_to_message', { messageId: 'm1', comment: 'hi' });
+    expect(r.isError).toBe(true);
+    expect(graphCalls.some((c) => c.includes('createReply'))).toBe(false);
+    expect(deniedRows()[0]).toMatchObject({ operation: 'reply_to_message' });
+  });
+
+  it('REST GET /api/mail/messages/{id} returns 403 for a blocked label', async () => {
+    messageLabels = { m1: msipLabelsHeader(BLOCKED) };
+    const res = await route('readMessage')(restRequest({ messageId: 'm1' }), ctx);
+    expect(res.status).toBe(403);
+    expect(JSON.stringify(res.jsonBody)).not.toContain(SECRET);
+  });
+
+  it('MCP get_event refuses an event with a blocked label', async () => {
+    const r = await callTool('get_event', { eventId: 'e1' });
+    expect(r.isError).toBe(true);
+    expect(r.text).not.toContain(SECRET);
+    expect(deniedRows()[0]).toMatchObject({ operation: 'get_event', reason: `sensitivity label ${BLOCKED} blocked` });
+  });
+});

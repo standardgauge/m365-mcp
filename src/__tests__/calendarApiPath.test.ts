@@ -62,6 +62,9 @@ const mockCreateGraphClient = jest.fn(() => ({
 // everything unless a test makes it refuse.
 const mockEnforceOutboundPolicy = jest.fn<() => Promise<void>>();
 const mockEnforceEventUpdatePolicy = jest.fn<() => Promise<void>>();
+// No blocked sensitivity labels: the label gate stays out of the way (sensitivityLabels.ts).
+jest.mock('../services/labelPolicy.js', () => ({ loadBlockedLabelIds: async () => new Set<string>() }));
+
 jest.mock('../services/outboundPolicy.js', () => ({
   ...jest.requireActual<typeof import('../services/outboundPolicy.js')>('../services/outboundPolicy.js'),
   enforceOutboundPolicy: () => mockEnforceOutboundPolicy(),

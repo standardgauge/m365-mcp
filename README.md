@@ -120,6 +120,8 @@ Every tool call passes through the deny list before it reaches Graph, and the sa
 
 **Default deny lists per deployment.** `DEFAULT_MAIL_DENY_FOLDERS` and `DEFAULT_SHAREPOINT_DENY_PATHS` apply on top of the table-managed lists, which gives a new instance a safe baseline before an administrator has configured anything.
 
+**Blocked sensitivity labels.** An administrator lists Purview label ids, and any file, message, attachment or event carrying one is refused before its content reaches an agent, failing closed when the label can't be read. Users can add labels but not remove the administrator's; `DEFAULT_BLOCKED_SENSITIVITY_LABELS` sets a deployment default. See [docs/sensitivity-labels.md](docs/sensitivity-labels.md) for what is and isn't covered.
+
 ---
 
 ## Deploying your own instance
@@ -280,6 +282,7 @@ Copy `.env.example` to `.env` for local work, or set these as Container App secr
 | `FUNCTIONS_REQUEST_BODY_SIZE_LIMIT` | No | Largest request body the Functions host accepts, in bytes; larger gets `413` before any handler runs. Host default `104857600` (100 MB). Production sets it equal to `MCP_MAX_BODY_BYTES` (`16777216` by default), and raises both together. See the operations runbook, production ingress |
 | `DEFAULT_MAIL_DENY_FOLDERS` | No | Comma-separated mail folder names always denied, matched by display name, case-insensitively |
 | `DEFAULT_SHAREPOINT_DENY_PATHS` | No | Comma-separated SharePoint path prefixes always denied |
+| `DEFAULT_BLOCKED_SENSITIVITY_LABELS` | No | Comma-separated Purview sensitivity label ids (GUIDs) always blocked, on top of the admin-managed list ([docs/sensitivity-labels.md](docs/sensitivity-labels.md)) |
 | `MCP_INSTANCE_NAME` | No | Display name shown in the admin UI, the `initialize` response, and the generated extension bundle (also derives the bundle's slug and keychain service name). Defaults to `M365 MCP` |
 | `EXTENSION_LEGACY_KEYCHAIN_PREFIX` | No | Keychain service prefix an earlier release of the desktop extension saved its session under, ending in a dot (for example `com.fabrikam.`). Set it only if your instance once shipped the extension under another prefix: an updated extension then finds the saved session there and moves it to the current name instead of asking every user to sign in again. Leave it unset on a new instance |
 | `MCP_SESSION_HMAC_KEY` | Yes | 64-hex-char key that hashes session tokens at rest. Generate with `openssl rand -hex 32`; never reuse across tenants. The container refuses to start if it is missing or malformed |
