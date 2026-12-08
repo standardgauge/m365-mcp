@@ -51,13 +51,11 @@ async function getAttachmentHandler(
     }
   }
 
-  // The attachment list and an attachment's content are both refused when the
-  // message carries a blocked sensitivity label; the attachment's own label is checked below.
   const gate = new LabelGate({ tenantId: await getTenantId(userId), session: auth.session, subject: denySubject, operation: 'mail.get', source: 'http' });
-  await gate.assertOutlookItem(graph, basePath);
-
   if (attachmentId) {
-    // Fetch a specific attachment (file bytes, or raw MIME for an attached email).
+    // Fetch a specific attachment (file bytes, or raw MIME for an attached email),
+    // refused when the message or the attachment carries a blocked sensitivity label.
+    await gate.assertOutlookItem(graph, basePath);
     const attachmentPath = `${basePath}/attachments/${attachmentId}`;
     const attachment = await readMailAttachment(graph, attachmentPath, (att, bytes) => gate.assertAttachment(attachmentPath, att, bytes));
     return { status: 200, jsonBody: attachment };
@@ -68,7 +66,7 @@ async function getAttachmentHandler(
       .select('id,name,contentType,size')
       .get();
 
-    // An attachment whose own label is blocked or unreadable is dropped from the list.
+    // Names and sizes are metadata: refuse a blocked message's list, drop attachments whose own label is blocked.
     const listed = await gate.filterAttachments(graph, basePath, result.value ?? []);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const attachments = listed.map((a: any) => ({

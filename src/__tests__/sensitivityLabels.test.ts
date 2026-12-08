@@ -518,6 +518,7 @@ describe('LabelGate — mail and calendar', () => {
 
   it('filters an attachment list by each attachment\'s own label, fetching only label-capable ones', async () => {
     const attachments = new Map<string, unknown>(Object.entries({
+      m1: { id: 'm1' },
       a1: { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a1', name: 'deal.docx', contentBytes: labelledDocx(BLOCKED).toString('base64') },
       a2: { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a2', name: 'ok.pdf', contentBytes: labelledPdf(ALLOWED).toString('base64') },
       a5: { '@odata.type': '#microsoft.graph.itemAttachment', id: 'a5', name: 'Fwd' },

@@ -634,10 +634,10 @@ const tools: ToolDef[] = [
       });
       const tenantId = getTenantIdFromSession(session);
       // Files are subject to the same deny-list filtering as folders.
-      const denied = await filterDeniedPaths(tenantId, session.userId, 'sharepoint', mapped);
-      // A file whose sensitivity label is blocked is dropped, name and all. The
-      // page can come back short; paging is by Graph offset, so nothing is skipped.
-      const items = await labelGate(session, 'list_folders').filterDriveItems(graph, denied, (it) => (it.id ? `${drivePath}/items/${it.id}` : null));
+      const allowed = await filterDeniedPaths(tenantId, session.userId, 'sharepoint', mapped);
+      // A file's name, size and date are metadata: drop files whose sensitivity label is blocked.
+      // The page can come back short; paging is by Graph offset, so nothing is skipped.
+      const items = await labelGate(session, 'list_folders').filterDriveListing(graph, allowed, (it) => (it.id ? `${drivePath}/items/${it.id}` : null));
       // hasMore/nextOffset drive offset paging; truncated/limit mirror them so
       // every list verb carries the same completeness contract.
       return { items, count: items.length, hasMore: page.hasMore, nextOffset: page.nextOffset, limit: maxResults, truncated: page.hasMore };
@@ -1156,15 +1156,16 @@ const tools: ToolDef[] = [
         const folderName = await resolveMailFolderName(graph, msgMeta.parentFolderId, base);
         if (folderName && await isPathDenied(tenantId, denySubject, 'mail', folderName)) throw new ToolCallError('Access restricted by deny list');
       }
-      // Content and the list both need the message's label; the attachment's own label is checked below.
+      // Content and the list both need the message's label: content checks it here,
+      // the list in filterAttachments, under the listing deadline.
       const gate = labelGate(session, 'get_attachments', denySubject);
-      await gate.assertOutlookItem(graph, `${base}/messages/${args.messageId}`);
       if (args.attachmentId) {
+        await gate.assertOutlookItem(graph, `${base}/messages/${args.messageId}`);
         const attachmentPath = `${base}/messages/${args.messageId}/attachments/${args.attachmentId}`;
         return readMailAttachment(graph, attachmentPath, (att, bytes) => gate.assertAttachment(attachmentPath, att, bytes));
       }
       const result = await graph.api(`${base}/messages/${args.messageId}/attachments`).select('id,name,contentType,size').get();
-      // An attachment whose own label is blocked or unreadable is dropped from the list.
+      // Names and sizes are metadata: refuse a blocked message's list, drop attachments whose own label is blocked.
       const listed = await gate.filterAttachments(graph, `${base}/messages/${args.messageId}`, result.value ?? []);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const mapped = listed.map((a: any) => ({ id: a.id, name: a.name, contentType: a.contentType, size: a.size }));
@@ -1541,14 +1542,14 @@ const tools: ToolDef[] = [
       if (args.foldersOnly) query = query.filter('folder ne null');
       const result = await query.get();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const mapped = (result.value ?? []).map((item: any) => {
+      const mapped: Array<{ id: string; name: string; path: string; type: string }> = (result.value ?? []).map((item: any) => {
         const isFolder = item.folder !== undefined;
         return { id: item.id, name: item.name, path: `${item.parentReference?.path ?? ''}/${item.name}`, type: isFolder ? 'folder' : 'file', ...(isFolder ? { childCount: item.folder?.childCount ?? 0 } : { size: item.size, mimeType: item.file?.mimeType ?? null }), lastModifiedDateTime: item.lastModifiedDateTime };
       });
       const tenantId = getTenantIdFromSession(session);
-      const denied = await filterDeniedPaths(tenantId, session.userId, 'onedrive', mapped);
-      // A file whose sensitivity label is blocked is dropped, name and all.
-      const allowed = await labelGate(session, 'list_onedrive').filterDriveItems(graph, denied, (it: { id?: string }) => (it.id ? `/me/drive/items/${it.id}` : null));
+      const unlabelled = await filterDeniedPaths(tenantId, session.userId, 'onedrive', mapped);
+      // A file's name, size and date are metadata: drop files whose sensitivity label is blocked.
+      const allowed = await labelGate(session, 'list_onedrive').filterDriveListing(graph, unlabelled, (it) => (it.id ? `/me/drive/items/${it.id}` : null));
       const { items, count, limit, truncated } = toEnvelope(allowed, 200, graphCollectionHasMore(result));
       return { items, count, limit, truncated };
     },
@@ -1769,9 +1770,9 @@ const tools: ToolDef[] = [
         result = await graph.api(apiPath).select(select).top(top).orderby('start/dateTime').get();
       }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const mappedEvents = (result.value ?? []).map((e: any) => ({ id: e.id, subject: e.subject, start: e.start, end: e.end, location: e.location?.displayName, organizer: e.organizer?.emailAddress?.address, attendees: (e.attendees ?? []).map((a: any) => a.emailAddress?.address), isAllDay: e.isAllDay, webLink: e.webLink }));
-      // An event whose sensitivity label is blocked is dropped, subject and all.
-      const events = await labelGate(session, 'list_events').filterOutlookItems(graph, '/me/events', mappedEvents as { id?: string }[]);
+      const listed = (result.value ?? []).map((e: any) => ({ id: e.id, subject: e.subject, start: e.start, end: e.end, location: e.location?.displayName, organizer: e.organizer?.emailAddress?.address, attendees: (e.attendees ?? []).map((a: any) => a.emailAddress?.address), isAllDay: e.isAllDay, webLink: e.webLink }));
+      // A subject, time and attendee list are the event's metadata: drop events whose sensitivity label is blocked.
+      const events = await labelGate(session, 'list_events').filterOutlookItems(graph, '/me/events', listed);
       const { items, count, limit, truncated } = toEnvelope(events, top, graphCollectionHasMore(result));
       return { items, count, limit, truncated };
     },

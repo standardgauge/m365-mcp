@@ -4,21 +4,20 @@
  *
  * An administrator names the Purview labels an agent may never read, as deny
  * entries of type `label` (labelPolicy.ts). A user or an agent key can add more,
- * and can't remove the administrator's. Every read path that returns content or a
- * content-derived preview asks a LabelGate first:
+ * and can't remove the administrator's. Every read path that returns content, a
+ * content-derived preview, or a labelled item's name, subject, size or dates in a
+ * listing asks a LabelGate first:
  *
  *   - OneDrive and SharePoint files: the label Graph reports through
  *     extractSensitivityLabels, plus the label written into the file itself
  *     (embeddedLabels.ts), checked before content, a download, a mail attachment
- *     built from the file, or a search hit is returned.
+ *     built from the file, a search hit, or a folder listing entry is returned.
  *   - Mail and calendar items: the `msip_labels` property Outlook and Exchange
  *     stamp on a labelled item, read as a single-value extended property, before a
- *     body, a preview, an attachment or a reply draft is produced.
- *   - Mail attachments: the parent message's label, then the label inside the
- *     attachment's own bytes.
- *   - Listings (OneDrive and SharePoint folder listings, events, a message's
- *     attachments): an item whose label is blocked or can't be read is dropped,
- *     so its name, subject, size and dates don't come back either.
+ *     body, a preview, an attachment, a reply draft or an event listing entry is
+ *     produced.
+ *   - Mail attachments, read or listed: the parent message's label, then the
+ *     label inside the attachment's own bytes.
  *
  * It fails closed. A label-capable file whose label can't be read, an encrypted
  * message with no readable label, and every item while the blocked-label policy
@@ -38,7 +37,7 @@ import { loadBlockedLabelIds } from './labelPolicy.js';
 import type { DenySubject } from './denyList.js';
 import { isLabelCapableFile, labelsFromMsipText, readEmbeddedFileLabels } from './embeddedLabels.js';
 import { readDriveFileContent, type DriveFileMetadata } from './driveFileRead.js';
-import { readMailAttachment, type AttachmentKind } from './mailAttachmentContent.js';
+import { readMailAttachmentBytes } from './mailAttachmentContent.js';
 
 type GraphLike = Pick<Client, 'api'>;
 
@@ -286,6 +285,18 @@ export class LabelGate {
     });
   }
 
+  /**
+   * Drop files from a folder listing whose label is blocked or can't be read: a
+   * file's name, size and dates are its metadata, so a listing names only files
+   * a read would return. Folders carry no sensitivity label and pass.
+   */
+  async filterDriveListing<T extends { id?: string; name?: string; type: string }>(graph: GraphLike, items: T[], itemPathOf: (item: T) => string | null): Promise<T[]> {
+    const files = items.filter((it) => it.type === 'file');
+    if (files.length === 0) return items;
+    const kept = new Set(await this.filterDriveItems(graph, files, itemPathOf));
+    return items.filter((it) => it.type !== 'file' || kept.has(it));
+  }
+
   // ── Mail and calendar ──
 
   private async judgeOutlookItem(item: { singleValueExtendedProperties?: ExtendedProperty[] }): Promise<Refusal> {
@@ -338,7 +349,7 @@ export class LabelGate {
   }
 
   /** The verdict on an attachment's bytes: a file by the label inside it, an attached email by its MIME `msip_labels`. */
-  private async judgeAttachmentBytes(attachment: { name?: string; attachmentType: string }, bytes: Buffer): Promise<Refusal> {
+  private async judgeAttachment(attachment: { name?: string; attachmentType: string }, bytes: Buffer): Promise<Refusal> {
     if (attachment.attachmentType === 'item') return this.judge(labelsFromMsipText(bytes.toString('latin1')));
     const embedded = readEmbeddedFileLabels(attachment.name, bytes);
     if (embedded.kind === 'labels') return this.judge(embedded.labels);
@@ -353,34 +364,35 @@ export class LabelGate {
    */
   async assertAttachment(resource: string, attachment: { name?: string; attachmentType: string; contentType?: string }, bytes: Buffer): Promise<void> {
     if (!(await this.active())) return;
-    const refusal = await this.judgeAttachmentBytes(attachment, bytes);
+    const refusal = await this.judgeAttachment(attachment, bytes);
     if (refusal) this.refuse(resource, refusal);
   }
 
   /**
-   * Drop attachments from a message's attachment list whose own label is blocked
-   * or can't be read. Graph reports no label for an attachment, so a file of a
-   * label-capable type and an attached item are fetched and judged by their
-   * bytes; other file types and links to cloud files are kept. The parent message
-   * has already been checked with assertOutlookItem. Each drop is audited.
+   * Gate a message's attachment list. A name and a size are metadata of the
+   * message, so a message whose label is blocked or unreadable refuses the whole
+   * list, as read_message would. Then each attachment that can carry a label of
+   * its own (an Office or PDF file, an attached email) is read and dropped when
+   * that label is blocked or unreadable, so the list names only what
+   * get_attachments would return. Each drop is audited. `messagePath` is the
+   * message's Graph path; each attachment is read at `${messagePath}/attachments/{id}`.
    */
   async filterAttachments<T extends { id?: string; name?: string; '@odata.type'?: string }>(graph: GraphLike, messagePath: string, items: T[]): Promise<T[]> {
-    if (items.length === 0 || !(await this.active())) return items;
+    if (!(await this.active())) return items;
+    await this.assertOutlookItem(graph, messagePath);
+    if (items.length === 0) return items;
     const verdicts = await mapLimit(items, CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
-      const kind: AttachmentKind = item['@odata.type'] === '#microsoft.graph.itemAttachment' ? 'item'
-        : item['@odata.type'] === '#microsoft.graph.referenceAttachment' ? 'reference' : 'file';
-      if (kind === 'reference' || (kind === 'file' && !isLabelCapableFile(item.name))) return { refusal: await this.judge([]), resource: '' };
-      const resource = `${messagePath}/attachments/${item.id ?? ''}`;
-      if (!item.id) return { refusal: await this.judge([], 'the attachment has no id to read its label by'), resource };
-      let verdict: Refusal | undefined;
+      const type = item['@odata.type'];
+      const plainFile = type === '#microsoft.graph.fileAttachment' && !isLabelCapableFile(item.name);
+      if (type === '#microsoft.graph.referenceAttachment' || plainFile) return { refusal: await this.judge([]), resource: messagePath };
+      if (!item.id) return { refusal: await this.judge([], 'the attachment has no id to read its label by'), resource: messagePath };
+      const path = `${messagePath}/attachments/${item.id}`;
       try {
-        await readMailAttachment(graph, resource, async (att, bytes) => {
-          verdict = await this.judgeAttachmentBytes(att, bytes);
-        });
+        const { meta, bytes } = await readMailAttachmentBytes(graph, path);
+        return { refusal: bytes ? await this.judgeAttachment({ name: meta.name, attachmentType: meta.attachmentType }, bytes) : await this.judge([]), resource: path };
       } catch {
-        verdict = undefined;
+        return { refusal: await this.judge([], 'Microsoft Graph could not read the attachment to check its label'), resource: path };
       }
-      return { refusal: verdict === undefined ? await this.judge([], 'the attachment could not be read to check its label') : verdict, resource };
     });
     return items.filter((_item, i) => {
       // eslint-disable-next-line security/detect-object-injection -- i is the filter index into the parallel verdicts array

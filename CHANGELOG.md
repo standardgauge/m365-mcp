@@ -39,9 +39,9 @@ forward on its image alone.
   type `label`; `DEFAULT_BLOCKED_SENSITIVITY_LABELS` for a deployment default),
   and any OneDrive or SharePoint file, message, attachment or event carrying one
   is refused before its content, preview, search hit or reply draft is returned,
-  and dropped from file, event and attachment listings. Office files are checked
-  in both Open XML and legacy binary formats, and PDF labels are read from
-  compressed metadata too.
+  and is left out of folder listings, event listings and attachment lists.
+  Office files are checked in both Open XML and legacy binary formats, and PDF
+  labels are read from compressed metadata too.
   Users and agent keys can add labels but not remove the administrator's. It
   fails closed when a label can't be read, and every refusal is audited with the
   label id. Off until a label is listed, and then it costs one Graph call per

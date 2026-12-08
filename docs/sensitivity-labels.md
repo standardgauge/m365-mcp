@@ -72,9 +72,15 @@ anything. With none blocked, the check makes no Graph calls at all.
 | Replies and forwards | `reply_to_message`, `reply_all_to_message`, `forward_message` | | `msip_labels` on the source message, because the draft quotes it |
 | Attachment content | `get_attachments` with `attachmentId` | `GET /api/mail/messages/{id}/attachments?attachmentId=` | The parent message's `msip_labels`, then the label inside the attachment: Office and PDF metadata for a file, the `msip_labels` header for an attached email |
 | Event body | `get_event` | `GET /api/calendar/events/{id}` | The event's `msip_labels` property |
-| Folder listings | `list_onedrive`, `list_folders` (with `includeFiles`) | `GET /api/onedrive/folders` | `extractSensitivityLabels` per listed file; a blocked file is dropped, name and all. Folders carry no file label and are listed. The REST SharePoint folder route lists folders only. |
-| Event lists | `list_events` | `GET /api/calendar/events` | `msip_labels` per listed event; a blocked one is dropped, subject and all |
-| Attachment lists | `get_attachments` without `attachmentId` | `GET /api/mail/messages/{id}/attachments` | The parent message's `msip_labels`, which refuses the whole list; then each attachment of a label-capable type, and each attached item, is fetched and judged by the label inside it, and dropped when blocked or unreadable |
+| Files in folder listings | `list_onedrive`, `list_folders` with `includeFiles` | `GET /api/onedrive/folders` | `extractSensitivityLabels` per listed file of a type that carries labels; a blocked one is dropped, with its name, size and date |
+| Event listings | `list_events` | `GET /api/calendar/events` | `msip_labels` per listed event; a blocked one is dropped, with its subject, times and attendees |
+| Attachment lists | `get_attachments` without `attachmentId` | `GET /api/mail/messages/{id}/attachments` | The parent message's `msip_labels` refuses the whole list; then the label inside each Office or PDF file attachment and each attached email, and a blocked one is dropped |
+
+A listing returns an item's name, subject, size and dates, not its content, but
+those are the item's metadata and a file name or meeting subject can say as much
+as the body. So a listing names only what a read would return. Folders carry no
+label and are always listed, as are file attachments of a type that carries no label.
+The REST SharePoint folder route returns folders only, so it has nothing to drop.
 
 Which files are checked is decided by Microsoft's list of file types whose
 uploaded label SharePoint and OneDrive extract and display
@@ -138,6 +144,7 @@ A refusal is the default whenever the label is in doubt:
 - A message whose class marks it encrypted (S/MIME envelope, Rights Management)
   and that carries no readable label is refused. A signed-only message is not.
 - A failed read of a message's or event's label refuses the item. A list drops it.
+  The same goes for a listed file or attachment whose label read fails.
 - If the blocked-label list itself can't be read from storage, every checked item
   is refused, the same way the deny list fails closed.
 
@@ -148,8 +155,10 @@ Other file types (text, images, archives) are not checked. Nothing in Microsoft
 
 The agent gets an error that starts `Refused by sensitivity label policy`, naming
 the label id or why no label could be read. A REST route returns `403` with the
-same text. In a list (`list_messages`, `search_mail`, search hits, folder listings,
-`list_events`, attachment lists) the item is left out and the rest are returned.
+same text. In a list (`list_messages`, `search_mail`, search hits, folder and
+event listings, attachment lists) the item is left out and the rest are
+returned. The one exception is an attachment list on a message whose own label
+is blocked, which is refused whole, like reading the message.
 
 Every refusal writes an audit row with `result: denied`, the tool or route as
 `operation`, the item's Graph path as `resource`, and a `reason` of either
@@ -161,11 +170,12 @@ carry ids and paths, never content, the same as every other audit row.
 With a label blocked, each checked file is one extra Graph call
 (`extractSensitivityLabels`), and each checked message or event is one extra
 `GET`. Lists check only the items they are about to return, five at a time. A
-search with `maxResults` 25 makes up to 26 extra calls. A folder listing makes
-one call per Office or PDF file in the page (up to 200 for `list_onedrive`), and
-`list_events` one per event. An attachment list fetches each Office, PDF or
-attached-item attachment, since Graph reports no label for an attachment. An
-item dropped for its label leaves the page short rather than fetching more.
+search with `maxResults` 25 makes up to 26 extra calls. A folder listing checks
+each file of a type that carries labels on the page, so a folder of 200 Office
+files makes 200 extra calls. An attachment list reads each Office or PDF
+attachment and each attached email to find its label, which downloads it. A hit,
+message, file, event or attachment dropped for its label leaves the page short
+rather than fetching more.
 
 ## Tenant prerequisites
 
@@ -237,10 +247,12 @@ blocked, and that belongs in this doc. Record what you find here.
 
 ## What it does not cover
 
-- **Containers in listings.** Folder names in `list_onedrive` and
-  `list_folders`, calendar names in `list_calendars` and mail folder names are
-  listed: they carry no file label. A link attachment (`referenceAttachment`) is
-  listed by name; the cloud file it points to is checked when it is read.
+- **Names in other listings.** `list_folders_mail`, `list_calendars`,
+  `list_sites` and the other container listings name folders, calendars and
+  sites, which carry no item label. A container label on a site or group is not
+  read (see below).
+  A link attachment (`referenceAttachment`) is listed by name; the cloud file it
+  points to is checked when it is read.
 - **Writes and moves.** Overwriting, moving, renaming or deleting a labelled file
   or message is not refused. Read-only mode and the deny lists are the controls
   for that.
@@ -263,4 +275,5 @@ blocked, and that belongs in this doc. Record what you find here.
   label out of Office, PDF and MIME bytes
 - [`src/services/labelPolicy.ts`](../src/services/labelPolicy.ts): loading the
   blocked list from the deny-list tables
-- Tests: `sensitivityLabels.test.ts`, `sensitivityLabelEnforcement.test.ts`
+- Tests: `sensitivityLabels.test.ts`, `sensitivityLabelEnforcement.test.ts`,
+  `sensitivityLabelListings.test.ts`
