@@ -1,0 +1,218 @@
+# Sensitivity label blocking
+
+An administrator can name Microsoft Purview sensitivity labels that this server
+must never return to an agent. A file, message or calendar event carrying one of
+those labels is refused before its content leaves the server, and the refusal
+is audited with the label id.
+
+This is the same control as "Blocked sensitivity labels" in Claude's own
+Microsoft 365 connector (Organization settings > Data and privacy). That setting
+runs inside Anthropic's connector and does nothing for a custom MCP server like
+this one, so a tenant that relies on it has to set the list here as well.
+
+It is a label check, not content inspection. Nothing here looks inside a file or
+message for regulated data. See [What it does not cover](#what-it-does-not-cover).
+
+## Setting the list
+
+A blocked label is a deny entry of type `label` whose value is the label's id, a
+GUID. Get the ids with Security & Compliance PowerShell:
+
+```powershell
+Get-Label | Format-Table Name, Guid
+```
+
+Labels come from four places, and a request is refused if any of them names the
+label:
+
+| Source | Who sets it | Who can remove it |
+|---|---|---|
+| `DEFAULT_BLOCKED_SENSITIVITY_LABELS` on the Container App, a comma-separated list of ids | The deployment | Only a redeploy |
+| Global list: admin console, **Global Deny List > Blocked Sensitivity Labels** | A Global Administrator | A Global Administrator |
+| Personal list: web UI settings, **Personal Deny List > Blocked Sensitivity Labels** | The user, for their own sessions and keys | The user, or an administrator |
+| An agent key's own entries (`POST /api/manage/deny-list/user` with `keyId` and `type: "label"`) | The key's owner, or an administrator narrowing it | The owner, where the tenant's key policy allows widening |
+
+A user can add labels on top of the administrator's and can't remove them: the
+global list lives in its own table, and only a Global Administrator can write to
+it. On a delegated mailbox the mailbox owner's personal labels apply too, the
+same as their personal deny entries.
+
+The `/api/manage/*` routes take the admin console's browser session, so a
+scripted change runs from the browser signed in as a Global Administrator, for
+example from its developer console:
+
+```js
+await fetch('/api/manage/deny-list/global', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ type: 'label', path: '5feba255-812e-446a-ac59-a7044ef827b5', description: 'Highly Confidential' }),
+});
+```
+
+The value is stored lower case without braces. Anything that is not a GUID is
+refused with `400`, so a label name can't sit in the list looking like a control
+while matching nothing. Every change is in the audit log as
+`policy.deny_list.global.add` (or `.remove`, `.user.add`, `.agent_key.add`), with
+the entry before and after.
+
+A change takes effect on the next tool call. Nothing is cached.
+
+## What is checked
+
+When at least one label is blocked, these calls check labels before returning
+anything. With none blocked, the check makes no Graph calls at all.
+
+| Surface | MCP tools | REST routes | How the label is read |
+|---|---|---|---|
+| OneDrive and SharePoint file content | `read_onedrive_file`, `read_file` | `GET /api/onedrive/files/{id}`, `GET /api/sharepoint/files/{id}` | Graph `extractSensitivityLabels` before the download, then the label written inside the file once the bytes are in hand |
+| A drive file attached to mail | `send_mail`, `create_draft` (`driveItemId` or `siteId`/`itemId`) | the same on the REST send and draft routes | As above |
+| SharePoint search hits | `search_sharepoint` | `GET /api/sharepoint/search` (which returns a content summary) | `extractSensitivityLabels` per returned hit |
+| Message body | `read_message` | `GET /api/mail/messages/{id}` | The message's `msip_labels` property |
+| Message previews | `list_messages`, `search_mail` | `GET /api/mail/search` | `msip_labels` per returned message; a blocked one is dropped from the results |
+| Replies and forwards | `reply_to_message`, `reply_all_to_message`, `forward_message` | | `msip_labels` on the source message, because the draft quotes it |
+| Attachment content | `get_attachments` with `attachmentId` | `GET /api/mail/messages/{id}/attachments?attachmentId=` | The parent message's `msip_labels`, then the label inside the attachment: Office and PDF metadata for a file, the `msip_labels` header for an attached email |
+| Event body | `get_event` | `GET /api/calendar/events/{id}` | The event's `msip_labels` property |
+
+The label inside a file is read from `docProps/custom.xml` or
+`docMetadata/LabelInfo.xml` for Word, Excel and PowerPoint (Open XML), and from
+the XMP metadata or information dictionary for PDF. The message property is the
+named property `msip_labels` in the `PS_INTERNET_HEADERS` set, which Outlook and
+Exchange write on a labelled item; the server reads it as a single-value
+extended property.
+
+### Fail closed
+
+A refusal is the default whenever the label is in doubt:
+
+- A Word, Excel, PowerPoint or PDF file whose label Graph can't report (an error
+  from `extractSensitivityLabels`, including `423` with `fileDoubleKeyEncrypted`,
+  `fileDecryptionNotSupported` or `fileDecryptionDeferred`) is refused, unless
+  the file's own bytes carry a readable label that is not blocked.
+- An encrypted Office file or encrypted PDF with no label Graph reports is
+  refused. Its label can't be told apart from no label.
+- A message whose class marks it encrypted (S/MIME envelope, Rights Management)
+  and that carries no readable label is refused. A signed-only message is not.
+- A failed read of a message's or event's label refuses the item. A list drops it.
+- If the blocked-label list itself can't be read from storage, every checked item
+  is refused, the same way the deny list fails closed.
+
+Other file types (text, images, archives) are not checked. Nothing in Microsoft
+365 reports a label for them.
+
+### What a refusal looks like
+
+The agent gets an error that starts `Refused by sensitivity label policy`, naming
+the label id or why no label could be read. A REST route returns `403` with the
+same text. In a list (`list_messages`, `search_mail`, search hits) the item is
+left out and the rest are returned.
+
+Every refusal writes an audit row with `result: denied`, the tool or route as
+`operation`, the item's Graph path as `resource`, and a `reason` of either
+`sensitivity label <id> blocked` or `sensitivity label unreadable: <why>`. Rows
+carry ids and paths, never content, the same as every other audit row.
+
+### Cost
+
+With a label blocked, each checked file is one extra Graph call
+(`extractSensitivityLabels`), and each checked message or event is one extra
+`GET`. Lists check only the items they are about to return, five at a time. A
+search with `maxResults` 25 makes up to 26 extra calls. A hit or message
+dropped for its label leaves the page short rather than fetching more.
+
+## Tenant prerequisites
+
+The label check is only as good as what Microsoft 365 reports.
+
+- **Sensitivity labels for SharePoint and OneDrive** must be on
+  (`Set-SPOTenant -EnableAIPIntegration $true`, or Purview > Information
+  Protection > Sensitivity labels > Turn on now). Without it SharePoint can't
+  process encrypted files and may report no label for them.
+- **PDF support** (`Set-SPOTenant -EnableSensitivityLabelforPDF $true`) for
+  SharePoint to report labels on PDFs.
+- **Co-authoring for files encrypted with sensitivity labels**, which Anthropic's
+  connector also lists as a prerequisite for label detection.
+- **Files labelled before label support was enabled** aren't recognised by
+  SharePoint until they are downloaded and uploaded again, or edited. The server
+  also reads the label inside the file, which covers an unencrypted file in that
+  state. An encrypted one comes back as an encrypted package with no label Graph
+  reports, and is refused.
+- **New labels replicate** to SharePoint over about an hour. A file labelled
+  before that may not report its label yet, and the same in-file check applies.
+
+The Graph permission is already granted: `extractSensitivityLabels` needs
+`Files.Read.All` or higher, and the server holds `Files.ReadWrite.All`.
+
+## How a label-encrypted file comes back through Graph
+
+This is what decides whether an encrypting label protects content from an agent
+even when the label is not on the blocked list.
+
+From Microsoft's documentation for
+[sensitivity labels in SharePoint and OneDrive](https://learn.microsoft.com/purview/sensitivity-labels-sharepoint-onedrive-files):
+
+- **Download (`driveItem/content`).** "When users download or access these
+  files from SharePoint or OneDrive, the sensitivity label and any encryption
+  settings from the label are enforced and remain with the file." A delegated
+  download is a download, so `read_file` and `read_onedrive_file` get the
+  encrypted package: for Office files an OLE compound file rather than readable
+  XML. Text extraction would get nothing out of it. The server returns it as
+  base64 like any binary file, and the label check refuses it when its label is
+  blocked or can't be read.
+- **Search.** With label support on, "SharePoint and OneDrive [are] able to
+  process the contents of Office files and optionally, PDF documents that have
+  been encrypted by using a sensitivity label", and search covers them. So a
+  search result's summary can carry plaintext from a file whose download is
+  ciphertext. This is why search hits are checked, and why the REST search route,
+  which returns the summary, is covered. Files encrypted with Double Key
+  Encryption, a hold-your-own-key topology, or an expiring access setting aren't
+  processed and aren't returned in search at all.
+- **Converted downloads (`?format=pdf`).** Reported to come back without the
+  label. The server never requests a converted download, so nothing reaches an
+  agent this way.
+- **Mail protected by an encrypting label.** Exchange stores it as a Rights
+  Management message. The label check reads `msip_labels` on the item, so a
+  blocked label is refused whatever Graph would return for the body, and an
+  encrypted message whose label can't be read is refused.
+
+**Not yet confirmed against a live tenant.** The download, search-summary and
+mail behaviour above comes from Microsoft's documentation, not from a test. To
+confirm on an instance, label a test file and a test message with an encrypting
+label that is not blocked, then call `read_onedrive_file` (expect base64 of an
+OLE file, beginning `0M8R4KGx`), `search_sharepoint` and the REST search route
+on a phrase from the file (look at whether `summary` carries the phrase), and
+`read_message` (look at whether `body` is readable). Then block the label and
+check that all three are refused and audited. Record what you find here.
+
+## What it does not cover
+
+- **Names and metadata in listings.** `list_onedrive`, `list_folders`,
+  `list_events` and the attachment list return names, sizes, dates and subjects,
+  not content, and are not filtered. Anthropic's connector behaves the same way.
+- **Writes and moves.** Overwriting, moving, renaming or deleting a labelled file
+  or message is not refused. Read-only mode and the deny lists are the controls
+  for that.
+- **OneNote, Planner, Teams and contacts.** No label is read on these.
+- **SharePoint list items** (`list_sharepoint_list_items`) are returned as fields,
+  and lists carry no file label.
+- **MP4 and other file types.** Only Open XML Office files and PDF are checked.
+- **Legacy binary Office files** (`.doc`, `.xls`, `.ppt`) are not checked: Graph
+  reports no label for them through this route, and their in-file label format is
+  not read.
+- **PDF metadata inside compressed object streams.** The in-file PDF check reads
+  uncompressed metadata only. For a drive file Graph's report covers it; for a PDF
+  mail attachment a label in a compressed stream is missed.
+- **Container labels.** A label on a Team, group or site (as opposed to a file) is
+  not read. The SharePoint site allow-list is the control for sites.
+- **DLP.** Nothing inspects content for regulated data before it reaches the
+  model. Purview DLP policies act inside Microsoft 365, not on what this server
+  returns.
+
+## Code
+
+- [`src/services/sensitivityLabels.ts`](../src/services/sensitivityLabels.ts):
+  the gate every surface above calls
+- [`src/services/embeddedLabels.ts`](../src/services/embeddedLabels.ts): reading a
+  label out of Office, PDF and MIME bytes
+- [`src/services/labelPolicy.ts`](../src/services/labelPolicy.ts): loading the
+  blocked list from the deny-list tables
+- Tests: `sensitivityLabels.test.ts`, `sensitivityLabelEnforcement.test.ts`

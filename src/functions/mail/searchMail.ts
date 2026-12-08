@@ -7,6 +7,7 @@ import { withPolicyEnforcement } from '../../services/policyEnforcement.js';
 import { resolveMailFolderName } from '../../services/containerResolver.js';
 import { assertOpaqueId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
+import { LabelGate } from '../../services/sensitivityLabels.js';
 import { withSecurity } from '../../services/securityHeaders.js';
 import { searchMail, toMessageSummary, outcomeMeta, type MessageSummary } from '../../services/mailSearch.js';
 import { resolveMaxResults, toEnvelope } from '../../services/resultEnvelope.js';
@@ -96,6 +97,10 @@ async function searchMailHandler(
     }
     messages = filtered;
   }
+
+  // A preview is content: drop messages whose sensitivity label is blocked.
+  messages = await new LabelGate({ tenantId, session: auth.session, subject: denySubject, operation: 'mail.get', source: 'http' })
+    .filterOutlookItems(graph, `${base}/messages`, messages);
 
   const { items, count, limit, truncated } = toEnvelope(messages, maxResults, outcome.moreAvailable);
   return { status: 200, jsonBody: { results: items, count, limit, truncated, ...outcomeMeta(outcome) } };

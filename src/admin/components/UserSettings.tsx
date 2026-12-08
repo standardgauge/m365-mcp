@@ -212,6 +212,7 @@ export default function UserSettings({ userId, accountName, enabledServices = ['
   const orgVisibleTypes = [
     ...visibleTypes,
     ...(enabledServices.includes('planner') ? ['planner' as const] : []),
+    'label' as const,
   ];
 
   const anyBrowserEnabled = spEnabled || mailEnabled || calendarEnabled || onedriveEnabled || onenoteEnabled || contactsEnabled || teamsEnabled;
@@ -364,6 +365,15 @@ export default function UserSettings({ userId, accountName, enabledServices = ['
           label="Personal Deny List"
           hideAddInput
           visibleTypes={visibleTypes}
+          bare
+        />
+        {/* Labels have no browser: a user adds a label id by hand, on top of the organization's. */}
+        <DenyListManager
+          key={`labels-${refreshKey}`}
+          scope="user"
+          userId={userId}
+          targetUserId={userId}
+          visibleTypes={['label']}
           bare
         />
       </CollapsibleSection>

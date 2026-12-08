@@ -8,7 +8,7 @@ interface DenyEntry {
   addedAt: string;
 }
 
-type DenyListType = 'sharepoint' | 'mail' | 'calendar' | 'onedrive' | 'onenote' | 'contacts' | 'teams' | 'planner';
+export type DenyListType = 'sharepoint' | 'mail' | 'calendar' | 'onedrive' | 'onenote' | 'contacts' | 'teams' | 'planner' | 'label';
 
 const TYPE_LABELS: Record<DenyListType, string> = {
   sharepoint: 'SharePoint Folders',
@@ -19,9 +19,19 @@ const TYPE_LABELS: Record<DenyListType, string> = {
   contacts: 'Contact Folders',
   teams: 'Teams',
   planner: 'Planner Plans',
+  label: 'Blocked Sensitivity Labels',
 };
 
-const ALL_TYPES: DenyListType[] = ['sharepoint', 'mail', 'calendar', 'onedrive', 'onenote', 'contacts', 'teams', 'planner'];
+const ALL_TYPES: DenyListType[] = ['sharepoint', 'mail', 'calendar', 'onedrive', 'onenote', 'contacts', 'teams', 'planner', 'label'];
+
+/**
+ * A `label` entry is a Purview sensitivity label id, not a path: any file, message
+ * or event carrying that label is refused to agents. The server refuses anything
+ * that is not a GUID.
+ */
+const LABEL_HINT =
+  'Files, mail and calendar items carrying one of these Purview labels are refused to agents. ' +
+  'Enter the label id (a GUID; Get-Label | ft Name, Guid), and its name as the description.';
 
 interface Props {
   /** 'global' = admin-managed deny list; 'user' = per-user personal list */
@@ -65,15 +75,15 @@ async function apiFetch(path: string, userId: string, options?: RequestInit) {
 
 export default function DenyListManager({ scope, userId, targetUserId, keyId, readOnly = false, readOnlyBadge = 'Global Admin Setting', label, externalSpPath, externalMailPath, addedByName, hideAddInput = false, visibleTypes, bare = false }: Props) {
   const [entries, setEntries] = useState<Record<DenyListType, DenyEntry[]>>({
-    sharepoint: [], mail: [], calendar: [], onedrive: [], onenote: [], contacts: [], teams: [], planner: [],
+    sharepoint: [], mail: [], calendar: [], onedrive: [], onenote: [], contacts: [], teams: [], planner: [], label: [],
   });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [newPath, setNewPath] = useState<Record<DenyListType, string>>({
-    sharepoint: '', mail: '', calendar: '', onedrive: '', onenote: '', contacts: '', teams: '', planner: '',
+    sharepoint: '', mail: '', calendar: '', onedrive: '', onenote: '', contacts: '', teams: '', planner: '', label: '',
   });
   const [newDesc, setNewDesc] = useState<Record<DenyListType, string>>({
-    sharepoint: '', mail: '', calendar: '', onedrive: '', onenote: '', contacts: '', teams: '', planner: '',
+    sharepoint: '', mail: '', calendar: '', onedrive: '', onenote: '', contacts: '', teams: '', planner: '', label: '',
   });
 
   useEffect(() => { if (externalSpPath) setNewPath((p) => ({ ...p, sharepoint: externalSpPath })); }, [externalSpPath]);
@@ -178,6 +188,7 @@ export default function DenyListManager({ scope, userId, targetUserId, keyId, re
           {TYPE_LABELS[type]}
           <span className="badge-count">{typeEntries.length}</span>
         </h3>
+        {type === 'label' && <p className="section-hint">{LABEL_HINT}</p>}
 
         {typeEntries.length === 0 ? (
           <p className="empty-state">No entries.</p>
@@ -185,7 +196,7 @@ export default function DenyListManager({ scope, userId, targetUserId, keyId, re
           <table className="deny-table">
             <thead>
               <tr>
-                <th>Path</th>
+                <th>{type === 'label' ? 'Label id' : 'Path'}</th>
                 {scope === 'global' && <th>Description</th>}
                 <th>Added by</th>
                 <th>Date</th>
@@ -218,7 +229,7 @@ export default function DenyListManager({ scope, userId, targetUserId, keyId, re
           <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
             <input
               style={{ flex: 2, padding: '5px 8px', fontSize: 13, border: '1px solid #ccc', borderRadius: 4 }}
-              placeholder="Path"
+              placeholder={type === 'label' ? 'Label id, e.g. 5feba255-812e-446a-ac59-a7044ef827b5' : 'Path'}
               value={path}
               onChange={(e) => setNewPath((p) => ({ ...p, [type]: e.target.value }))}
               onKeyDown={(e) => e.key === 'Enter' && addEntry(type, path, desc)}

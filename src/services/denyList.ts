@@ -5,9 +5,41 @@ import { currentAgentKeyId } from './clientAddress.js';
 const GLOBAL_TABLE = 'GlobalDenyList';
 const USER_TABLE = 'UserDenyList';
 
-export type DenyListType = 'sharepoint' | 'mail' | 'calendar' | 'onedrive' | 'onenote' | 'contacts' | 'teams' | 'planner';
+/**
+ * What a deny entry names. Every type but `label` holds a path or a container
+ * name. `label` holds a Purview sensitivity label id (a GUID): any file, message
+ * or event carrying that label is refused (sensitivityLabels.ts). It lives here so
+ * it inherits the same tiers: an administrator's global entries a user can't
+ * remove, the user's own additions, and an agent key's narrowing.
+ */
+export type DenyListType = 'sharepoint' | 'mail' | 'calendar' | 'onedrive' | 'onenote' | 'contacts' | 'teams' | 'planner' | 'label';
 
-export const DENY_LIST_TYPES: readonly DenyListType[] = ['sharepoint', 'mail', 'calendar', 'onedrive', 'onenote', 'contacts', 'teams', 'planner'];
+export const DENY_LIST_TYPES: readonly DenyListType[] = ['sharepoint', 'mail', 'calendar', 'onedrive', 'onenote', 'contacts', 'teams', 'planner', 'label'];
+
+const LABEL_ID_PATTERN = /^\{?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\}?$/i;
+
+/**
+ * The canonical form of a sensitivity label id: lower case, no braces. Null when
+ * `value` is not a GUID. Purview shows ids with and without braces and in either
+ * case, so an entry and the label Graph reports compare equal only in this form.
+ */
+export function normalizeLabelId(value: string): string | null {
+  const m = LABEL_ID_PATTERN.exec(value.trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
+/**
+ * Check and canonicalise the value of a new deny entry. Returns the value to
+ * store, or an error for the caller. Only `label` entries have a fixed shape; a
+ * label entry that is not a GUID would never match anything, so it is refused
+ * rather than stored as a control that silently does nothing.
+ */
+export function validateDenyEntryValue(type: DenyListType, value: string): { value: string } | { error: string } {
+  if (type !== 'label') return { value };
+  const id = normalizeLabelId(value);
+  if (!id) return { error: 'A sensitivity label entry must be the label\'s id, a GUID (Get-Label | ft Name, Guid)' };
+  return { value: id };
+}
 
 export interface DenyListEntry {
   partitionKey: string;
@@ -205,6 +237,7 @@ export async function clearAgentKeyDenyEntries(keyId: string): Promise<void> {
 const DEFAULT_DENY_ENV_VARS: Partial<Record<DenyListType, string>> = {
   mail: 'DEFAULT_MAIL_DENY_FOLDERS',
   sharepoint: 'DEFAULT_SHAREPOINT_DENY_PATHS',
+  label: 'DEFAULT_BLOCKED_SENSITIVITY_LABELS',
 };
 
 /**
@@ -251,8 +284,11 @@ function effectiveSubjects(subject: DenySubject): string[] {
   return [...new Set(ids)];
 }
 
-/** Default + global + every subject's per-user entries, as a flat path list. */
-async function loadDeniedPaths(
+/**
+ * Default + global + every subject's per-user entries, as a flat path list.
+ * Throws when storage can't be read; every caller decides how to fail closed.
+ */
+export async function loadDeniedPaths(
   tenantId: string,
   subject: DenySubject,
   type: DenyListType

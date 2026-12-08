@@ -15,7 +15,9 @@
  *   - the item's path is checked against the source service's deny list, the same
  *     `parentReference.path + name` that `read_onedrive_file` and `read_file` check;
  *   - folders are refused, and the 150 MB Graph attachment cap is enforced from the item
- *     metadata before any bytes are pulled and again while streaming.
+ *     metadata before any bytes are pulled and again while streaming;
+ *   - a file carrying a blocked sensitivity label, or a label-capable file whose label
+ *     can't be read, is refused (sensitivityLabels.ts).
  *
  */
 
@@ -24,6 +26,7 @@ import type { UserSession } from './tokenCache.js';
 import { checkServiceEnabled, checkAllowedSite } from './policyEnforcement.js';
 import { isPathDenied } from './denyList.js';
 import { logAccess } from './auditLog.js';
+import { LabelGate, SensitivityLabelBlockedError } from './sensitivityLabels.js';
 import {
   DEFAULT_CONTENT_TYPE,
   MAX_ATTACHMENT_BYTES,
@@ -142,12 +145,28 @@ async function fetchDriveAttachment(
   if (total === 0) {
     throw new AttachmentSourceError(`${label} ("${metadata.name}") is empty`, 400);
   }
+  const bytes = Buffer.concat(chunks);
+
+  // The gate audits its own refusal; it is rethrown here so the send routes map it like any other.
+  const gate = new LabelGate({
+    tenantId: ctx.tenantId,
+    session: ctx.session,
+    subject: ctx.userId,
+    operation: `${ctx.operation}.attachment`,
+    source: ctx.source,
+  });
+  try {
+    await gate.assertDriveBytes(graph, itemPath, metadata.name, bytes);
+  } catch (err) {
+    if (err instanceof SensitivityLabelBlockedError) throw new AttachmentSourceError(`${label}: ${err.message}`, 403);
+    throw err;
+  }
 
   audit(ctx, `${service}:${filePath}`, 'allowed');
   return {
     name: ref.name ?? metadata.name ?? ref.itemId,
     contentType: ref.contentType ?? metadata.file.mimeType ?? DEFAULT_CONTENT_TYPE,
-    content: Buffer.concat(chunks).toString('base64'),
+    content: bytes.toString('base64'),
   };
 }
 

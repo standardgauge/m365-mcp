@@ -112,6 +112,7 @@ jest.mock('../services/denyList.js', () => ({
   agentKeyDenySubject: (keyId: string) => `key:${keyId}`,
   isAgentKeyDenySubject: (s: string) => s.startsWith('key:'),
   DENY_LIST_TYPES: ['sharepoint', 'mail', 'calendar', 'onedrive', 'onenote', 'contacts', 'teams'],
+  validateDenyEntryValue: jest.requireActual<typeof import('../services/denyList.js')>('../services/denyList.js').validateDenyEntryValue,
 }));
 
 jest.mock('../services/serviceSettings.js', () => ({

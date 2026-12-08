@@ -10,6 +10,7 @@ import {
   agentKeyDenySubject,
   isAgentKeyDenySubject,
   DENY_LIST_TYPES,
+  validateDenyEntryValue,
   type DenyListType,
 } from '../../services/denyList.js';
 import { getTenantId, getTenantIdFromSession } from '../../services/tokenCache.js';
@@ -51,8 +52,11 @@ async function denyListGlobal(
 
     const body = await request.json() as { type?: DenyListType; path?: string; description?: string; addedByName?: string };
     const entryType = body.type ?? type;
-    const path = body.path;
-    if (!path) return { status: 400, jsonBody: { error: 'Missing path' } };
+    if (!DENY_LIST_TYPES.includes(entryType)) return { status: 400, jsonBody: { error: `Unknown deny-list type: ${entryType}` } };
+    if (!body.path) return { status: 400, jsonBody: { error: 'Missing path' } };
+    const checked = validateDenyEntryValue(entryType, body.path);
+    if ('error' in checked) return { status: 400, jsonBody: { error: checked.error } };
+    const path = checked.value;
 
     const before = (await listGlobalDenyEntries(tenantId, entryType)).find((e) => e.path === path);
     if (request.method === 'POST') {
@@ -113,8 +117,10 @@ async function denyListAgentKey(
 
   const adding = request.method === 'POST';
   const operation = adding ? 'policy.deny_list.agent_key.add' : 'policy.deny_list.agent_key.remove';
-  const path = body?.path;
-  if (!path) return { status: 400, jsonBody: { error: 'Missing path' } };
+  if (!body?.path) return { status: 400, jsonBody: { error: 'Missing path' } };
+  const checked = validateDenyEntryValue(type, body.path);
+  if ('error' in checked) return { status: 400, jsonBody: { error: checked.error } };
+  const path = checked.value;
   const resource = `key:${keyId}/${type}:${path}`;
   if (record.revokedAt) return { status: 409, jsonBody: { error: 'The key is revoked; mint a new one' } };
 
@@ -188,9 +194,12 @@ async function denyListUser(
     const body = await request.json() as { type?: DenyListType; path?: string; targetUserId?: string; keyId?: string; addedByName?: string };
     const entryType = body.type ?? type;
     if (body.keyId) return await denyListAgentKey(request, auth, body.keyId, entryType, body);
-    const path = body.path;
     const targetUserId = body.targetUserId ?? requesterId;
-    if (!path) return { status: 400, jsonBody: { error: 'Missing path' } };
+    if (!DENY_LIST_TYPES.includes(entryType)) return { status: 400, jsonBody: { error: `Unknown deny-list type: ${entryType}` } };
+    if (!body.path) return { status: 400, jsonBody: { error: 'Missing path' } };
+    const checked = validateDenyEntryValue(entryType, body.path);
+    if ('error' in checked) return { status: 400, jsonBody: { error: checked.error } };
+    const path = checked.value;
     if (!targetUserId) return { status: 400, jsonBody: { error: 'Missing targetUserId' } };
     // A key's rows share this table under a synthetic subject; they are
     // reached through keyId, where the narrow-only rules apply, never here.

@@ -83,6 +83,12 @@ round.
 - [ ] **Mail folders and SharePoint paths denied for everyone**, at the
       deployment layer (`DEFAULT_MAIL_DENY_FOLDERS`,
       `DEFAULT_SHAREPOINT_DENY_PATHS`) and in the global deny lists.
+- [ ] **Sensitivity labels blocked from agents**, by label id, in the global
+      deny list or `DEFAULT_BLOCKED_SENSITIVITY_LABELS`. If the tenant blocks
+      labels in Claude's own Microsoft 365 connector, the same ids belong here,
+      since that setting does not reach this server. Needs sensitivity labels for
+      SharePoint and OneDrive turned on in the tenant
+      ([sensitivity-labels.md](sensitivity-labels.md#tenant-prerequisites)).
 - [ ] **Draft mode enforced tenant-wide, or left to each user.** Enforced means
       no agent can send mail directly for anyone.
 - [ ] **Outbound policy** for calendar invitations, meeting-response comments

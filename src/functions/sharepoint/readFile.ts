@@ -6,7 +6,8 @@ import { withPolicyEnforcement } from '../../services/policyEnforcement.js';
 import { assertOpaqueId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
 import { withSecurity } from '../../services/securityHeaders.js';
-import { FileTooLargeError, readDriveFileContent } from '../../services/driveFileRead.js';
+import { FileTooLargeError } from '../../services/driveFileRead.js';
+import { LabelGate } from '../../services/sensitivityLabels.js';
 
 // MIME types we treat as readable text and return as UTF-8 strings
 const TEXT_MIME_PREFIXES = ['text/', 'application/json', 'application/xml', 'application/javascript'];
@@ -54,7 +55,8 @@ async function readFileHandler(
   const parentPath: string = metadata.parentReference?.path ?? '';
   const filePath = parentPath ? `${parentPath}/${metadata.name}` : `/${metadata.name}`;
 
-  const denied = await isPathDenied(await getTenantId(userId), userId, 'sharepoint', filePath);
+  const tenantId = await getTenantId(userId);
+  const denied = await isPathDenied(tenantId, userId, 'sharepoint', filePath);
   if (denied) {
     return {
       status: 403,
@@ -66,14 +68,11 @@ async function readFileHandler(
     return { status: 400, jsonBody: { error: 'The specified item is not a file' } };
   }
 
-  // Download file content
-  const contentPath = driveId
-    ? `/sites/${siteId}/drives/${driveId}/items/${itemId}/content`
-    : `/sites/${siteId}/drive/items/${itemId}/content`;
-
+  // Download file content, refused first if its sensitivity label is blocked
+  const gate = new LabelGate({ tenantId, session: auth.session, subject: userId, operation: 'sharepoint.get', source: 'http' });
   let fileBuffer: Buffer;
   try {
-    fileBuffer = await readDriveFileContent(graph, contentPath, metadata);
+    fileBuffer = await gate.readDriveFile(graph, metaPath, metadata);
   } catch (err) {
     if (err instanceof FileTooLargeError) return { status: 413, jsonBody: { error: err.message } };
     throw err;
