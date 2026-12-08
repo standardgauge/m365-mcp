@@ -101,6 +101,15 @@ or a file that starts `%PDF-` is read as that format, and a blocked label inside
 it, or a label it can't read, refuses it. An ordinary zip archive or a text
 file is not one of those and is returned as before.
 
+In a listing or a search hit no bytes are in hand. When Graph can't read the
+label of a file whose name isn't label-capable, the name can't be trusted to
+say what the file is, so its content is read for the verdict only. Its first
+bytes decide: a file that opens no label-capable format (a photo, a text file)
+is listed after one chunk, and one that does is read in full and judged by the
+label inside it. A file that can't be addressed, can't be read, or would need
+more than the inspection bound (32 MiB, or `MAX_READ_FILE_BYTES` when that is
+lower) is dropped, whatever its name.
+
 The label inside a file is read from `docProps/custom.xml` or
 `docMetadata/LabelInfo.xml` for Word, Excel, PowerPoint and Visio (Open XML);
 from the custom properties in the `\x05DocumentSummaryInformation` stream for the
@@ -177,9 +186,15 @@ With a label blocked, each checked file is one extra Graph call
 `GET`. Lists check only the items they are about to return, five at a time. A
 search with `maxResults` 25 makes up to 26 extra calls. A folder listing makes
 one call per Office or PDF file in the page (up to 200 for `list_onedrive`), and
-`list_events` one per event. An attachment list fetches each Office, PDF or
-attached-item attachment, since Graph reports no label for an attachment. An
-item dropped for its label leaves the page short rather than fetching more.
+`list_events` one per event. A listed file Graph can't label also costs a
+content read, usually a single chunk. An attachment list reads each file
+attachment and attached item from `$value`, since Graph reports no label for an
+attachment, two at a time and never more than the inspection bound: an attached
+item, or a file with a label-capable name, whose listed size is over it is
+dropped without being fetched, and any other file is dropped when its first
+bytes show a label-capable format and its listed or streamed size is over it.
+The bytes are judged and discarded, never encoded. An item dropped for its
+label leaves the page short rather than fetching more.
 
 ## Tenant prerequisites
 

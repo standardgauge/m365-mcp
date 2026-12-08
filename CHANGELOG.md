@@ -58,7 +58,12 @@ forward on its image alone.
   content (compound file, Open XML package, PDF) whatever the name, on MCP and
   REST, in reads, listings, attachments and drive files attached to mail. It
   costs one more Graph call per file that isn't an Office or PDF type, and an
-  attachment list now fetches every file attachment.
+  attachment list now fetches every file attachment. In a listing or search
+  hit, a file Graph can't label is judged by its content, read up to a 32 MiB
+  inspection bound (or `MAX_READ_FILE_BYTES` when lower), and a file that can't
+  be addressed is dropped whatever its name. An attachment list reads each
+  attachment's raw bytes within the same bound, refusing one listed over it
+  before fetching it.
 - Cleared the open npm advisories: `cross-spawn` 7.1.2, `hono` 4.13.23,
   `@hono/node-server` 2.1.11 and `fast-xml-parser` 5.12.1 in the lockfile, and
   overrides that lift `glob` to 14.0.7, `minimatch` to 11.0.10 and

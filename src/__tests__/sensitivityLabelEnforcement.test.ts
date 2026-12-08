@@ -115,8 +115,7 @@ function graphApi(path: string) {
       if (path.endsWith('/messages')) return { value: [messageResource('m1'), messageResource('m2')] };
       const att = /\/attachments\/([^/]+)$/.exec(path);
       if (att) {
-        // a2 is a real photo; every other attachment is a labelled document, a3 attached with no extension.
-        const [name, bytes] = att[1] === 'a2' ? ['photo.png', Buffer.from('\x89PNG image')] : [att[1] === 'a3' ? 'scan' : 'deal.docx', labelledDocx(BLOCKED)];
+        const [name, bytes] = attachmentFile(att[1]);
         return { '@odata.type': '#microsoft.graph.fileAttachment', id: att[1], name, size: bytes.length, contentType: 'application/octet-stream', contentBytes: bytes.toString('base64') };
       }
       const ev = /\/events\/([^/]+)$/.exec(path);
@@ -132,10 +131,18 @@ function graphApi(path: string) {
     },
     getStream: async () => {
       graphCalls.push(`STREAM ${path}`);
+      // An attachment list judges each file by its raw bytes at $value.
+      const att = /\/attachments\/([^/]+)\/\$value$/.exec(path);
+      if (att) return Readable.from([attachmentFile(att[1])[1]]);
       return Readable.from([fileContent]);
     },
   };
   return chain;
+}
+
+/** a2 is a real photo; every other attachment is a labelled document, a3 attached with no extension. */
+function attachmentFile(id: string): [string, Buffer] {
+  return id === 'a2' ? ['photo.png', Buffer.from('\x89PNG image')] : [id === 'a3' ? 'scan' : 'deal.docx', labelledDocx(BLOCKED)];
 }
 
 const mockLogAccess = jest.fn();

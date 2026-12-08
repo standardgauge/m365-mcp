@@ -817,6 +817,18 @@ export function sniffEmbeddedFileLabels(bytes: Buffer): EmbeddedLabelResult {
 }
 
 /**
+ * True when the first bytes of a file open one of the formats that can carry a
+ * label (a compound file, a zip, a PDF), whatever the file is called. Eight bytes
+ * are enough to decide. A plain zip archive answers true here; only its full
+ * bytes tell it apart from an Office package.
+ */
+export function startsLikeLabelCapableFormat(head: Buffer): boolean {
+  if (head.subarray(0, 8).equals(OLE_MAGIC)) return true;
+  if (head.length >= 4 && head.readUInt32LE(0) === ZIP_LOCAL) return true;
+  return head.subarray(0, 5).equals(PDF_MAGIC);
+}
+
+/**
  * The labels a file carries in its own bytes. A label-capable name decides the
  * format; any other name (or none) is judged by what the bytes are, so renaming
  * a labelled file doesn't hide its label.

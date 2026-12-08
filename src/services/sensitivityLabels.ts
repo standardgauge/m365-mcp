@@ -19,6 +19,9 @@
  *   - Listings (OneDrive and SharePoint folder listings, events, a message's
  *     attachments): an item whose label is blocked or can't be read is dropped,
  *     so its name, subject, size and dates don't come back either.
+ *     A listed file Graph can't label is judged by its own content, read up to
+ *     an inspection bound; an attachment list reads raw bytes within the same
+ *     bound and never encodes them.
  *
  * It fails closed. A label-capable file whose label can't be read, an encrypted
  * message with no readable label, and every item while the blocked-label policy
@@ -36,9 +39,9 @@ import { ToolCallError } from './toolCallError.js';
 import { logAccess, auditActor } from './auditLog.js';
 import { loadBlockedLabelIds } from './labelPolicy.js';
 import type { DenySubject } from './denyList.js';
-import { isLabelCapableFile, labelsFromMsipText, readEmbeddedFileLabels } from './embeddedLabels.js';
-import { readDriveFileContent, type DriveFileMetadata } from './driveFileRead.js';
-import { readMailAttachment, type AttachmentKind } from './mailAttachmentContent.js';
+import { isLabelCapableFile, labelsFromMsipText, readEmbeddedFileLabels, startsLikeLabelCapableFormat } from './embeddedLabels.js';
+import { maxReadFileBytes, readDriveFileContent, type DriveFileMetadata } from './driveFileRead.js';
+import type { AttachmentKind } from './mailAttachmentContent.js';
 
 type GraphLike = Pick<Client, 'api'>;
 
@@ -85,6 +88,75 @@ export const LABEL_PROPERTIES_EXPAND =
 
 /** Parallel Graph calls when checking a page of items. */
 const CHECK_CONCURRENCY = 5;
+
+/**
+ * The most bytes the gate pulls to judge an item it won't return itself: a file in
+ * a listing or a search hit, an attachment in a message's attachment list. Never
+ * more than the read cap (MAX_READ_FILE_BYTES). An item that would need more is
+ * refused, as one whose label can't be read.
+ */
+export const DEFAULT_LABEL_INSPECTION_MAX_BYTES = 32 * 1024 * 1024;
+
+export function labelInspectionMaxBytes(): number {
+  return Math.min(DEFAULT_LABEL_INSPECTION_MAX_BYTES, maxReadFileBytes());
+}
+
+/** Inspections that may hold a body in memory at once, per gate. */
+const INSPECT_CONCURRENCY = 2;
+
+/** A counting semaphore: at most `n` callers inside run() at once. */
+class Slots {
+  private readonly waiting: Array<() => void> = [];
+  constructor(private free: number) {}
+
+  async run<R>(fn: () => Promise<R>): Promise<R> {
+    if (this.free > 0) this.free--;
+    else await new Promise<void>((resolve) => this.waiting.push(resolve));
+    try {
+      return await fn();
+    } finally {
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.free++;
+    }
+  }
+}
+
+/** Bytes pulled for a label verdict, or why they weren't. */
+type Inspected = { kind: 'bytes'; bytes: Buffer } | { kind: 'plain' } | { kind: 'too-large' };
+
+/**
+ * Read a body for a label verdict, never holding more than `limit` bytes. With
+ * `plainStops`, the read stops after the first bytes when they open no format
+ * that can carry a label, so a large photo or text file costs one chunk. A body
+ * whose declared or streamed size is over the limit is `too-large`. Returning
+ * out of for-await destroys the stream.
+ */
+async function readForInspection(
+  stream: AsyncIterable<unknown>,
+  limit: number,
+  opts: { plainStops: boolean; declaredSize?: number },
+): Promise<Inspected> {
+  const overDeclared = typeof opts.declaredSize === 'number' && opts.declaredSize > limit;
+  if (overDeclared && !opts.plainStops) return { kind: 'too-large' };
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let decided = !opts.plainStops;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    total += buf.length;
+    chunks.push(buf);
+    if (!decided && total >= 8) {
+      if (!startsLikeLabelCapableFormat(Buffer.concat(chunks))) return { kind: 'plain' };
+      decided = true;
+      if (overDeclared) return { kind: 'too-large' };
+    }
+    if (total > limit) return { kind: 'too-large' };
+  }
+  const bytes = Buffer.concat(chunks);
+  if (!decided && !startsLikeLabelCapableFormat(bytes)) return { kind: 'plain' };
+  return { kind: 'bytes', bytes };
+}
 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length);
@@ -141,6 +213,7 @@ async function extractDriveItemLabels(graph: GraphLike, itemPath: string): Promi
 
 export class LabelGate {
   private policy: Promise<Policy> | undefined;
+  private readonly slots = new Slots(INSPECT_CONCURRENCY);
 
   constructor(private readonly ctx: LabelGateContext) {}
 
@@ -197,9 +270,12 @@ export class LabelGate {
    *
    * Every file is asked about, whatever it is called: a labelled document renamed
    * to `.zip` keeps its label, in SharePoint and in its bytes. Graph reports no
-   * label for a type it doesn't label, so a failed Graph read of one says nothing
-   * and doesn't refuse it; a blocked label Graph does report, or one its bytes
-   * carry, does.
+   * label for a type it doesn't label, so a failed Graph read of a file whose
+   * name isn't label-capable doesn't refuse it by itself. Its name can't be
+   * trusted to say what it is, though, so without bytes in hand the gate reads
+   * its content (bounded): bytes that open no label-capable format are kept,
+   * bytes that do are judged by their own label, and content that can't be read
+   * within the bound is refused.
    */
   private async judgeDriveItem(
     graph: GraphLike,
@@ -207,6 +283,7 @@ export class LabelGate {
     name: string | undefined,
     bytes?: Buffer,
     alreadyReported?: { labels: string[] } | { unreadable: string },
+    declaredSize?: number,
   ): Promise<Refusal> {
     // A policy that can't be read refuses everything; Graph needn't be asked.
     const unpoliced = await this.judge([]);
@@ -214,6 +291,11 @@ export class LabelGate {
     const reported = alreadyReported ?? await extractDriveItemLabels(graph, itemPath);
     const labels = 'labels' in reported ? [...reported.labels] : [];
     let unreadable = 'unreadable' in reported && isLabelCapableFile(name) ? reported.unreadable : undefined;
+    if (!bytes && 'unreadable' in reported && !isLabelCapableFile(name)) {
+      const inspected = await this.inspectDriveContent(graph, itemPath, declaredSize);
+      if (inspected.kind === 'bytes') bytes = inspected.bytes;
+      else if (inspected.kind === 'unreadable') unreadable = `${reported.unreadable}, and ${inspected.reason}`;
+    }
     if (bytes) {
       const embedded = readEmbeddedFileLabels(name, bytes);
       if (embedded.kind === 'labels') {
@@ -229,6 +311,19 @@ export class LabelGate {
       }
     }
     return this.judge(labels, unreadable);
+  }
+
+  /** A drive file's content read for a label verdict only, bounded by labelInspectionMaxBytes. */
+  private async inspectDriveContent(graph: GraphLike, itemPath: string, declaredSize?: number): Promise<{ kind: 'plain' } | { kind: 'bytes'; bytes: Buffer } | { kind: 'unreadable'; reason: string }> {
+    const limit = labelInspectionMaxBytes();
+    try {
+      const r = await this.slots.run(async () =>
+        readForInspection((await graph.api(`${itemPath}/content`).getStream()) as AsyncIterable<unknown>, limit, { plainStops: true, declaredSize }));
+      if (r.kind === 'too-large') return { kind: 'unreadable', reason: `its content is over the ${limit}-byte limit for checking a label` };
+      return r;
+    } catch {
+      return { kind: 'unreadable', reason: 'its content could not be read to check for a label' };
+    }
   }
 
   /** Refuse a drive item before any of it is returned. `itemPath` is the Graph `.../items/{id}` path. */
@@ -269,18 +364,16 @@ export class LabelGate {
    * Drop drive items (search hits, folder listings) whose label is blocked or
    * can't be read. Each drop is audited. Folders carry no file label and are
    * kept. `itemPathOf` returns null when the item can't be addressed, which drops
-   * a label-capable item rather than letting it through unchecked.
+   * the file whatever it is called: a name can't vouch for a file nobody can read.
    */
-  async filterDriveItems<T extends { id?: string; name?: string; type?: string; folder?: unknown }>(graph: GraphLike, items: T[], itemPathOf: (item: T) => string | null): Promise<T[]> {
+  async filterDriveItems<T extends { id?: string; name?: string; type?: string; folder?: unknown; size?: number | null }>(graph: GraphLike, items: T[], itemPathOf: (item: T) => string | null): Promise<T[]> {
     if (items.length === 0 || !(await this.active())) return items;
     const verdicts = await mapLimit(items, CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
       if (item.type === 'folder' || item.folder !== undefined) return { refusal: await this.judge([]), resource: '' };
       const path = itemPathOf(item);
-      if (!path) {
-        if (!isLabelCapableFile(item.name)) return { refusal: await this.judge([]), resource: '' };
-        return { refusal: await this.judge([], 'the file could not be addressed to read its label'), resource: `item:${item.id ?? 'unknown'}` };
-      }
-      return { refusal: await this.judgeDriveItem(graph, path, item.name), resource: path };
+      if (!path) return { refusal: await this.judge([], 'the file could not be addressed to read its label'), resource: `item:${item.id ?? 'unknown'}` };
+      const size = typeof item.size === 'number' ? item.size : undefined;
+      return { refusal: await this.judgeDriveItem(graph, path, item.name, undefined, undefined, size), resource: path };
     });
     return items.filter((_item, i) => {
       // eslint-disable-next-line security/detect-object-injection -- i is the filter index into the parallel verdicts array
@@ -369,8 +462,16 @@ export class LabelGate {
    * name (a labelled document attached as `.bin` or with no extension still
    * carries its label). Links to cloud files are kept. The parent message has
    * already been checked with assertOutlookItem. Each drop is audited.
+   *
+   * The bytes are read for the verdict only, from `$value`, never encoded, and
+   * bounded by labelInspectionMaxBytes, at most INSPECT_CONCURRENCY at a time. An
+   * attached item, or a file with a label-capable name, whose listed size is
+   * over the bound is refused before any GET. Any other file is read until its
+   * first bytes show whether it is a label-capable format; one that isn't is
+   * kept, one that is and is over the bound by its listed or streamed size is
+   * refused.
    */
-  async filterAttachments<T extends { id?: string; name?: string; '@odata.type'?: string }>(graph: GraphLike, messagePath: string, items: T[]): Promise<T[]> {
+  async filterAttachments<T extends { id?: string; name?: string; size?: number; '@odata.type'?: string }>(graph: GraphLike, messagePath: string, items: T[]): Promise<T[]> {
     if (items.length === 0 || !(await this.active())) return items;
     const verdicts = await mapLimit(items, CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
       const kind: AttachmentKind = item['@odata.type'] === '#microsoft.graph.itemAttachment' ? 'item'
@@ -378,10 +479,18 @@ export class LabelGate {
       if (kind === 'reference') return { refusal: await this.judge([]), resource: '' };
       const resource = `${messagePath}/attachments/${item.id ?? ''}`;
       if (!item.id) return { refusal: await this.judge([], 'the attachment has no id to read its label by'), resource };
+      const limit = labelInspectionMaxBytes();
+      const declaredSize = typeof item.size === 'number' ? item.size : undefined;
+      const plainStops = kind === 'file' && !isLabelCapableFile(item.name);
+      const tooLarge = (): Promise<Refusal> => this.judge([], `the attachment is over the ${limit}-byte limit for checking its label`);
+      if (!plainStops && declaredSize !== undefined && declaredSize > limit) return { refusal: await tooLarge(), resource };
       let verdict: Refusal | undefined;
       try {
-        await readMailAttachment(graph, resource, async (att, bytes) => {
-          verdict = await this.judgeAttachmentBytes(att, bytes);
+        verdict = await this.slots.run(async () => {
+          const r = await readForInspection((await graph.api(`${resource}/$value`).getStream()) as AsyncIterable<unknown>, limit, { plainStops, declaredSize });
+          if (r.kind === 'plain') return this.judge([]);
+          if (r.kind === 'too-large') return tooLarge();
+          return this.judgeAttachmentBytes({ name: item.name, attachmentType: kind }, r.bytes);
         });
       } catch {
         verdict = undefined;
