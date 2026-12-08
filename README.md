@@ -120,7 +120,7 @@ Every tool call passes through the deny list before it reaches Graph, and the sa
 
 **Default deny lists per deployment.** `DEFAULT_MAIL_DENY_FOLDERS` and `DEFAULT_SHAREPOINT_DENY_PATHS` apply on top of the table-managed lists, which gives a new instance a safe baseline before an administrator has configured anything.
 
-**Blocked sensitivity labels.** An administrator lists Purview label ids, and any file, message, attachment or event carrying one is refused before its content reaches an agent, failing closed when the label can't be read. Users can add labels but not remove the administrator's; `DEFAULT_BLOCKED_SENSITIVITY_LABELS` sets a deployment default. See [docs/sensitivity-labels.md](docs/sensitivity-labels.md) for what is and isn't covered.
+**Blocked sensitivity labels.** An administrator lists Purview label ids, and any file, message, attachment or event carrying one is refused before its content reaches an agent, failing closed when the label can't be read. Two write paths (moving an event, renaming a file) currently get past it, so keep calendar and OneDrive read-only for agents where that matters. Users can add labels but not remove the administrator's; `DEFAULT_BLOCKED_SENSITIVITY_LABELS` sets a deployment default. See [docs/sensitivity-labels.md](docs/sensitivity-labels.md) for what is and isn't covered.
 
 ---
 

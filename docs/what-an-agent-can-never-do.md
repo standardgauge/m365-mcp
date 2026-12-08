@@ -82,7 +82,10 @@ These are gaps, stated so nobody reads them as covered.
 - **Sensitivity labels are not checked everywhere.** Item 9 covers content
   reads, previews, search hits, attachments, reply drafts, and the file, event
   and attachment listings. Writes, moves and deletes of labelled items are not
-  refused, and OneNote, Planner, Teams, contacts and SharePoint list items carry
+  refused, and two of them currently defeat item 9 for an agent with write
+  access: `move_event` recreates a blocked event without its label, and renaming
+  a file to an extension the check doesn't cover takes it out of the check
+  (tracked separately; read-only calendar and OneDrive close both meanwhile), and OneNote, Planner, Teams, contacts and SharePoint list items carry
   no label check. Only Office files (Open XML and legacy binary) and PDF are
   checked. The check also depends on the
   tenant having sensitivity labels for SharePoint and OneDrive turned on. Nothing
