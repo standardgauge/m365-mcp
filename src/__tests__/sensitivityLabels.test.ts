@@ -21,11 +21,12 @@
 
 import { jest } from '@jest/globals';
 import { Readable } from 'node:stream';
+import { deflateSync } from 'node:zlib';
 import { GraphError } from '@microsoft/microsoft-graph-client';
 import {
   labelledDocx, labelInfoDocx, unlabelledDocx, encryptedOfficeFile, labelledPdf, encryptedPdf,
   msipLabelsHeader, labelledMime, zip, compoundFile, labelledLegacyDoc, unlabelledLegacyDoc, DSI_STREAM,
-  compressedMetadataPdf, objectStreamInfoPdf,
+  compressedMetadataPdf, objectStreamInfoPdf, pdfWithStream, labelledXmp,
 } from './fixtures/labelledFiles.js';
 
 const BLOCKED = '5feba255-812e-446a-ac59-a7044ef827b5';
@@ -42,7 +43,7 @@ jest.mock('../services/auditLog.js', () => ({
 }));
 
 import {
-  readEmbeddedFileLabels, labelsFromMsipText, isLabelCapableFile,
+  readEmbeddedFileLabels, labelsFromMsipText, isLabelCapableFile, GRAPH_LABEL_EXTENSIONS,
 } from '../services/embeddedLabels.js';
 import { normalizeLabelId, validateDenyEntryValue } from '../services/denyList.js';
 import { LabelGate, SensitivityLabelBlockedError, LABEL_REFUSAL_PREFIX, MSIP_LABELS_PROPERTY_ID } from '../services/sensitivityLabels.js';
@@ -182,6 +183,58 @@ describe('embedded labels', () => {
     expect(readEmbeddedFileLabels('a.pdf', compressedMetadataPdf(BLOCKED, '/LZWDecode'))).toMatchObject({ kind: 'unreadable' });
     const corrupt = Buffer.from(compressedMetadataPdf(BLOCKED).toString('latin1').replace('/FlateDecode >>\nstream\n', '/FlateDecode >>\nstream\nXX'), 'latin1');
     expect(readEmbeddedFileLabels('a.pdf', corrupt)).toMatchObject({ kind: 'unreadable' });
+  });
+
+  it('fails closed on a PDF stream whose encoding is given by reference or is not plain Flate', () => {
+    const deflated = deflateSync(labelledXmp(BLOCKED));
+    const filterObj = '2 0 obj\n/FlateDecode\nendobj\n';
+    // codex's reproduction: /Filter as an indirect reference to /FlateDecode.
+    expect(readEmbeddedFileLabels('a.pdf', pdfWithStream('/Type /Metadata /Subtype /XML /Filter 2 0 R', deflated, filterObj))).toMatchObject({ kind: 'unreadable' });
+    for (const dict of [
+      '/Type /Metadata /Filter [/FlateDecode /ASCIIHexDecode]',
+      '/Type /Metadata /Filter [2 0 R]',
+      '/Type /Metadata /Filter /FlateDecode /DecodeParms 3 0 R',
+      '/Type /Metadata /Filter /FlateDecode /DecodeParms << /Predictor 2 0 R >>',
+      '/Type /Metadata /Filter /FlateDecode /DecodeParms << /Predictor 12 >>',
+      '/Type /Metadata /F (meta.xml) /Filter /FlateDecode',
+      // The type is a reference, so the stream might be metadata.
+      '/Type 4 0 R /Filter /FlateDecode /Foo 2 0 R',
+      '/Type /Metadata /Filter /FlateDecode /DecodeParms << /Columns 4 >> /Filter /LZWDecode',
+    ]) expect({ dict, result: readEmbeddedFileLabels('a.pdf', pdfWithStream(dict, Buffer.from('compressed bytes'))) }).toMatchObject({ dict, result: { kind: 'unreadable' } });
+  });
+
+  it('reads PDF names written with # escapes, and counts a label whose value it cannot read', () => {
+    const deflated = deflateSync(labelledXmp(BLOCKED));
+    expect(readEmbeddedFileLabels('a.pdf', pdfWithStream('/Type /M#65tadata /Filter /Fl#61teDecode', deflated))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(readEmbeddedFileLabels('a.pdf', pdfWithStream('/Type /Metadata /Filter [ /FlateDecode ] /DecodeParms << /Columns 4 >>', deflated))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    // An escaped key in the information dictionary, with a hex-string value.
+    const info = Buffer.from(`%PDF-1.7\n3 0 obj\n<< /MSIP#5fLabel_${BLOCKED}_Enabled <74727565> >>\nendobj\n%%EOF`, 'latin1');
+    expect(readEmbeddedFileLabels('a.pdf', info)).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    const off = Buffer.from(`%PDF-1.7\n3 0 obj\n<< /MSIP_Label_${BLOCKED}_Enabled (false) >>\nendobj\n%%EOF`, 'latin1');
+    expect(readEmbeddedFileLabels('a.pdf', off)).toEqual({ kind: 'labels', labels: [] });
+    // An escaped /Encrypt still marks the file encrypted.
+    expect(readEmbeddedFileLabels('a.pdf', Buffer.from('%PDF-1.7\ntrailer << /Encr#79pt 9 0 R >>\n%%EOF', 'latin1'))).toMatchObject({ kind: 'unreadable' });
+  });
+
+  it('checks every file type Microsoft documents SharePoint extracting a label from', () => {
+    // The "uploading a labeled Office document, and then extracting and displaying
+    // that sensitivity label" list from
+    // https://learn.microsoft.com/purview/sensitivity-labels-sharepoint-onedrive-files#supported-file-types
+    const documented = [
+      'doc', 'docx', 'docm', 'dot', 'dotx', 'dotm',
+      'xls', 'xlt', 'xla', 'xlc', 'xlm', 'xlw', 'xlsx', 'xltx', 'xlsm', 'xltm', 'xlam', 'xlsb',
+      'ppt', 'pot', 'pps', 'ppa', 'pptx', 'ppsx', 'ppsxm', 'potx', 'ppam', 'pptm', 'potm', 'ppsm',
+    ];
+    for (const ext of [...documented, 'pdf', 'mp4']) {
+      expect({ ext, capable: isLabelCapableFile(`file.${ext}`) }).toEqual({ ext, capable: true });
+      expect({ ext, capable: isLabelCapableFile(`FILE.${ext.toUpperCase()}`) }).toEqual({ ext, capable: true });
+      expect(GRAPH_LABEL_EXTENSIONS.has(ext)).toBe(true);
+    }
+    // A type with no parser here is still judged by its bytes when they are an Office container.
+    expect(readEmbeddedFileLabels('a.ppsxm', labelledDocx(BLOCKED))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(readEmbeddedFileLabels('a.xlw', labelledLegacyDoc(BLOCKED))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(readEmbeddedFileLabels('a.xlm', Buffer.from('BIFF sheet'))).toEqual({ kind: 'not-applicable' });
+    expect(readEmbeddedFileLabels('clip.mp4', Buffer.from('....ftypmp42'))).toEqual({ kind: 'not-applicable' });
   });
 
   it('does not judge file types that carry no label', () => {

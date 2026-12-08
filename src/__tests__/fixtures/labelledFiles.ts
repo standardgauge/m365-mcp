@@ -245,3 +245,19 @@ export function objectStreamInfoPdf(labelId: string): Buffer {
     Buffer.from('\r\nendstream\nendobj\ntrailer << /Root 2 0 R /Info 3 0 R >>\n%%EOF', 'latin1'),
   ]);
 }
+
+/**
+ * A one-stream PDF with the stream dictionary written as given (no `<< >>`),
+ * plus any extra objects, so a test can spell the dictionary any way PDF allows.
+ */
+export function pdfWithStream(dictBody: string, data: Buffer, extraObjects = ''): Buffer {
+  return Buffer.concat([
+    Buffer.from(`%PDF-1.7\n${extraObjects}1 0 obj\n<< ${dictBody} /Length ${data.length} >>\nstream\n`, 'latin1'),
+    data,
+    Buffer.from('\nendstream\nendobj\ntrailer << /Root 2 0 R >>\n%%EOF', 'latin1'),
+  ]);
+}
+
+export function labelledXmp(labelId: string): Buffer {
+  return Buffer.from(`<x:xmpmeta><rdf:Description><pdfx:MSIP_Label_${labelId}_Enabled>true</pdfx:MSIP_Label_${labelId}_Enabled></rdf:Description></x:xmpmeta>`, 'latin1');
+}

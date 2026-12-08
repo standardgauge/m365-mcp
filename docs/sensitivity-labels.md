@@ -76,15 +76,29 @@ anything. With none blocked, the check makes no Graph calls at all.
 | Event lists | `list_events` | `GET /api/calendar/events` | `msip_labels` per listed event; a blocked one is dropped, subject and all |
 | Attachment lists | `get_attachments` without `attachmentId` | `GET /api/mail/messages/{id}/attachments` | The parent message's `msip_labels`, which refuses the whole list; then each attachment of a label-capable type, and each attached item, is fetched and judged by the label inside it, and dropped when blocked or unreadable |
 
+Which files are checked is decided by Microsoft's list of file types whose
+uploaded label SharePoint and OneDrive extract and display
+([supported file types](https://learn.microsoft.com/purview/sensitivity-labels-sharepoint-onedrive-files#supported-file-types):
+Word `.doc .docx .docm .dot .dotx .dotm`, Excel `.xls .xlt .xla .xlc .xlm .xlw
+.xlsx .xltx .xlsm .xltm .xlam .xlsb`, PowerPoint `.ppt .pot .pps .ppa .pptx .ppsx
+.ppsxm .potx .ppam .pptm .potm .ppsm`), plus PDF, MP4 and Visio. That list is
+`GRAPH_LABEL_EXTENSIONS` in `src/services/embeddedLabels.ts`, kept apart from
+the formats the server can parse, so a type Graph labels is checked through
+Graph whether or not its bytes can be read here. A test pins it to Microsoft's
+list.
+
 The label inside a file is read from `docProps/custom.xml` or
 `docMetadata/LabelInfo.xml` for Word, Excel, PowerPoint and Visio (Open XML);
 from the custom properties in the `\x05DocumentSummaryInformation` stream for the
-legacy binary formats (`.doc`, `.xls`, `.ppt` and their templates, `.vsd`); and
-from the XMP metadata or information dictionary for PDF, including metadata and
-object streams compressed with FlateDecode. In a legacy file a label counts as
-applied when its `_Enabled` property is present at all, whatever its value: the
-reader doesn't decode property values, and refusing a file whose label was
-switched off is the fail-closed side of that. The message property is the
+legacy binary formats (`.doc`, `.xls`, `.ppt`, their templates and add-ins,
+`.vsd`); and from the XMP metadata or information dictionary for PDF, including
+metadata and object streams compressed with FlateDecode. A file of a type with
+no parser of its own (`.ppsxm`, `.xlw`) is read as whichever container its bytes
+are. In a legacy file a label counts as applied when its `_Enabled` property is
+present at all, whatever its value, and in a PDF unless the value after the key
+reads `false`: neither reader decodes every way a value can be written, and
+refusing a file whose label was switched off is the fail-closed side of that.
+PDF names written with `#xx` escapes are decoded before any of this is matched. The message property is the
 named property `msip_labels` in the `PS_INTERNET_HEADERS` set, which Outlook and
 Exchange write on a labelled item; the server reads it as a single-value
 extended property.
@@ -93,7 +107,7 @@ extended property.
 
 A refusal is the default whenever the label is in doubt:
 
-- A Word, Excel, PowerPoint, Visio or PDF file, Open XML or legacy binary, whose label Graph can't report (an error
+- A file of a checked type (above) whose label Graph can't report (an error
   from `extractSensitivityLabels`, including `423` with `fileDoubleKeyEncrypted`,
   `fileDecryptionNotSupported` or `fileDecryptionDeferred`) is refused, unless
   the file's own bytes carry a readable label that is not blocked.
@@ -102,10 +116,14 @@ A refusal is the default whenever the label is in doubt:
   legacy Office file protected with Rights Management (a `\x06DataSpaces`
   storage) that carries no readable label, and a compound file the reader can't
   parse.
-- A PDF with no label in clear text and a metadata or object stream the reader
-  can't decode (a filter other than FlateDecode, a predictor, a corrupt stream)
-  is refused, because the label could be in that stream. This is what applies to
-  a PDF mail attachment, which has no Graph report to fall back on.
+- A PDF with no label in clear text and a metadata or object stream whose
+  encoding the reader can't positively establish is refused. Only no `/Filter`
+  and a direct `/FlateDecode` without a predictor are decoded. A filter chain,
+  another filter, a `/Filter`, `/DecodeParms` or `/Predictor` given as an
+  indirect reference, an external-file stream, a corrupt stream, and a stream
+  whose `/Type` is itself a reference all count as undecodable. Such a PDF is
+  refused because the label could be in that stream. This is what applies to a
+  PDF mail attachment, which has no Graph report to fall back on.
 - A message whose class marks it encrypted (S/MIME envelope, Rights Management)
   and that carries no readable label is refused. A signed-only message is not.
 - A failed read of a message's or event's label refuses the item. A list drops it.
@@ -218,8 +236,8 @@ blocked, and that belongs in this doc. Record what you find here.
 - **OneNote, Planner, Teams and contacts.** No label is read on these.
 - **SharePoint list items** (`list_sharepoint_list_items`) are returned as fields,
   and lists carry no file label.
-- **MP4 and other file types.** Only Office files (Open XML and legacy binary)
-  and PDF are checked.
+- **Other file types.** Only the types above are checked. An MP4 is checked
+  through Graph only; nothing in its bytes is read.
 - **Container labels.** A label on a Team, group or site (as opposed to a file) is
   not read. The SharePoint site allow-list is the control for sites.
 - **DLP.** Nothing inspects content for regulated data before it reaches the

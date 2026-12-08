@@ -38,21 +38,39 @@ const OOXML_EXTENSIONS: ReadonlySet<string> = new Set([
 
 /** Legacy binary Office formats: compound (OLE) files with the label in their property streams. */
 const LEGACY_OFFICE_EXTENSIONS: ReadonlySet<string> = new Set([
-  'doc', 'dot', 'xls', 'xlt', 'xla', 'ppt', 'pot', 'pps', 'vsd', 'vss', 'vst',
+  'doc', 'dot', 'xls', 'xlt', 'xla', 'xlc', 'xlm', 'xlw', 'ppt', 'pot', 'pps', 'ppa', 'vsd', 'vss', 'vst',
 ]);
 
 /**
- * File types that can carry a sensitivity label: Office files, Open XML and
- * legacy binary, and PDF. Microsoft documents SharePoint and OneDrive extracting
- * labels from the legacy formats too
- * (https://learn.microsoft.com/purview/sensitivity-labels-sharepoint-onedrive-files#supported-file-types),
- * so every one of these is checked through Graph, and a label-capable file whose
+ * Every file type Microsoft documents SharePoint and OneDrive extracting and
+ * displaying an uploaded file's label from, copied from
+ * https://learn.microsoft.com/purview/sensitivity-labels-sharepoint-onedrive-files#supported-file-types
+ * ("Uploading a labeled Office document, and then extracting and displaying
+ * that sensitivity label"), plus PDF and MP4, which take a label in SharePoint
+ * too. This list decides which files are checked through Graph. It is kept
+ * apart from the extensions the embedded reader below understands, so a type
+ * Graph labels is checked whether or not its bytes can be parsed here.
+ */
+export const GRAPH_LABEL_EXTENSIONS: ReadonlySet<string> = new Set([
+  // Word
+  'doc', 'docx', 'docm', 'dot', 'dotx', 'dotm',
+  // Excel
+  'xls', 'xlt', 'xla', 'xlc', 'xlm', 'xlw', 'xlsx', 'xltx', 'xlsm', 'xltm', 'xlam', 'xlsb',
+  // PowerPoint
+  'ppt', 'pot', 'pps', 'ppa', 'pptx', 'ppsx', 'ppsxm', 'potx', 'ppam', 'pptm', 'potm', 'ppsm',
+  'pdf', 'mp4',
+]);
+
+/**
+ * File types that can carry a sensitivity label: everything Graph labels
+ * (GRAPH_LABEL_EXTENSIONS), and the Office and Visio types whose bytes carry a
+ * label Office wrote. Every one of these is checked through Graph, and one whose
  * label can't be read is refused. Any other file type is not checked, because
  * nothing in Microsoft 365 reports a label for it.
  */
 export function isLabelCapableFile(name: string | undefined | null): boolean {
   const ext = fileExtension(name);
-  return ext === 'pdf' || OOXML_EXTENSIONS.has(ext) || LEGACY_OFFICE_EXTENSIONS.has(ext);
+  return GRAPH_LABEL_EXTENSIONS.has(ext) || OOXML_EXTENSIONS.has(ext) || LEGACY_OFFICE_EXTENSIONS.has(ext);
 }
 
 export function fileExtension(name: string | undefined | null): string {
@@ -93,17 +111,34 @@ export function labelsFromLabelInfoXml(xml: string): string[] {
   return unique(out);
 }
 
-/** Label ids in a PDF's XMP metadata or information dictionary. */
+/**
+ * Label ids in a PDF's XMP metadata or information dictionary. Pass text whose
+ * names have been decoded (decodePdfNames).
+ *
+ * A label is counted when its `_Enabled` key is present, unless the value right
+ * after it reads `false`. The value can be written many ways in a PDF (a literal
+ * or hex string, UTF-16, an indirect object), and refusing a file whose label
+ * was switched off is the fail-closed side of a spelling this reader doesn't
+ * decode.
+ */
 export function labelsFromPdfText(text: string): string[] {
   // <pdfx:MSIP_Label_<id>_Enabled>true<...>, pdfx:MSIP_Label_<id>_Enabled="true", /MSIP_Label_<id>_Enabled (true).
-  // The value is read from the characters after the key rather than in one pattern.
   const re = new RegExp(`MSIP_Label_(${GUID})_Enabled`, 'gi');
   const out: string[] = [];
   for (const m of text.matchAll(re)) {
     const after = text.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 16);
-    if (/^[\s>=("]*true/i.test(after)) out.push(m[1]);
+    if (!/^[\s>=("]*false/i.test(after)) out.push(m[1]);
   }
   return unique(out);
+}
+
+/**
+ * PDF names with `#xx` escapes decoded (`/M#65tadata` is `/Metadata`), so a
+ * name can be matched on its plain spelling.
+ */
+export function decodePdfNames(text: string): string {
+  return text.replace(/\/[^\s/<>[\]()%{}]*#[0-9A-Fa-f]{2}[^\s/<>[\]()%{}]*/g, (name) =>
+    name.replace(/#([0-9A-Fa-f]{2})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16))));
 }
 
 // ── Minimal zip reader: enough to find two small parts in an Open XML package ──
@@ -199,9 +234,15 @@ function dictBefore(text: string, end: number): string | null {
 
 /**
  * Text from the PDF streams that can hold a label: XMP metadata streams and
- * object streams (which can hold the information dictionary). Only FlateDecode
- * is decoded, which is what Office, Acrobat and the MIP SDK write; a candidate
- * stream that can't be decoded is counted so the caller can fail closed.
+ * object streams (which can hold the information dictionary), and any stream
+ * whose type is an indirect reference, since its type is unknown here.
+ *
+ * Only an encoding this reader positively recognises is decoded: no `/Filter`,
+ * or a direct `/FlateDecode` with no predictor, which is what Office, Acrobat
+ * and the MIP SDK write. Every other candidate stream (another filter, a filter
+ * chain, a `/Filter` or `/DecodeParms` given by reference, a stream with no end
+ * or no readable dictionary) is counted as undecodable so the caller can fail
+ * closed, rather than being read as plain text.
  */
 function pdfStreamTexts(text: string, bytes: Buffer): { texts: string[]; undecodable: number } {
   const texts: string[] = [];
@@ -210,17 +251,19 @@ function pdfStreamTexts(text: string, bytes: Buffer): { texts: string[]; undecod
   const re = />>\s*stream(\r\n|\n|\r)/g;
   for (const m of text.matchAll(re)) {
     const close = (m.index ?? 0) + 2;
-    const dict = dictBefore(text, close);
-    if (!dict) continue;
-    if (!/\/Type\s*\/(Metadata|ObjStm)\b/.test(dict) && !/\/Subtype\s*\/XML\b/.test(dict)) continue;
+    const raw = dictBefore(text, close);
+    if (!raw) { undecodable++; continue; }
+    const dict = decodePdfNames(raw);
+    const candidate = /\/Type\s*\/(Metadata|ObjStm)\b/.test(dict) || /\/Subtype\s*\/XML\b/.test(dict)
+      || /\/(Type|Subtype)\s+\d+\s+\d+\s+R\b/.test(dict);
+    if (!candidate) continue;
     const start = (m.index ?? 0) + m[0].length;
     const stop = text.indexOf('endstream', start);
     if (stop === -1) { undecodable++; continue; }
     const data = bytes.subarray(start, stop);
-    const filter = /\/Filter\s*(\[[^\]]*\]|\/\w+)/.exec(dict)?.[1].replace(/[[\]\s]/g, '');
-    if (!filter) { texts.push(data.toString('latin1')); continue; }
-    const predictor = /\/Predictor\s+(\d+)/.exec(dict);
-    if (filter !== '/FlateDecode' || (predictor && Number(predictor[1]) > 1) || inflated >= MAX_PDF_INFLATE_TOTAL) { undecodable++; continue; }
+    const encoding = pdfStreamEncoding(dict);
+    if (encoding === 'plain') { texts.push(data.toString('latin1')); continue; }
+    if (encoding === 'unknown' || inflated >= MAX_PDF_INFLATE_TOTAL) { undecodable++; continue; }
     try {
       const out = inflateSync(data, { maxOutputLength: MAX_PDF_STREAM_BYTES, finishFlush: zlibConstants.Z_SYNC_FLUSH });
       inflated += out.length;
@@ -232,14 +275,39 @@ function pdfStreamTexts(text: string, bytes: Buffer): { texts: string[]; undecod
   return { texts, undecodable };
 }
 
+/**
+ * How a stream dictionary says its data is encoded, when that is established
+ * from the dictionary alone. Anything else is `unknown`.
+ */
+function pdfStreamEncoding(dict: string): 'plain' | 'flate' | 'unknown' {
+  // The dictionary's own keys: nested dictionaries (`/DecodeParms << ... >>`)
+  // removed innermost first. One that can't be removed leaves its keys in,
+  // which can only make the answer `unknown`.
+  let top = dict.slice(2, -2);
+  for (let guard = 0; guard < 32 && /<<[^<>]*>>/.test(top); guard++) top = top.replace(/<<[^<>]*>>/g, ' ');
+  if (/\/DecodeParms\s+\d+\s+\d+\s+R\b/.test(top)) return 'unknown';
+  const predictor = /\/Predictor\s+(\d+)/.exec(dict);
+  if (predictor && Number(predictor[1]) > 1) return 'unknown';
+  if (/\/Predictor\s+\d+\s+\d+\s+R\b/.test(dict)) return 'unknown';
+  // An /F key puts the data in an external file.
+  if (/\/F(Filter|DecodeParms)?\b/.test(top)) return 'unknown';
+  const filters = [...top.matchAll(/\/Filter\b/g)];
+  if (filters.length === 0) return 'plain';
+  if (filters.length > 1) return 'unknown';
+  const value = /\/Filter\s*(\/[A-Za-z0-9]+|\[\s*\/[A-Za-z0-9]+\s*\])\s*(?=[/>]|$)/.exec(top);
+  if (!value) return 'unknown';
+  return value[1].replace(/[[\]\s]/g, '') === '/FlateDecode' ? 'flate' : 'unknown';
+}
+
 function pdfLabels(bytes: Buffer): EmbeddedLabelResult {
   if (bytes.subarray(0, 1024).indexOf('%PDF') === -1) return { kind: 'unreadable', reason: 'not a readable PDF' };
   const text = bytes.toString('latin1');
   const streams = pdfStreamTexts(text, bytes);
-  const labels = unique([text, ...streams.texts].flatMap(labelsFromPdfText));
+  const named = decodePdfNames(text);
+  const labels = unique([named, ...streams.texts.map(decodePdfNames)].flatMap(labelsFromPdfText));
   // With a label found the label decides. With none, an encrypted PDF or a
   // metadata stream that couldn't be decoded can still hide one.
-  if (labels.length === 0 && /\/Encrypt\s/.test(text)) return { kind: 'unreadable', reason: 'encrypted PDF' };
+  if (labels.length === 0 && /\/Encrypt\b/.test(named)) return { kind: 'unreadable', reason: 'encrypted PDF' };
   if (labels.length === 0 && streams.undecodable > 0) return { kind: 'unreadable', reason: 'PDF metadata stream could not be decoded' };
   return { kind: 'labels', labels };
 }
@@ -399,12 +467,12 @@ export function readEmbeddedFileLabels(name: string | undefined | null, bytes: B
   const ext = fileExtension(name);
   if (OOXML_EXTENSIONS.has(ext)) return ooxmlLabels(bytes);
   if (ext === 'pdf') return pdfLabels(bytes);
-  if (LEGACY_OFFICE_EXTENSIONS.has(ext)) {
-    if (bytes.subarray(0, 8).equals(OLE_MAGIC)) return legacyOfficeLabels(bytes);
-    // An Open XML package saved under a legacy extension.
-    if (bytes.length >= 4 && bytes.readUInt32LE(0) === ZIP_LOCAL) return ooxmlLabels(bytes);
-    // Word also saves RTF and HTML as .doc; neither format carries a label.
-    return { kind: 'not-applicable' };
-  }
+  if (ext === 'mp4' || !isLabelCapableFile(name)) return { kind: 'not-applicable' };
+  // A legacy Office type, or one Graph labels that this reader has no format
+  // for (.ppsxm): judged by what the bytes are.
+  if (bytes.subarray(0, 8).equals(OLE_MAGIC)) return legacyOfficeLabels(bytes);
+  if (bytes.length >= 4 && bytes.readUInt32LE(0) === ZIP_LOCAL) return ooxmlLabels(bytes);
+  // Word also saves RTF and HTML as .doc, and Excel 4 sheets are plain BIFF;
+  // none of them carries a label Office writes. Graph's report still decides.
   return { kind: 'not-applicable' };
 }
