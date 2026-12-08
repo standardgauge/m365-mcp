@@ -272,7 +272,8 @@ describe('listings', () => {
     fileLabelsById = { 'item-2': [BLOCKED] };
     const r = await callTool('list_onedrive', {});
     expect(r.text).not.toContain('legacy.xls');
-    expect(deniedRows()[0]).toMatchObject({ resource: '/me/drive/items/item-2' });
+    // item-1's bytes here are not a readable .docx, so it is dropped too, as a read would refuse it.
+    expect(deniedRows()).toContainEqual(expect.objectContaining({ resource: '/me/drive/items/item-2', reason: `sensitivity label ${BLOCKED} blocked` }));
   });
 
   it('MCP list_folders with includeFiles drops a file with a blocked label', async () => {

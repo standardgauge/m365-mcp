@@ -12,7 +12,7 @@ import { jest } from '@jest/globals';
 import { Readable } from 'node:stream';
 import type { HttpRequest, InvocationContext } from '@azure/functions';
 import type { AuthResult } from '../services/authMiddleware.js';
-import { labelledDocx, msipLabelsHeader, labelledMime } from './fixtures/labelledFiles.js';
+import { labelledDocx, unlabelledDocx, encryptedOfficeFile, msipLabelsHeader, labelledMime } from './fixtures/labelledFiles.js';
 
 const TENANT = 'label-tenant';
 const USER = 'user-label';
@@ -29,6 +29,10 @@ let driveLabels: Record<string, string[]> = {};
 let driveLabelFailures = new Set<string>();
 /** msip_labels header per message or event id; absent = unlabelled. */
 let outlookLabels: Record<string, string> = {};
+/** Bytes each drive file downloads as, by item id; absent = an unlabelled docx. */
+let driveBytes: Record<string, Buffer> = {};
+/** Drive item ids whose content download fails. */
+let driveDownloadFailures = new Set<string>();
 /** Label inside each attachment's bytes, by attachment id; absent = unlabelled. */
 let attachmentLabels: Record<string, string> = {};
 /** When set, the blocked-label policy can't be read. */
@@ -72,6 +76,8 @@ function graphApi(path: string) {
     get: async () => {
       graphCalls.push(`GET ${path}`);
       if (path.endsWith('/root/children')) return { value: DRIVE_CHILDREN };
+      const driveItem = /\/drive\/items\/([^/]+)$/.exec(path);
+      if (driveItem) return DRIVE_CHILDREN.find((c) => c.id === driveItem[1]);
       if (path.startsWith('/me/calendarView') || path === '/me/events') return { value: EVENTS };
       const outlook = /\/(?:messages|events)\/([^/]+)$/.exec(path);
       if (outlook) {
@@ -95,6 +101,11 @@ function graphApi(path: string) {
     },
     getStream: async () => {
       graphCalls.push(`STREAM ${path}`);
+      const drive = /\/items\/([^/]+)\/content$/.exec(path);
+      if (drive) {
+        if (driveDownloadFailures.has(drive[1])) throw new Error('download failed');
+        return Readable.from([driveBytes[drive[1]] ?? unlabelledDocx()]);
+      }
       const att = /\/attachments\/([^/]+)\/\$value$/.exec(path);
       const label = att ? attachmentLabels[att[1]] : undefined;
       return Readable.from([label ? labelledMime(label) : Buffer.from('Subject: hello\r\n\r\nbody')]);
@@ -187,6 +198,8 @@ const ids = (items: Array<{ id: string }>) => items.map((i) => i.id);
 beforeEach(() => {
   driveLabels = {};
   driveLabelFailures = new Set();
+  driveBytes = {};
+  driveDownloadFailures = new Set();
   outlookLabels = {};
   attachmentLabels = {};
   policyUnreadable = false;
@@ -216,6 +229,59 @@ describe('drive folder listings', () => {
     await callTool('list_onedrive', {});
     const posts = graphCalls.filter((c) => c.startsWith('POST'));
     expect(posts.sort()).toEqual(['POST /me/drive/items/d1/extractSensitivityLabels', 'POST /me/drive/items/d2/extractSensitivityLabels']);
+    // A file whose reported label is blocked is dropped before a byte is pulled; the others are read as a read would.
+    const streams = graphCalls.filter((c) => c.startsWith('STREAM'));
+    expect(streams).toEqual(['STREAM /me/drive/items/d2/content']);
+  });
+
+  it('drops a file Graph reports no label for when its own bytes carry a blocked label (stale or replicating label)', async () => {
+    driveLabels = {};
+    driveBytes = { d2: labelledDocx(BLOCKED) };
+    const r = await callTool('list_onedrive', {});
+    expect(r.isError).toBe(false);
+    const parsed = JSON.parse(r.text) as { items: Array<{ id: string }> };
+    expect(ids(parsed.items)).toEqual(['f1', 'd1', 'd3']);
+    expect(r.text).not.toContain('Budget');
+    expect(r.text).not.toContain('2026-12-03');
+    const rows = deniedRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ operation: 'list_onedrive', resource: '/me/drive/items/d2', reason: `sensitivity label ${BLOCKED} blocked` });
+
+    // The read of the same file is refused too, so the listing and the read agree.
+    mockLogAccess.mockReset();
+    const read = await callTool('read_onedrive_file', { itemId: 'd2' });
+    expect(read.isError).toBe(true);
+    expect(read.text).toContain(LABEL_REFUSAL_PREFIX);
+  });
+
+  it('drops an encrypted file Graph reports no label for, and a file whose download fails (fail closed)', async () => {
+    driveLabels = {};
+    driveBytes = { d1: encryptedOfficeFile() };
+    driveDownloadFailures = new Set(['d2']);
+    const r = await callTool('list_onedrive', {});
+    const parsed = JSON.parse(r.text) as { items: Array<{ id: string }> };
+    expect(ids(parsed.items)).toEqual(['f1', 'd3']);
+    const reasons = Object.fromEntries(deniedRows().map((row) => [row.resource, row.reason]));
+    expect(reasons['/me/drive/items/d1']).toMatch(/^sensitivity label unreadable: /);
+    expect(reasons['/me/drive/items/d2']).toMatch(/^sensitivity label unreadable: .*could not be downloaded/);
+  });
+
+  it('drops a label-capable file over the read size limit without downloading it', async () => {
+    driveLabels = {};
+    const prev = process.env.MAX_READ_FILE_BYTES;
+    process.env.MAX_READ_FILE_BYTES = '200';
+    try {
+      const r = await callTool('list_onedrive', {});
+      const parsed = JSON.parse(r.text) as { items: Array<{ id: string }> };
+      // d2's listed size, 222 bytes, is over the cap, so it is refused before any download.
+      expect(ids(parsed.items)).not.toContain('d2');
+      expect(graphCalls).not.toContain('STREAM /me/drive/items/d2/content');
+      const d2 = deniedRows().find((row) => row.resource === '/me/drive/items/d2');
+      expect(d2?.reason).toMatch(/over the read size limit/);
+    } finally {
+      if (prev === undefined) delete process.env.MAX_READ_FILE_BYTES;
+      else process.env.MAX_READ_FILE_BYTES = prev;
+    }
   });
 
   it('MCP list_folders with includeFiles drops a blocked SharePoint file', async () => {

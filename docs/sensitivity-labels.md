@@ -72,7 +72,7 @@ anything. With none blocked, the check makes no Graph calls at all.
 | Replies and forwards | `reply_to_message`, `reply_all_to_message`, `forward_message` | | `msip_labels` on the source message, because the draft quotes it |
 | Attachment content | `get_attachments` with `attachmentId` | `GET /api/mail/messages/{id}/attachments?attachmentId=` | The parent message's `msip_labels`, then the label inside the attachment: Office and PDF metadata for a file, the `msip_labels` header for an attached email |
 | Event body | `get_event` | `GET /api/calendar/events/{id}` | The event's `msip_labels` property |
-| Files in folder listings | `list_onedrive`, `list_folders` with `includeFiles` | `GET /api/onedrive/folders` | `extractSensitivityLabels` per listed file of a type that carries labels; a blocked one is dropped, with its name, size and date |
+| Files in folder listings | `list_onedrive`, `list_folders` with `includeFiles` | `GET /api/onedrive/folders` | As for file content: `extractSensitivityLabels` per listed file of a type that carries labels, then the label inside the file. A file a read would refuse is dropped, with its name, size and date |
 | Event listings | `list_events` | `GET /api/calendar/events` | `msip_labels` per listed event; a blocked one is dropped, with its subject, times and attendees |
 | Attachment lists | `get_attachments` without `attachmentId` | `GET /api/mail/messages/{id}/attachments` | The parent message's `msip_labels` refuses the whole list; then the label inside each Office or PDF file attachment and each attached email, and a blocked one is dropped |
 
@@ -144,7 +144,9 @@ A refusal is the default whenever the label is in doubt:
 - A message whose class marks it encrypted (S/MIME envelope, Rights Management)
   and that carries no readable label is refused. A signed-only message is not.
 - A failed read of a message's or event's label refuses the item. A list drops it.
-  The same goes for a listed file or attachment whose label read fails.
+  The same goes for a listed file or attachment whose label read fails, and
+  for a listed file that can't be downloaded to read the label inside it,
+  including one over the read size limit (`MAX_READ_FILE_BYTES`).
 - If the blocked-label list itself can't be read from storage, every checked item
   is refused, the same way the deny list fails closed.
 
@@ -171,8 +173,12 @@ With a label blocked, each checked file is one extra Graph call
 (`extractSensitivityLabels`), and each checked message or event is one extra
 `GET`. Lists check only the items they are about to return, five at a time. A
 search with `maxResults` 25 makes up to 26 extra calls. A folder listing checks
-each file of a type that carries labels on the page, so a folder of 200 Office
-files makes 200 extra calls. An attachment list reads each Office or PDF
+each file of a type that carries labels on the page the way a read does: one
+`extractSensitivityLabels` call, then a download to read the label inside the
+file, unless the reported label is already blocked. So a folder of 200 Office
+files makes 200 extra calls and 200 downloads. Checking only what Graph reports
+would name files a read refuses: Graph reports no label for a file labelled
+before label support was on, or while a new label replicates. An attachment list reads each Office or PDF
 attachment and each attached email to find its label, which downloads it. A hit,
 message, file, event or attachment dropped for its label leaves the page short
 rather than fetching more.

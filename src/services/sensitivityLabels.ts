@@ -36,7 +36,7 @@ import { logAccess, auditActor } from './auditLog.js';
 import { loadBlockedLabelIds } from './labelPolicy.js';
 import type { DenySubject } from './denyList.js';
 import { isLabelCapableFile, labelsFromMsipText, readEmbeddedFileLabels } from './embeddedLabels.js';
-import { readDriveFileContent, type DriveFileMetadata } from './driveFileRead.js';
+import { readDriveFileContent, FileTooLargeError, type DriveFileMetadata } from './driveFileRead.js';
 import { readMailAttachmentBytes } from './mailAttachmentContent.js';
 
 type GraphLike = Pick<Client, 'api'>;
@@ -286,15 +286,55 @@ export class LabelGate {
   }
 
   /**
-   * Drop files from a folder listing whose label is blocked or can't be read: a
-   * file's name, size and dates are its metadata, so a listing names only files
-   * a read would return. Folders carry no sensitivity label and pass.
+   * The verdict a read of this drive item would reach (readDriveFile), without
+   * returning anything: the label Graph reports, then, unless that is already
+   * blocked, the label inside the file's bytes. A download that fails, including
+   * a file over the read cap, leaves the label unknown and refuses the item.
    */
-  async filterDriveListing<T extends { id?: string; name?: string; type: string }>(graph: GraphLike, items: T[], itemPathOf: (item: T) => string | null): Promise<T[]> {
+  private async judgeDriveItemAsRead(graph: GraphLike, itemPath: string, name: string | undefined, size: number | undefined): Promise<Refusal> {
+    if (!isLabelCapableFile(name)) return this.judge([]);
+    const reported = await extractDriveItemLabels(graph, itemPath);
+    const early = await this.judge('labels' in reported ? reported.labels : []);
+    if (early) return early;
+    let bytes: Buffer;
+    try {
+      bytes = await readDriveFileContent(graph, `${itemPath}/content`, { name, size });
+    } catch (err) {
+      const why = err instanceof FileTooLargeError ? 'the file is over the read size limit' : 'the file could not be downloaded';
+      return this.judge([], `${why}, so the label inside it could not be read`);
+    }
+    return this.judgeDriveItem(graph, itemPath, name, bytes, reported);
+  }
+
+  /**
+   * Drop files from a folder listing that a read would refuse: a file's name,
+   * size and dates are its metadata, so a listing names only files a read would
+   * return. Each label-capable file is judged as readDriveFile judges it, by the
+   * label Graph reports and the label inside its bytes, because Graph reports no
+   * label for a file labelled before label support was on or while a new label
+   * replicates. Folders carry no sensitivity label and pass. Each drop is audited.
+   */
+  async filterDriveListing<T extends { id?: string; name?: string; type: string; size?: number | null }>(graph: GraphLike, items: T[], itemPathOf: (item: T) => string | null): Promise<T[]> {
     const files = items.filter((it) => it.type === 'file');
-    if (files.length === 0) return items;
-    const kept = new Set(await this.filterDriveItems(graph, files, itemPathOf));
-    return items.filter((it) => it.type !== 'file' || kept.has(it));
+    if (files.length === 0 || !(await this.active())) return items;
+    const verdicts = await mapLimit(files, CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
+      const path = itemPathOf(item);
+      if (!path) {
+        if (!isLabelCapableFile(item.name)) return { refusal: await this.judge([]), resource: '' };
+        return { refusal: await this.judge([], 'the file could not be addressed to read its label'), resource: `item:${item.id ?? 'unknown'}` };
+      }
+      const size = typeof item.size === 'number' ? item.size : undefined;
+      return { refusal: await this.judgeDriveItemAsRead(graph, path, item.name, size), resource: path };
+    });
+    const dropped = new Set<T>();
+    files.forEach((item, i) => {
+      // eslint-disable-next-line security/detect-object-injection -- i is the forEach index into the parallel verdicts array
+      const v = verdicts[i];
+      if (!v.refusal) return;
+      this.audit(v.resource, v.refusal);
+      dropped.add(item);
+    });
+    return items.filter((it) => !dropped.has(it));
   }
 
   // ── Mail and calendar ──
