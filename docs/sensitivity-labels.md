@@ -5,16 +5,21 @@ must never return to an agent. A file, message or calendar event carrying one of
 those labels is refused before its content leaves the server, and the refusal
 is audited with the label id.
 
-It mirrors the read side of "Blocked sensitivity labels" in Claude's own
-Microsoft 365 connector (Organization settings > Data and privacy). That setting
-runs inside Anthropic's connector and does nothing for a custom MCP server like
-this one, so a tenant that relies on it has to set the list here as well. It is
-not the whole of that control: Anthropic's connector also refuses renaming,
-moving, copying and deleting a blocked file, and replying to, forwarding,
-moving or changing a blocked email
-([Anthropic's article](https://support.claude.com/en/articles/18549037)). This
-server refuses reads, previews and reply drafts only; see
-[What it does not cover](#what-it-does-not-cover).
+It has the same goal as "Blocked sensitivity labels" in Claude's own Microsoft
+365 connector (Organization settings > Data and privacy), but it is not the
+same control. That setting runs inside Anthropic's connector and does nothing
+for a custom MCP server like this one, so a tenant that relies on it has to set
+the list here as well. The two differ on reads as well as writes
+([Anthropic's article](https://support.claude.com/en/articles/18549037)):
+
+| | Anthropic's connector | This server |
+|---|---|---|
+| Folder listings | Lists a blocked file by name, size, modified time and link | Drops a blocked file from the listing, name and all |
+| Calendar events | Not checked; a blocked invitation can be read as an event | Checked through `msip_labels` |
+| OneNote, Loop and Whiteboard | Refused whenever the list has any label, whatever their own label | Not checked |
+| Renaming, moving, copying and deleting a blocked file; replying to, forwarding, moving or changing a blocked email | Refused | Not refused; this server gates reads, previews and reply drafts only |
+
+See [What it does not cover](#what-it-does-not-cover).
 
 It is a label check, not content inspection. Nothing here looks inside a file or
 message for regulated data. See [What it does not cover](#what-it-does-not-cover).
@@ -242,8 +247,9 @@ The Graph permission is already granted: `extractSensitivityLabels` needs
 This is what decides whether an encrypting label protects content from an agent
 even when the label is not on the blocked list.
 
-From Microsoft's documentation for
-[sensitivity labels in SharePoint and OneDrive](https://learn.microsoft.com/purview/sensitivity-labels-sharepoint-onedrive-files):
+Each item below says which part Microsoft documents, in
+[sensitivity labels in SharePoint and OneDrive](https://learn.microsoft.com/purview/sensitivity-labels-sharepoint-onedrive-files),
+and which part is inferred or unknown:
 
 - **Download (`driveItem/content`).** "When users download or access these
   files from SharePoint or OneDrive, the sensitivity label and any encryption
@@ -255,13 +261,15 @@ From Microsoft's documentation for
   label check refuses it when its label is blocked or can't be read.
 - **Search.** With label support on, "SharePoint and OneDrive [are] able to
   process the contents of Office files and optionally, PDF documents that have
-  been encrypted by using a sensitivity label", and search covers them. So a
-  search result's summary can carry plaintext from a file whose download is
-  ciphertext. Nothing in Graph's documentation says the summary is withheld for
-  an encrypted file. This is why search hits are checked, and why the REST
-  search route, which returns the summary, is covered. It also means an
-  encrypting label that is **not** blocked does not keep a file's text out of
-  a search summary. Files encrypted with Double Key Encryption, a
+  been encrypted by using a sensitivity label", and search covers them.
+  Microsoft does not document what a Graph search result's summary contains
+  for such a file: decrypted text, nothing, or something else. That the
+  summary may carry plaintext from a file whose download is ciphertext is
+  inferred from the indexing, not documented, and is unverified until the
+  live-tenant test below is run. Because it can't be ruled out, search hits
+  are checked, and so is the REST search route, which returns the summary. For
+  the same reason, don't count on an encrypting label that is **not** blocked
+  to keep a file's text out of a search summary. Files encrypted with Double Key Encryption, a
   hold-your-own-key topology, or an expiring access setting aren't processed
   and aren't returned in search at all.
 - **Converted downloads (`?format=pdf`), previews and thumbnails.** Microsoft
@@ -282,8 +290,11 @@ Anthropic's guidance for its own connector is the same: "Don't rely on the
 encryption alone to keep the content from Claude." Block every encrypting label
 that should stay away from agents.
 
-**Not yet confirmed against a live tenant.** The download, search-summary and
-mail behaviour above comes from Microsoft's documentation, not from a test. To
+**Not yet confirmed against a live tenant.** None of the three behaviours above
+is documented for Graph. What Graph's download returns is inferred from
+SharePoint's documentation, what a search summary carries is inferred from the
+indexing and unverified, and what a Rights Management message body looks like
+rests on community reports only. To
 confirm on an instance, label a test file and a test message with an encrypting
 label that is not blocked, then call `read_onedrive_file` (expect base64 of an
 OLE file, beginning `0M8R4KGx`), `search_sharepoint` and the REST search route
