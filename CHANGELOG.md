@@ -63,7 +63,9 @@ forward on its image alone.
   inspection bound (or `MAX_READ_FILE_BYTES` when lower), and a file that can't
   be addressed is dropped whatever its name. An attachment list reads each
   attachment's raw bytes within the same bound, refusing one listed over it
-  before fetching it.
+  before fetching it. A PDF is recognised by `%PDF` anywhere in its first
+  kilobyte, as PDF readers do, so a preamble ahead of the header doesn't hide
+  its label.
 - Cleared the open npm advisories: `cross-spawn` 7.1.2, `hono` 4.13.23,
   `@hono/node-server` 2.1.11 and `fast-xml-parser` 5.12.1 in the lockfile, and
   overrides that lift `glob` to 14.0.7, `minimatch` to 11.0.10 and

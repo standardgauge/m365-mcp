@@ -619,8 +619,20 @@ function everyStreamKeywordAccounted(text: string, file: PdfFile): boolean {
   return true;
 }
 
+/**
+ * How far into a file a PDF header may sit. PDF readers accept junk ahead of
+ * `%PDF` in the first kilobyte, so the parser does, and so does the format
+ * sniffer: a preamble must not make a labelled PDF read as plain bytes.
+ */
+export const PDF_HEADER_WINDOW = 1024;
+
+/** True when `%PDF` opens within the first PDF_HEADER_WINDOW bytes, the one rule the parser and the sniffer share. */
+function hasPdfHeader(bytes: Buffer): boolean {
+  return bytes.subarray(0, PDF_HEADER_WINDOW).indexOf('%PDF', 0, 'latin1') !== -1;
+}
+
 function pdfLabels(bytes: Buffer): EmbeddedLabelResult {
-  if (bytes.subarray(0, 1024).indexOf('%PDF') === -1) return { kind: 'unreadable', reason: 'not a readable PDF' };
+  if (!hasPdfHeader(bytes)) return { kind: 'unreadable', reason: 'not a readable PDF' };
   const text = bytes.toString('latin1');
   const named = decodePdfNames(text);
   const clearLabels = labelsFromPdfText(named);
@@ -789,8 +801,6 @@ function legacyOfficeLabels(bytes: Buffer): EmbeddedLabelResult {
   return { kind: 'labels', labels: unique(labels) };
 }
 
-const PDF_MAGIC = Buffer.from('%PDF-', 'latin1');
-
 /** True when a zip's directory names an Open XML package part list, the mark of an Office file. */
 function isOpenXmlPackage(bytes: Buffer): boolean {
   try {
@@ -812,20 +822,21 @@ function isOpenXmlPackage(bytes: Buffer): boolean {
 export function sniffEmbeddedFileLabels(bytes: Buffer): EmbeddedLabelResult {
   if (bytes.subarray(0, 8).equals(OLE_MAGIC)) return legacyOfficeLabels(bytes);
   if (bytes.length >= 4 && bytes.readUInt32LE(0) === ZIP_LOCAL && isOpenXmlPackage(bytes)) return ooxmlLabels(bytes);
-  if (bytes.subarray(0, 5).equals(PDF_MAGIC)) return pdfLabels(bytes);
+  if (hasPdfHeader(bytes)) return pdfLabels(bytes);
   return { kind: 'not-applicable' };
 }
 
 /**
  * True when the first bytes of a file open one of the formats that can carry a
- * label (a compound file, a zip, a PDF), whatever the file is called. Eight bytes
- * are enough to decide. A plain zip archive answers true here; only its full
- * bytes tell it apart from an Office package.
+ * label (a compound file, a zip, a PDF), whatever the file is called. The first
+ * PDF_HEADER_WINDOW bytes are enough to decide, because a PDF header may sit
+ * anywhere in them. A plain zip archive answers true here; only its full bytes
+ * tell it apart from an Office package.
  */
 export function startsLikeLabelCapableFormat(head: Buffer): boolean {
   if (head.subarray(0, 8).equals(OLE_MAGIC)) return true;
   if (head.length >= 4 && head.readUInt32LE(0) === ZIP_LOCAL) return true;
-  return head.subarray(0, 5).equals(PDF_MAGIC);
+  return hasPdfHeader(head);
 }
 
 /**

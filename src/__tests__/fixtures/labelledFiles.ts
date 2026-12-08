@@ -83,6 +83,11 @@ export function labelledPdf(labelId: string): Buffer {
   );
 }
 
+/** A labelled PDF behind a preamble: PDF readers accept junk ahead of `%PDF` in the first kilobyte. */
+export function prefixedPdf(labelId: string): Buffer {
+  return Buffer.concat([Buffer.from('JUNK\r\n', 'latin1'), labelledPdf(labelId)]);
+}
+
 export function encryptedPdf(): Buffer {
   return Buffer.from('%PDF-1.7\n1 0 obj << >> endobj\ntrailer << /Root 2 0 R /Encrypt 3 0 R >>\n%%EOF', 'latin1');
 }

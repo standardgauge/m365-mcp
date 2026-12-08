@@ -9,7 +9,7 @@ import { jest } from '@jest/globals';
 import { Readable } from 'node:stream';
 import type { HttpRequest, InvocationContext } from '@azure/functions';
 import type { AuthResult } from '../services/authMiddleware.js';
-import { labelledDocx, msipLabelsHeader } from './fixtures/labelledFiles.js';
+import { labelledDocx, msipLabelsHeader, prefixedPdf } from './fixtures/labelledFiles.js';
 
 const TENANT = 'label-tenant';
 const USER = 'user-label';
@@ -140,8 +140,9 @@ function graphApi(path: string) {
   return chain;
 }
 
-/** a2 is a real photo; every other attachment is a labelled document, a3 attached with no extension. */
+/** a2 is a real photo; every other attachment is a labelled document, a3 attached with no extension, a8 a PDF behind a preamble with none. */
 function attachmentFile(id: string): [string, Buffer] {
+  if (id === 'a8') return ['scan', prefixedPdf(BLOCKED)];
   return id === 'a2' ? ['photo.png', Buffer.from('\x89PNG image')] : [id === 'a3' ? 'scan' : 'deal.docx', labelledDocx(BLOCKED)];
 }
 
@@ -306,6 +307,18 @@ describe('files', () => {
     expect(deniedRows().map((row) => row.reason)).toEqual([`sensitivity label ${BLOCKED} blocked`, `sensitivity label ${BLOCKED} blocked`]);
   });
 
+  it.each(['report.bin', 'report'])('refuses a renamed PDF (%s) whose blocked label sits behind a preamble, on MCP and REST', async (name) => {
+    fileName = name;
+    fileContent = prefixedPdf(BLOCKED);
+    const r = await callTool('read_onedrive_file', { itemId: 'item-1' });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(LABEL_REFUSAL_PREFIX);
+    expect(r.text).not.toContain(fileContent.toString('base64'));
+    const res = await route('readOneDriveFile')(restRequest({ itemId: 'item-1' }), ctx);
+    expect(res.status).toBe(403);
+    expect(deniedRows().map((row) => row.reason)).toEqual([`sensitivity label ${BLOCKED} blocked`, `sensitivity label ${BLOCKED} blocked`]);
+  });
+
   it('still reads a file of a type that carries no label', async () => {
     fileName = 'notes.txt';
     const r = await callTool('read_onedrive_file', { itemId: 'item-1' });
@@ -423,6 +436,13 @@ describe('mail and calendar', () => {
     expect(r.isError).toBe(true);
     expect(r.text).toContain(LABEL_REFUSAL_PREFIX);
     expect(deniedRows()[0]).toMatchObject({ operation: 'get_attachments', resource: '/me/messages/m1/attachments/a3', reason: `sensitivity label ${BLOCKED} blocked` });
+  });
+
+  it('MCP get_attachments refuses an extensionless PDF whose blocked label sits behind a preamble', async () => {
+    const r = await callTool('get_attachments', { messageId: 'm1', attachmentId: 'a8' });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(LABEL_REFUSAL_PREFIX);
+    expect(deniedRows()[0]).toMatchObject({ operation: 'get_attachments', resource: '/me/messages/m1/attachments/a8', reason: `sensitivity label ${BLOCKED} blocked` });
   });
 
   it('MCP reply_to_message refuses to quote a blocked message into a draft', async () => {

@@ -39,7 +39,7 @@ import { ToolCallError } from './toolCallError.js';
 import { logAccess, auditActor } from './auditLog.js';
 import { loadBlockedLabelIds } from './labelPolicy.js';
 import type { DenySubject } from './denyList.js';
-import { isLabelCapableFile, labelsFromMsipText, readEmbeddedFileLabels, startsLikeLabelCapableFormat } from './embeddedLabels.js';
+import { PDF_HEADER_WINDOW, isLabelCapableFile, labelsFromMsipText, readEmbeddedFileLabels, startsLikeLabelCapableFormat } from './embeddedLabels.js';
 import { maxReadFileBytes, readDriveFileContent, type DriveFileMetadata } from './driveFileRead.js';
 import type { AttachmentKind } from './mailAttachmentContent.js';
 
@@ -126,11 +126,13 @@ class Slots {
 type Inspected = { kind: 'bytes'; bytes: Buffer } | { kind: 'plain' } | { kind: 'too-large' };
 
 /**
- * Read a body for a label verdict, never holding more than `limit` bytes. With
- * `plainStops`, the read stops after the first bytes when they open no format
- * that can carry a label, so a large photo or text file costs one chunk. A body
- * whose declared or streamed size is over the limit is `too-large`. Returning
- * out of for-await destroys the stream.
+ * Read a body for a label verdict, never holding more than `limit` bytes past
+ * the first kilobyte. With `plainStops`, the read stops after the first
+ * PDF_HEADER_WINDOW bytes when they open no format that can carry a label, so a
+ * large photo or text file costs one chunk; a PDF header may sit anywhere in
+ * them, so the verdict waits for all of them. A body whose declared or streamed
+ * size is over the limit is `too-large`. Returning out of for-await destroys the
+ * stream.
  */
 async function readForInspection(
   stream: AsyncIterable<unknown>,
@@ -146,15 +148,17 @@ async function readForInspection(
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
     total += buf.length;
     chunks.push(buf);
-    if (!decided && total >= 8) {
+    if (!decided && total >= PDF_HEADER_WINDOW) {
       if (!startsLikeLabelCapableFormat(Buffer.concat(chunks))) return { kind: 'plain' };
       decided = true;
       if (overDeclared) return { kind: 'too-large' };
     }
-    if (total > limit) return { kind: 'too-large' };
+    // Undecided means under PDF_HEADER_WINDOW bytes held, so the bound waits for the verdict.
+    if (decided && total > limit) return { kind: 'too-large' };
   }
   const bytes = Buffer.concat(chunks);
   if (!decided && !startsLikeLabelCapableFormat(bytes)) return { kind: 'plain' };
+  if (total > limit || overDeclared) return { kind: 'too-large' };
   return { kind: 'bytes', bytes };
 }
 

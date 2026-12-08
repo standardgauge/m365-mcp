@@ -31,7 +31,7 @@ import { Readable } from 'node:stream';
 import { deflateSync } from 'node:zlib';
 import { GraphError } from '@microsoft/microsoft-graph-client';
 import {
-  labelledDocx, labelInfoDocx, unlabelledDocx, encryptedOfficeFile, labelledPdf, encryptedPdf,
+  labelledDocx, labelInfoDocx, unlabelledDocx, encryptedOfficeFile, labelledPdf, prefixedPdf, encryptedPdf,
   msipLabelsHeader, labelledMime, zip, compoundFile, labelledLegacyDoc, unlabelledLegacyDoc, DSI_STREAM,
   compressedMetadataPdf, objectStreamInfoPdf, pdfWithStream, labelledXmp,
 } from './fixtures/labelledFiles.js';
@@ -321,15 +321,19 @@ describe('embedded labels', () => {
     for (const name of ['report.zip', 'report.bin', 'report', undefined]) {
       expect({ name, r: readEmbeddedFileLabels(name, labelledDocx(BLOCKED)) }).toEqual({ name, r: { kind: 'labels', labels: [BLOCKED] } });
       expect({ name, r: readEmbeddedFileLabels(name, labelledPdf(BLOCKED)) }).toEqual({ name, r: { kind: 'labels', labels: [BLOCKED] } });
+      // A preamble ahead of %PDF, which PDF readers accept, doesn't hide the label either.
+      expect({ name, r: readEmbeddedFileLabels(name, prefixedPdf(BLOCKED)) }).toEqual({ name, r: { kind: 'labels', labels: [BLOCKED] } });
       expect({ name, r: readEmbeddedFileLabels(name, labelledLegacyDoc(BLOCKED)) }).toEqual({ name, r: { kind: 'labels', labels: [BLOCKED] } });
       expect({ name, r: readEmbeddedFileLabels(name, compoundFile({ EncryptedPackage: Buffer.alloc(100) })) }).toMatchObject({ name, r: { kind: 'unreadable' } });
       expect({ name, r: readEmbeddedFileLabels(name, encryptedPdf()) }).toMatchObject({ name, r: { kind: 'unreadable' } });
     }
     // A video name doesn't hide a document either.
     expect(readEmbeddedFileLabels('clip.mp4', labelledDocx(BLOCKED))).toEqual({ kind: 'labels', labels: [BLOCKED] });
-    // An ordinary zip archive is not an Office package, and text that mentions %PDF is not a PDF.
+    // An ordinary zip archive is not an Office package, and text that mentions %PDF past the first kilobyte is not a PDF.
     expect(readEmbeddedFileLabels('photos.zip', zip({ 'a.jpg': 'jpeg' }))).toEqual({ kind: 'not-applicable' });
-    expect(readEmbeddedFileLabels('notes.txt', Buffer.from('how to read a %PDF-1.7 header'))).toEqual({ kind: 'not-applicable' });
+    expect(readEmbeddedFileLabels('notes.txt', Buffer.from(`${'x'.repeat(1024)}how to read a %PDF-1.7 header`))).toEqual({ kind: 'not-applicable' });
+    // Within the first kilobyte a PDF reader would open it, so it is judged as one: same rule as a .pdf name.
+    expect(readEmbeddedFileLabels('report.bin', prefixedPdf(BLOCKED))).toEqual(readEmbeddedFileLabels('report.pdf', prefixedPdf(BLOCKED)));
   });
 
   it('does not judge file types that carry no label', () => {
@@ -606,6 +610,7 @@ describe('LabelGate — mail and calendar', () => {
     // A labelled document attached as .bin or with no extension still carries its label.
     await expect(gate().assertAttachment(res, { name: 'deal.bin', attachmentType: 'file' }, labelledDocx(BLOCKED))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
     await expect(gate().assertAttachment(res, { name: 'scan', attachmentType: 'file' }, labelledPdf(BLOCKED))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
+    await expect(gate().assertAttachment(res, { name: 'scan', attachmentType: 'file' }, prefixedPdf(BLOCKED))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
     await expect(gate().assertAttachment(res, { attachmentType: 'file' }, encryptedOfficeFile())).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
     await expect(gate().assertAttachment(res, { name: 'old.doc', attachmentType: 'file' }, labelledLegacyDoc(BLOCKED))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
     await expect(gate().assertAttachment(res, { name: 'scan.pdf', attachmentType: 'file' }, compressedMetadataPdf(BLOCKED))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
@@ -654,6 +659,19 @@ describe('LabelGate — mail and calendar', () => {
       ['/me/messages/m1/attachments/a6', expect.stringMatching(/^sensitivity label unreadable: .*could not be read/)],
       ['/me/messages/m1/attachments/a7', `sensitivity label ${BLOCKED} blocked`],
     ]);
+  });
+
+  it('judges a listed attachment whose PDF header sits behind a preamble, even when it streams in small chunks', async () => {
+    const pdf = prefixedPdf(BLOCKED);
+    const chunked = Array.from({ length: Math.ceil(pdf.length / 3) }, (_, i) => pdf.subarray(i * 3, i * 3 + 3));
+    const { graph } = graphFor({ stream: (p) => (p.split('/')[5] === 'pre' ? chunked : Buffer.from('hello')) });
+    const file = '#microsoft.graph.fileAttachment';
+    const kept = await gate().filterAttachments(graph, '/me/messages/m1', [
+      { '@odata.type': file, id: 'pre', name: 'scan', size: pdf.length },
+      { '@odata.type': file, id: 'txt', name: 'hi.txt', size: 5 },
+    ]);
+    expect(kept.map((a) => a.id)).toEqual(['txt']);
+    expect(auditRows().map((r) => [r.resource, r.reason])).toEqual([['/me/messages/m1/attachments/pre', `sensitivity label ${BLOCKED} blocked`]]);
   });
 
   it('bounds an attachment list\'s inspection by listed size before any GET, and by streamed size', async () => {
