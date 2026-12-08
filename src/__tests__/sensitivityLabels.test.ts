@@ -185,6 +185,21 @@ describe('embedded labels', () => {
     expect(readEmbeddedFileLabels('a.pdf', corrupt)).toMatchObject({ kind: 'unreadable' });
   });
 
+  it('fails closed on an unreadable PDF stream even when another label is visible', () => {
+    // codex's round-four reproduction: a visible allowed label plus an /LZWDecode
+    // metadata stream that could hide the blocked one.
+    const visible = (id: string) => `3 0 obj\n<< /MSIP_Label_${id}_Enabled (true) >>\nendobj\n`;
+    const lzw = Buffer.from('compressed bytes');
+    expect(readEmbeddedFileLabels('a.pdf', pdfWithStream('/Type /Metadata /Subtype /XML /Filter /LZWDecode', lzw, visible(ALLOWED))))
+      .toEqual({ kind: 'unreadable', reason: 'PDF stream could not be decoded', labels: [ALLOWED] });
+    // The labels found survive every unreadable path, so a blocked one is still named.
+    expect(readEmbeddedFileLabels('a.pdf', pdfWithStream('/Filter /LZWDecode', lzw, visible(BLOCKED)))).toMatchObject({ kind: 'unreadable', labels: [BLOCKED] });
+    const encrypted = Buffer.from(`%PDF-1.7\n${visible(ALLOWED)}trailer << /Root 2 0 R /Encrypt 4 0 R >>\n%%EOF`, 'latin1');
+    expect(readEmbeddedFileLabels('a.pdf', encrypted)).toEqual({ kind: 'unreadable', reason: 'encrypted PDF', labels: [ALLOWED] });
+    const untokenizable = Buffer.from(`%PDF-1.7\n${visible(ALLOWED)}5 0 obj\n<< /T (unterminated >>\nendobj\n%%EOF`, 'latin1');
+    expect(readEmbeddedFileLabels('a.pdf', untokenizable)).toMatchObject({ kind: 'unreadable', labels: [ALLOWED] });
+  });
+
   it('resolves a PDF stream filter given by reference, and fails closed when it cannot', () => {
     const deflated = deflateSync(labelledXmp(BLOCKED));
     const filterObj = '2 0 obj\n/FlateDecode\nendobj\n';
@@ -486,6 +501,19 @@ describe('LabelGate — mail and calendar', () => {
     await expect(gate().assertAttachment(res, { name: 'old.doc', attachmentType: 'file' }, labelledLegacyDoc(BLOCKED))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
     await expect(gate().assertAttachment(res, { name: 'scan.pdf', attachmentType: 'file' }, compressedMetadataPdf(BLOCKED))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
     await expect(gate().assertAttachment(res, { name: 'scan.pdf', attachmentType: 'file' }, compressedMetadataPdf(BLOCKED, '/LZWDecode'))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
+  });
+
+  it('refuses a PDF attachment with a visible allowed label and a stream it cannot decode', async () => {
+    const lzw = Buffer.from('compressed bytes');
+    const visible = (id: string) => `3 0 obj\n<< /MSIP_Label_${id}_Enabled (true) >>\nendobj\n`;
+    await expect(gate().assertAttachment('/me/messages/m1/attachments/a1', { name: 'decoy.pdf', attachmentType: 'file' },
+      pdfWithStream('/Type /Metadata /Subtype /XML /Filter /LZWDecode', lzw, visible(ALLOWED)))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
+    await expect(gate().assertAttachment('/me/messages/m1/attachments/a2', { name: 'known.pdf', attachmentType: 'file' },
+      pdfWithStream('/Filter /LZWDecode', lzw, visible(BLOCKED)))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
+    expect(auditRows().map((r) => [r.resource, r.reason])).toEqual([
+      ['/me/messages/m1/attachments/a1', 'sensitivity label unreadable: the item\'s sensitivity label could not be read: PDF stream could not be decoded'],
+      ['/me/messages/m1/attachments/a2', `sensitivity label ${BLOCKED} blocked`],
+    ]);
   });
 
   it('filters an attachment list by each attachment\'s own label, fetching only label-capable ones', async () => {

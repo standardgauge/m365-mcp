@@ -26,7 +26,7 @@ import { inflateRawSync, inflateSync } from 'node:zlib';
 /** What the bytes say about the label. */
 export type EmbeddedLabelResult =
   | { kind: 'labels'; labels: string[] }
-  | { kind: 'unreadable'; reason: string }
+  | { kind: 'unreadable'; reason: string; labels?: string[] }
   | { kind: 'not-applicable' };
 
 const OOXML_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -627,17 +627,17 @@ function pdfLabels(bytes: Buffer): EmbeddedLabelResult {
   try {
     file = readPdf(bytes);
   } catch (err) {
-    if (clearLabels.length > 0) return { kind: 'labels', labels: clearLabels };
-    return { kind: 'unreadable', reason: `PDF structure could not be read (${err instanceof Error ? err.message : 'unknown error'})` };
+    return { kind: 'unreadable', reason: `PDF structure could not be read (${err instanceof Error ? err.message : 'unknown error'})`, labels: clearLabels };
   }
   const streams = pdfStreamTexts(file, bytes);
   const labels = unique([...clearLabels, ...streams.texts.map(decodePdfNames).flatMap(labelsFromPdfText)]);
-  // With a label found the label decides. With none, an encrypted PDF, a stream
-  // that couldn't be decoded, or a stream the tokenizer didn't see can still hide one.
-  if (labels.length > 0) return { kind: 'labels', labels };
-  if (file.encrypted || /\/Encrypt\b/.test(named)) return { kind: 'unreadable', reason: 'encrypted PDF' };
-  if (streams.undecodable > 0) return { kind: 'unreadable', reason: 'PDF stream could not be decoded' };
-  if (!everyStreamKeywordAccounted(text, file)) return { kind: 'unreadable', reason: 'PDF structure could not be read (unparsed stream)' };
+  // A label found doesn't prove there is no other: an encrypted PDF, a stream that
+  // couldn't be decoded, or a stream the tokenizer didn't see can still hide one.
+  // So any of those makes the result unreadable, carrying the labels found so the
+  // gate can still name a blocked one.
+  if (file.encrypted || /\/Encrypt\b/.test(named)) return { kind: 'unreadable', reason: 'encrypted PDF', labels };
+  if (streams.undecodable > 0) return { kind: 'unreadable', reason: 'PDF stream could not be decoded', labels };
+  if (!everyStreamKeywordAccounted(text, file)) return { kind: 'unreadable', reason: 'PDF structure could not be read (unparsed stream)', labels };
   return { kind: 'labels', labels };
 }
 

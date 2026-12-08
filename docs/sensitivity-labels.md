@@ -116,8 +116,11 @@ A refusal is the default whenever the label is in doubt:
   legacy Office file protected with Rights Management (a `\x06DataSpaces`
   storage) that carries no readable label, and a compound file the reader can't
   parse.
-- A PDF with no label in clear text and a stream the reader can't decode is
-  refused. The reader tokenizes the file the way a PDF reader does (comments,
+- A PDF with a stream the reader can't decode is refused, **even when it shows a
+  label elsewhere**: one label found doesn't prove another isn't in the part
+  that wasn't read. When a label the reader did find is blocked, the audit row
+  names it; otherwise the reason is the unreadable part. The same holds for an
+  encrypted PDF. The reader tokenizes the file the way a PDF reader does (comments,
   `#xx` name escapes, strings, nested dictionaries, indirect references), and
   decodes **every** stream, not only those whose dictionary says they are
   metadata, because a label reader follows the catalog's `/Metadata` reference
@@ -129,9 +132,9 @@ A refusal is the default whenever the label is in doubt:
   inside an object stream included), a duplicated dictionary key, an
   external-file stream, a corrupt or truncated stream, a file the tokenizer
   can't read, and a `stream` keyword in the raw bytes that the tokenizer didn't
-  reach all make the PDF unreadable. Such a PDF is refused because the label
-  could be in the part that wasn't read. This is what applies to a PDF mail
-  attachment, which has no Graph report to fall back on.
+  reach all make the PDF unreadable. This is what applies to a PDF mail
+  attachment, which has no Graph report to fall back on. For a drive file a
+  label Graph reports still decides, since SharePoint read the whole file.
 - A message whose class marks it encrypted (S/MIME envelope, Rights Management)
   and that carries no readable label is refused. A signed-only message is not.
 - A failed read of a message's or event's label refuses the item. A list drops it.

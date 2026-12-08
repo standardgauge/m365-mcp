@@ -211,10 +211,13 @@ export class LabelGate {
       if (embedded.kind === 'labels') {
         labels.push(...embedded.labels);
         if (embedded.labels.length > 0) unreadable = undefined;
-      } else if (embedded.kind === 'unreadable' && labels.length === 0) {
-        // Graph reported no label and the file's own label is unreadable (an
-        // encrypted file SharePoint never processed): the label is unknown.
-        unreadable ??= embedded.reason;
+      } else if (embedded.kind === 'unreadable') {
+        // Whatever labels the bytes did show still count, so a blocked one is named.
+        // With none from Graph, the file's own label is unknown (an encrypted file
+        // SharePoint never processed, or a PDF part that couldn't be read).
+        const graphLabelled = labels.length > 0;
+        labels.push(...(embedded.labels ?? []));
+        if (!graphLabelled) unreadable ??= embedded.reason;
       }
     }
     return this.judge(labels, unreadable);
@@ -338,9 +341,9 @@ export class LabelGate {
   private async judgeAttachmentBytes(attachment: { name?: string; attachmentType: string }, bytes: Buffer): Promise<Refusal> {
     if (attachment.attachmentType === 'item') return this.judge(labelsFromMsipText(bytes.toString('latin1')));
     const embedded = readEmbeddedFileLabels(attachment.name, bytes);
-    return embedded.kind === 'labels'
-      ? this.judge(embedded.labels)
-      : this.judge([], embedded.kind === 'unreadable' ? embedded.reason : undefined);
+    if (embedded.kind === 'labels') return this.judge(embedded.labels);
+    // An unreadable file is refused, by its blocked label when one was found.
+    return embedded.kind === 'unreadable' ? this.judge(embedded.labels ?? [], embedded.reason) : this.judge([]);
   }
 
   /**
