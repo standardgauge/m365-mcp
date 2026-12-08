@@ -226,8 +226,15 @@ The label check is only as good as what Microsoft 365 reports.
   SharePoint and OneDrive; it does not describe co-authoring as needed for
   SharePoint to report a label
   ([co-authoring](https://learn.microsoft.com/purview/sensitivity-labels-coauthoring)).
-  Turn it on anyway: it is cheap, and this server reads both metadata
-  locations.
+  Microsoft doesn't document it as required for this server's label reporting
+  either. It is a tenant-wide change: newly and previously labelled files get
+  their label metadata in the new location, and Microsoft warns not to turn it
+  on while any app, service, script or tool in the tenant still reads the old
+  one, or a labelled document can appear unlabelled to it
+  ([metadata changes](https://learn.microsoft.com/purview/sensitivity-labels-coauthoring#metadata-changes-for-sensitivity-labels)).
+  This server reads both locations, which says nothing about the tenant's other
+  label consumers. Turn it on only after inventorying those and confirming each
+  one reads the new location; it is not a prerequisite for this server.
 - **Email in each blocked label's scope** (Purview), so Outlook can apply the
   label to mail and stamp `msip_labels`. On a Multi-Geo tenant, label support is
   turned on in each geo location.
