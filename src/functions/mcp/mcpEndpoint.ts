@@ -1995,6 +1995,10 @@ const tools: ToolDef[] = [
         if (isGraphNotFound(err)) throw new ToolCallError(`No calendar event found with ID "${args.eventId}"`);
         throw err;
       }
+      // The copy carries no msip_labels property, so the new event would come out
+      // unlabelled and get_event / list_events would return what the label blocks
+      // on the original. Refuse a blocked or unreadable source before any write.
+      await labelGate(session, 'move_event').assertOutlookItem(graph, sourcePath);
 
       // A single occurrence / exception of a series would be recreated as a lone
       // event, silently severing it from the series. Refuse and point the caller

@@ -44,7 +44,8 @@ forward on its image alone.
   compressed metadata too.
   Users and agent keys can add labels but not remove the administrator's. It
   fails closed when a label can't be read, and every refusal is audited with the
-  label id. Off until a label is listed, and then it costs one Graph call per
+  label id. `move_event` refuses a blocked event, because its copy would
+  carry no label. Off until a label is listed, and then it costs one Graph call per
   checked item ([docs/sensitivity-labels.md](docs/sensitivity-labels.md)).
 
 ### Security

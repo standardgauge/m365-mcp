@@ -61,6 +61,8 @@ const USER = 'test-user';
 const AUTH = { userId: USER, session: { userId: USER, tenantId: TENANT, accessToken: 'fake', sessionToken: 'sess' } };
 const mockLogAccess = jest.fn<(entry: Record<string, unknown>) => void>();
 
+// No blocked sensitivity labels: the label gate stays out of the way (sensitivityLabels.ts).
+jest.mock('../services/labelPolicy.js', () => ({ loadBlockedLabelIds: async () => new Set<string>() }));
 jest.mock('../services/telemetry.js', () => ({}));
 jest.mock('../services/authMiddleware.js', () => ({ authenticateRequest: async () => AUTH }));
 jest.mock('../services/tokenCache.js', () => ({
