@@ -21,6 +21,8 @@ const SECRET = 'TOP-SECRET-BODY';
 // ── Graph mock ──
 
 let fileLabels: string[] = [];
+/** Name of drive item `item-1`. */
+let fileName = 'deal.docx';
 /** Label ids per drive item id, for listings; absent = `fileLabels`. */
 let fileLabelsById: Record<string, string[]> = {};
 /** Label header per event id; absent = unlabelled. */
@@ -64,7 +66,7 @@ function graphApi(path: string) {
     get: async () => {
       graphCalls.push(`GET ${path}`);
       if (path === '/me/drive/items/item-1') {
-        return { id: 'item-1', name: 'deal.docx', size: 10, file: { mimeType: 'application/octet-stream' }, parentReference: { path: '/drive/root:' } };
+        return { id: 'item-1', name: fileName, size: 10, file: { mimeType: 'application/octet-stream' }, parentReference: { path: '/drive/root:' } };
       }
       if (path.endsWith('/root/children')) {
         return {
@@ -194,6 +196,7 @@ function deniedRows(): Array<Record<string, unknown>> {
 }
 
 beforeEach(() => {
+  fileName = 'deal.docx';
   fileLabels = [];
   fileLabelsById = {};
   messageLabels = {};
@@ -220,6 +223,30 @@ describe('files', () => {
     const r = await callTool('read_onedrive_file', { itemId: 'item-1' });
     expect(r.isError).toBe(false);
     expect(deniedRows()).toHaveLength(0);
+  });
+
+  // Every legacy binary type SharePoint and OneDrive report a label for.
+  it.each([
+    'deal.doc', 'tpl.dot', 'model.xls', 'tpl.xlt', 'addin.xla', 'chart.xlc', 'macro.xlm', 'space.xlw',
+    'board.ppt', 'tpl.pot', 'show.pps', 'addin.ppa', 'flow.vsd', 'stencil.vss', 'tpl.vst',
+  ])('MCP read_onedrive_file refuses a legacy Office file (%s) with a blocked label before downloading', async (name) => {
+    fileName = name;
+    fileLabels = [BLOCKED];
+    const r = await callTool('read_onedrive_file', { itemId: 'item-1' });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(LABEL_REFUSAL_PREFIX);
+    expect(r.text).not.toContain(SECRET);
+    expect(graphCalls).toContain('POST /me/drive/items/item-1/extractSensitivityLabels');
+    expect(graphCalls.some((c) => c.startsWith('STREAM'))).toBe(false);
+    expect(deniedRows()[0]).toMatchObject({ reason: `sensitivity label ${BLOCKED} blocked` });
+  });
+
+  it('REST GET /api/onedrive/files/{id} returns 403 for a legacy Office file with a blocked label', async () => {
+    fileName = 'model.xls';
+    fileLabels = [BLOCKED];
+    const res = await route('readOneDriveFile')(restRequest({ itemId: 'item-1' }), ctx);
+    expect(res.status).toBe(403);
+    expect(JSON.stringify(res.jsonBody)).not.toContain(SECRET);
   });
 
   it('REST GET /api/onedrive/files/{id} returns 403 for a blocked label', async () => {
