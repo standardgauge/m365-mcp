@@ -7,6 +7,7 @@ import { withPolicyEnforcement } from '../../services/policyEnforcement.js';
 import { resolveMailFolderName } from '../../services/containerResolver.js';
 import { assertOpaqueId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
+import { LabelGate } from '../../services/sensitivityLabels.js';
 import { withSecurity } from '../../services/securityHeaders.js';
 
 interface MoveRequest {
@@ -68,11 +69,15 @@ async function moveMessageHandler(
     destinationId: body.destinationFolderId,
   });
 
+  // The move gives the message a new id; read the label from where it now is.
+  const subject = await new LabelGate({ tenantId, session: auth.session, subject: denySubject, operation: 'mail.move', source: 'http' })
+    .echoableSubject(graph, `${mailboxBase}/messages/${encodeURIComponent(String(result.id ?? ''))}`, result.subject);
+
   return {
     status: 200,
     jsonBody: {
       id: result.id,
-      subject: result.subject,
+      subject,
       folderId: result.parentFolderId,
       status: 'moved',
     },

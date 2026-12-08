@@ -78,6 +78,13 @@ forward on its image alone.
   before fetching it. A PDF is recognised by `%PDF` anywhere in its first
   kilobyte, as PDF readers do, so a preamble ahead of the header doesn't hide
   its label.
+- A blocked event's or message's subject is no longer echoed back by a write.
+  `move_message`, `update_message` and `update_event` (and their REST routes)
+  read the item's label after the write and leave `subject` out of the response
+  when it is blocked or can't be read; the write itself still happens.
+  `get_schedule` returns no subjects at all while a label is blocked, and says
+  so in `subjectsWithheld`, because a free/busy block carries no id or label to
+  check. One more Graph call per move or update while a label is blocked.
 - Cleared the open npm advisories: `cross-spawn` 7.1.2, `hono` 4.13.23,
   `@hono/node-server` 2.1.11 and `fast-xml-parser` 5.12.1 in the lockfile, and
   overrides that lift `glob` to 14.0.7, `minimatch` to 11.0.10 and

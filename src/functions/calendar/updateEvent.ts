@@ -8,6 +8,7 @@ import { resolveMailboxTimeZone } from '../../services/mailboxTimeZone.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
 import { withSecurity } from '../../services/securityHeaders.js';
 import { logAccess } from '../../services/auditLog.js';
+import { LabelGate } from '../../services/sensitivityLabels.js';
 import { auditClientAddress } from '../../services/clientAddress.js';
 import {
   enforceEventUpdatePolicy,
@@ -124,12 +125,14 @@ async function updateEventHandler(
   }
 
   const result = await graph.api(apiPath).patch(patch);
+  const subject = await new LabelGate({ tenantId, session: auth.session, subject: userId, operation: 'calendar.update', source: 'http' })
+    .echoableSubject(graph, apiPath, result.subject);
 
   return {
     status: 200,
     jsonBody: {
       id: result.id,
-      subject: result.subject,
+      subject,
       start: result.start,
       end: result.end,
       status: 'updated',

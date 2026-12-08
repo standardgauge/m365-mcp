@@ -8,6 +8,7 @@ import { resolveMailFolderName } from '../../services/containerResolver.js';
 import { assertOpaqueId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
 import { withSecurity } from '../../services/securityHeaders.js';
+import { LabelGate } from '../../services/sensitivityLabels.js';
 import { getMailboxAddresses, validateFromAddress, toGraphFrom, FromAddressError } from '../../services/mailFrom.js';
 import {
   parseAttachments,
@@ -151,12 +152,15 @@ async function updateMessageHandler(
     ? await graph.api(apiPath).patch(patch)
     : await graph.api(apiPath).select('id,subject,webLink,lastModifiedDateTime').get();
   await addAttachmentsToDraft(graph, mailboxBase, messageId, attachments);
+  // A draft can carry a blocked label too: don't echo its subject back.
+  const subject = await new LabelGate({ tenantId: await getTenantId(userId), session: auth.session, subject: denySubject, operation: 'mail.update', source: 'http' })
+    .echoableSubject(graph, apiPath, result.subject);
 
   return {
     status: 200,
     jsonBody: {
       id: result.id,
-      subject: result.subject,
+      subject,
       webLink: result.webLink,
       lastModifiedDateTime: result.lastModifiedDateTime,
       ...(attachments.length ? { attachmentsAdded: attachments.length } : {}),
