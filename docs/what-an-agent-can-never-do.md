@@ -45,8 +45,8 @@ An agent connected through this server can never:
 9. **Read a file, message or event carrying a blocked sensitivity label.** An
    administrator lists the Purview labels agents may never read. A OneDrive or
    SharePoint file, an email, an attachment or a calendar event carrying one is
-   refused before its content, its preview, a search hit or a reply quoting it is
-   returned, and the refusal is audited with the label id. When the label can't
+   refused before its content, its preview, a search hit, its name in a listing
+   or a reply quoting it is returned, and the refusal is audited with the label id. When the label can't
    be read, for a file type that carries labels or an encrypted message, the item
    is refused. Users and agent keys can add labels; only an administrator removes
    the administrator's. See [sensitivity label blocking](sensitivity-labels.md).
@@ -80,11 +80,11 @@ These are gaps, stated so nobody reads them as covered.
   the model. Sensitivity label blocking (item 9) checks labels, not content, so
   unlabelled content is returned as Graph gives it to the user.
 - **Sensitivity labels are not checked everywhere.** Item 9 covers content
-  reads, previews, search hits, attachments and reply drafts. Folder listings,
-  event lists and attachment lists still show names, subjects, sizes and dates;
-  writes, moves and deletes of labelled items are not refused; and OneNote,
-  Planner, Teams, contacts and SharePoint list items carry no label check. Only
-  Word, Excel, PowerPoint and PDF files are checked. The check also depends on the
+  reads, previews, search hits, attachments, reply drafts, and the file, event
+  and attachment listings. Writes, moves and deletes of labelled items are not
+  refused, and OneNote, Planner, Teams, contacts and SharePoint list items carry
+  no label check. Only Office files (Open XML and legacy binary) and PDF are
+  checked. The check also depends on the
   tenant having sensitivity labels for SharePoint and OneDrive turned on. Nothing
   is checked until an administrator lists a label. The
   [label doc](sensitivity-labels.md#what-it-does-not-cover) has the full list.

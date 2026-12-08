@@ -2,8 +2,11 @@
  * Purview sensitivity label blocking: the label parsers and the LabelGate.
  *
  * Covered:
- *   - labels read from Open XML (custom.xml and LabelInfo.xml), PDF, the
- *     msip_labels header and MIME; encrypted files report unreadable;
+ *   - labels read from Open XML (custom.xml and LabelInfo.xml), legacy binary
+ *     Office (compound file property streams), PDF (raw, and inside compressed
+ *     metadata and object streams), the msip_labels header and MIME; encrypted
+ *     files and undecodable PDF metadata report unreadable;
+ *   - legacy Office files are label-capable, so Graph is asked for their label;
  *   - label ids are canonicalised and a non-GUID label entry is refused;
  *   - with no blocked labels the gate makes no Graph call;
  *   - a blocked label refuses a drive file before download, from the label Graph
@@ -11,7 +14,8 @@
  *   - fail closed: a label-capable file whose label Graph can't read, an
  *     encrypted file with no reported label, an encrypted message with no label,
  *     a failed label read and an unreadable policy all refuse;
- *   - list filters drop and audit blocked items and keep the rest;
+ *   - list filters (search hits, folder listings, messages, attachment lists)
+ *     drop and audit blocked items and keep the rest, folders included;
  *   - no audit row carries content.
  */
 
@@ -20,7 +24,8 @@ import { Readable } from 'node:stream';
 import { GraphError } from '@microsoft/microsoft-graph-client';
 import {
   labelledDocx, labelInfoDocx, unlabelledDocx, encryptedOfficeFile, labelledPdf, encryptedPdf,
-  msipLabelsHeader, labelledMime, zip,
+  msipLabelsHeader, labelledMime, zip, compoundFile, labelledLegacyDoc, unlabelledLegacyDoc, DSI_STREAM,
+  compressedMetadataPdf, objectStreamInfoPdf,
 } from './fixtures/labelledFiles.js';
 
 const BLOCKED = '5feba255-812e-446a-ac59-a7044ef827b5';
@@ -149,11 +154,44 @@ describe('embedded labels', () => {
     expect(readEmbeddedFileLabels('a.pdf', encryptedPdf())).toMatchObject({ kind: 'unreadable' });
   });
 
+  it('reads a legacy Office label from the compound file property stream, codepage or UTF-16, mini or regular sectors', () => {
+    expect(readEmbeddedFileLabels('a.doc', labelledLegacyDoc(BLOCKED))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(readEmbeddedFileLabels('a.xls', labelledLegacyDoc(BLOCKED, { unicode: false }))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(readEmbeddedFileLabels('a.ppt', labelledLegacyDoc(BLOCKED, { large: true }))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(readEmbeddedFileLabels('a.doc', unlabelledLegacyDoc())).toEqual({ kind: 'labels', labels: [] });
+  });
+
+  it('fails closed on a legacy Office file it cannot read, or one protected with no label', () => {
+    expect(readEmbeddedFileLabels('a.doc', labelledLegacyDoc(BLOCKED).subarray(0, 700))).toMatchObject({ kind: 'unreadable' });
+    expect(readEmbeddedFileLabels('a.doc', compoundFile({ EncryptedPackage: Buffer.alloc(100) }))).toMatchObject({ kind: 'unreadable' });
+    expect(readEmbeddedFileLabels('a.doc', compoundFile({ WordDocument: Buffer.alloc(100), [DSI_STREAM]: Buffer.alloc(100) }, ['\u0006DataSpaces'])))
+      .toEqual({ kind: 'unreadable', reason: 'protected Office file with no readable label' });
+    // An Open XML package saved as .doc is read as one.
+    expect(readEmbeddedFileLabels('a.doc', labelledDocx(BLOCKED))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+  });
+
+  it('reads a PDF label inside a compressed metadata stream or object stream', () => {
+    const compressed = compressedMetadataPdf(BLOCKED);
+    expect(compressed.toString('latin1')).not.toContain('MSIP_Label_');
+    expect(readEmbeddedFileLabels('a.pdf', compressed)).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(readEmbeddedFileLabels('a.pdf', objectStreamInfoPdf(BLOCKED))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(readEmbeddedFileLabels('a.pdf', compressedMetadataPdf(null))).toEqual({ kind: 'labels', labels: [] });
+  });
+
+  it('fails closed on a PDF metadata stream it cannot decode', () => {
+    expect(readEmbeddedFileLabels('a.pdf', compressedMetadataPdf(BLOCKED, '/LZWDecode'))).toMatchObject({ kind: 'unreadable' });
+    const corrupt = Buffer.from(compressedMetadataPdf(BLOCKED).toString('latin1').replace('/FlateDecode >>\nstream\n', '/FlateDecode >>\nstream\nXX'), 'latin1');
+    expect(readEmbeddedFileLabels('a.pdf', corrupt)).toMatchObject({ kind: 'unreadable' });
+  });
+
   it('does not judge file types that carry no label', () => {
     expect(readEmbeddedFileLabels('notes.txt', Buffer.from('MSIP_Label_x'))).toEqual({ kind: 'not-applicable' });
     expect(isLabelCapableFile('notes.txt')).toBe(false);
     expect(isLabelCapableFile('Deal.DOCX')).toBe(true);
     expect(isLabelCapableFile('scan.pdf')).toBe(true);
+    for (const legacy of ['old.doc', 'old.XLS', 'old.ppt', 'tpl.dot', 'tpl.xlt', 'show.pps', 'chart.vsd', 'chart.vsdx']) expect(isLabelCapableFile(legacy)).toBe(true);
+    // Word saves RTF and HTML as .doc too; neither carries a label.
+    expect(readEmbeddedFileLabels('a.doc', Buffer.from('{\\rtf1 hello}'))).toEqual({ kind: 'not-applicable' });
   });
 
   it('parses the msip_labels header', () => {
@@ -253,6 +291,30 @@ describe('LabelGate — drive files', () => {
     expect(auditRows().map((r) => r.resource)).toEqual(['/drives/d1/items/b', 'item:c']);
   });
 
+  it('asks Graph for the label of a legacy Office file, and refuses on what Graph or the bytes report', async () => {
+    const reported = graphFor({ extract: extracted(BLOCKED), content: unlabelledLegacyDoc() });
+    expect((await refusal(gate().readDriveFile(reported.graph, ITEM, { name: 'old.xls' }))).labelId).toBe(BLOCKED);
+    expect(reported.calls).toEqual([`POST ${ITEM}/extractSensitivityLabels`]);
+    const inBytes = graphFor({ extract: extracted(), content: labelledLegacyDoc(BLOCKED) });
+    expect((await refusal(gate().readDriveFile(inBytes.graph, ITEM, { name: 'old.doc' }))).labelId).toBe(BLOCKED);
+    const clean = graphFor({ extract: extracted(), content: unlabelledLegacyDoc() });
+    await expect(gate().readDriveFile(clean.graph, ITEM, { name: 'old.doc' })).resolves.toBeInstanceOf(Buffer);
+  });
+
+  it('filters a folder listing: drops blocked files, keeps folders without asking Graph', async () => {
+    const { graph, calls } = graphFor({ extract: (p) => (p.includes('/items/b/') ? extracted(BLOCKED)() : extracted()()) });
+    const listing = [
+      { id: 'f', name: 'Board.docx', type: 'folder' },
+      { id: 'a', name: 'ok.docx', type: 'file' },
+      { id: 'b', name: 'old.doc', type: 'file' },
+      { id: 'c', name: 'photo.png', type: 'file' },
+    ];
+    const kept = await gate().filterDriveItems(graph, listing, (it) => `/me/drive/items/${it.id}`);
+    expect(kept.map((it) => it.id)).toEqual(['f', 'a', 'c']);
+    expect(calls).toEqual(['POST /me/drive/items/a/extractSensitivityLabels', 'POST /me/drive/items/b/extractSensitivityLabels']);
+    expect(auditRows().map((r) => r.resource)).toEqual(['/me/drive/items/b']);
+  });
+
   it('checks bytes already in hand for a mail attachment built from a drive file', async () => {
     const { graph } = graphFor({ extract: extracted() });
     await expect(gate().assertDriveBytes(graph, ITEM, 'deal.pdf', labelledPdf(BLOCKED))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
@@ -315,5 +377,36 @@ describe('LabelGate — mail and calendar', () => {
     await expect(gate().assertAttachment(res, { name: 'deal.docx', attachmentType: 'file' }, encryptedOfficeFile())).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
     await expect(gate().assertAttachment(res, { name: 'ok.docx', attachmentType: 'file' }, labelledDocx(ALLOWED))).resolves.toBeUndefined();
     await expect(gate().assertAttachment(res, { name: 'photo.png', attachmentType: 'file' }, Buffer.from('png'))).resolves.toBeUndefined();
+    await expect(gate().assertAttachment(res, { name: 'old.doc', attachmentType: 'file' }, labelledLegacyDoc(BLOCKED))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
+    await expect(gate().assertAttachment(res, { name: 'scan.pdf', attachmentType: 'file' }, compressedMetadataPdf(BLOCKED))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
+    await expect(gate().assertAttachment(res, { name: 'scan.pdf', attachmentType: 'file' }, compressedMetadataPdf(BLOCKED, '/LZWDecode'))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
+  });
+
+  it('filters an attachment list by each attachment\'s own label, fetching only label-capable ones', async () => {
+    const attachments = new Map<string, unknown>(Object.entries({
+      a1: { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a1', name: 'deal.docx', contentBytes: labelledDocx(BLOCKED).toString('base64') },
+      a2: { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a2', name: 'ok.pdf', contentBytes: labelledPdf(ALLOWED).toString('base64') },
+      a5: { '@odata.type': '#microsoft.graph.itemAttachment', id: 'a5', name: 'Fwd' },
+    }));
+    const { graph, calls } = graphFor({
+      outlook: (p) => attachments.get(p.split('/').pop() ?? '') ?? graphError(500, 'ErrorInternalServerError'),
+      content: labelledMime(BLOCKED),
+    });
+    const listed = [
+      { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a1', name: 'deal.docx' },
+      { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a2', name: 'ok.pdf' },
+      { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a3', name: 'photo.png' },
+      { '@odata.type': '#microsoft.graph.referenceAttachment', id: 'a4', name: 'link.docx' },
+      { '@odata.type': '#microsoft.graph.itemAttachment', id: 'a5', name: 'Fwd' },
+      { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a6', name: 'broken.xlsx' },
+    ];
+    const kept = await gate().filterAttachments(graph, '/me/messages/m1', listed);
+    expect(kept.map((a) => a.id)).toEqual(['a2', 'a3', 'a4']);
+    expect(calls.some((c) => c.includes('/a3') || c.includes('/a4'))).toBe(false);
+    expect(auditRows().map((r) => [r.resource, r.reason])).toEqual([
+      ['/me/messages/m1/attachments/a1', `sensitivity label ${BLOCKED} blocked`],
+      ['/me/messages/m1/attachments/a5', `sensitivity label ${BLOCKED} blocked`],
+      ['/me/messages/m1/attachments/a6', expect.stringMatching(/^sensitivity label unreadable: .*could not be read/)],
+    ]);
   });
 });

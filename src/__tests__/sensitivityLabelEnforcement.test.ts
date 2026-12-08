@@ -21,6 +21,10 @@ const SECRET = 'TOP-SECRET-BODY';
 // ── Graph mock ──
 
 let fileLabels: string[] = [];
+/** Label ids per drive item id, for listings; absent = `fileLabels`. */
+let fileLabelsById: Record<string, string[]> = {};
+/** Label header per event id; absent = unlabelled. */
+let eventLabels: Record<string, string> = {};
 /** Label header per message id; absent = unlabelled. */
 let messageLabels: Record<string, string> = {};
 const graphCalls: string[] = [];
@@ -51,7 +55,9 @@ function graphApi(path: string) {
     post: async () => {
       graphCalls.push(`POST ${path}`);
       if (path.endsWith('/extractSensitivityLabels')) {
-        return { value: { labels: fileLabels.map((sensitivityLabelId) => ({ sensitivityLabelId })) } };
+        const id = /\/items\/([^/]+)\//.exec(path)?.[1] ?? '';
+        const labels = fileLabelsById[id] ?? fileLabels;
+        return { value: { labels: labels.map((sensitivityLabelId) => ({ sensitivityLabelId })) } };
       }
       throw new Error(`unexpected POST ${path}`);
     },
@@ -59,6 +65,26 @@ function graphApi(path: string) {
       graphCalls.push(`GET ${path}`);
       if (path === '/me/drive/items/item-1') {
         return { id: 'item-1', name: 'deal.docx', size: 10, file: { mimeType: 'application/octet-stream' }, parentReference: { path: '/drive/root:' } };
+      }
+      if (path.endsWith('/root/children')) {
+        return {
+          value: [
+            { id: 'folder-1', name: 'Board', folder: { childCount: 2 }, parentReference: { path: '/drive/root:' } },
+            { id: 'item-1', name: 'deal.docx', file: { mimeType: 'application/octet-stream' }, size: 10, parentReference: { path: '/drive/root:' } },
+            { id: 'item-2', name: 'legacy.xls', file: { mimeType: 'application/vnd.ms-excel' }, size: 10, parentReference: { path: '/drive/root:' } },
+          ],
+        };
+      }
+      if (path.endsWith('/attachments')) {
+        return {
+          value: [
+            { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a1', name: 'deal.docx', contentType: 'application/octet-stream', size: 10 },
+            { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a2', name: 'photo.png', contentType: 'image/png', size: 10 },
+          ],
+        };
+      }
+      if (path.startsWith('/me/calendarView') || path === '/me/events') {
+        return { value: [{ id: 'e1', subject: 'Board subject' }, { id: 'e2', subject: 'Lunch' }] };
       }
       const msg = /\/messages\/([^/]+)$/.exec(path);
       if (msg) {
@@ -75,7 +101,10 @@ function graphApi(path: string) {
       }
       const ev = /\/events\/([^/]+)$/.exec(path);
       if (ev) {
-        if (expanded) return { id: ev[1], singleValueExtendedProperties: [{ id: 'String {00020386-0000-0000-C000-000000000046} Name msip_labels', value: msipLabelsHeader(BLOCKED) }] };
+        if (expanded) {
+          const header = eventLabels[ev[1]];
+          return { id: ev[1], singleValueExtendedProperties: header ? [{ id: 'String {00020386-0000-0000-C000-000000000046} Name msip_labels', value: header }] : [] };
+        }
         return { id: ev[1], subject: 'Board', body: { content: SECRET } };
       }
       throw new Error(`unexpected GET ${path}`);
@@ -133,6 +162,9 @@ import { app } from '@azure/functions';
 import '../functions/mcp/mcpEndpoint.js';
 import '../functions/onedrive/readOneDriveFile.js';
 import '../functions/mail/readMessage.js';
+import '../functions/onedrive/listOneDriveFolders.js';
+import '../functions/calendar/listEvents.js';
+import '../functions/mail/getAttachment.js';
 import { LABEL_REFUSAL_PREFIX } from '../services/sensitivityLabels.js';
 
 type Handler = (req: HttpRequest, ctx: InvocationContext) => Promise<{ status: number; jsonBody?: unknown }>;
@@ -163,7 +195,9 @@ function deniedRows(): Array<Record<string, unknown>> {
 
 beforeEach(() => {
   fileLabels = [];
+  fileLabelsById = {};
   messageLabels = {};
+  eventLabels = { e1: msipLabelsHeader(BLOCKED) };
   graphCalls.length = 0;
   mockLogAccess.mockReset();
 });
@@ -194,6 +228,70 @@ describe('files', () => {
     expect(res.status).toBe(403);
     expect(JSON.stringify(res.jsonBody)).toContain(LABEL_REFUSAL_PREFIX);
     expect(deniedRows()[0]).toMatchObject({ operation: 'onedrive.get', source: 'http', reason: `sensitivity label ${BLOCKED} blocked` });
+  });
+});
+
+describe('listings', () => {
+  it('MCP list_onedrive drops a file with a blocked label, keeps folders and other files, and audits the drop', async () => {
+    fileLabelsById = { 'item-1': [BLOCKED], 'item-2': [ALLOWED] };
+    const r = await callTool('list_onedrive', {});
+    expect(r.isError).toBe(false);
+    expect((JSON.parse(r.text) as { items: Array<{ id: string }> }).items.map((i) => i.id)).toEqual(['folder-1', 'item-2']);
+    expect(r.text).not.toContain('deal.docx');
+    expect(deniedRows()).toEqual([expect.objectContaining({ operation: 'list_onedrive', resource: '/me/drive/items/item-1', reason: `sensitivity label ${BLOCKED} blocked` })]);
+  });
+
+  it('MCP list_onedrive drops a legacy Office file whose label Graph reports as blocked', async () => {
+    fileLabelsById = { 'item-2': [BLOCKED] };
+    const r = await callTool('list_onedrive', {});
+    expect(r.text).not.toContain('legacy.xls');
+    expect(deniedRows()[0]).toMatchObject({ resource: '/me/drive/items/item-2' });
+  });
+
+  it('MCP list_folders with includeFiles drops a file with a blocked label', async () => {
+    fileLabelsById = { 'item-1': [BLOCKED] };
+    const r = await callTool('list_folders', { siteId: 's1', includeFiles: true });
+    expect(r.isError).toBe(false);
+    expect((JSON.parse(r.text) as { items: Array<{ id: string }> }).items.map((i) => i.id)).toEqual(['folder-1', 'item-2']);
+    expect(deniedRows()[0]).toMatchObject({ operation: 'list_folders', resource: '/sites/s1/drive/items/item-1' });
+  });
+
+  it('MCP list_events drops an event with a blocked label, subject and all', async () => {
+    const r = await callTool('list_events', { startDateTime: '2026-12-01', endDateTime: '2026-12-08' });
+    expect(r.isError).toBe(false);
+    expect((JSON.parse(r.text) as { items: Array<{ id: string }> }).items.map((e) => e.id)).toEqual(['e2']);
+    expect(r.text).not.toContain('Board subject');
+    expect(deniedRows()[0]).toMatchObject({ operation: 'list_events', resource: '/me/events/e1' });
+  });
+
+  it('MCP get_attachments list refuses a message with a blocked label', async () => {
+    messageLabels = { m1: msipLabelsHeader(BLOCKED) };
+    const r = await callTool('get_attachments', { messageId: 'm1' });
+    expect(r.isError).toBe(true);
+    expect(r.text).not.toContain('deal.docx');
+    expect(deniedRows()[0]).toMatchObject({ operation: 'get_attachments', resource: '/me/messages/m1' });
+  });
+
+  it('MCP get_attachments list drops an attachment whose own bytes carry a blocked label', async () => {
+    const r = await callTool('get_attachments', { messageId: 'm1' });
+    expect(r.isError).toBe(false);
+    expect((JSON.parse(r.text) as { attachments: Array<{ id: string }> }).attachments.map((a) => a.id)).toEqual(['a2']);
+    expect(deniedRows()[0]).toMatchObject({ operation: 'get_attachments', resource: '/me/messages/m1/attachments/a1' });
+  });
+
+  it('REST listings drop blocked files, events and attachments', async () => {
+    fileLabelsById = { 'item-1': [BLOCKED] };
+    const files = await route('listOneDriveItems')(restRequest({}), ctx);
+    expect((files.jsonBody as { items: Array<{ id: string }> }).items.map((i) => i.id)).toEqual(['folder-1', 'item-2']);
+    const events = await route('listEvents')(restRequest({}), ctx);
+    expect((events.jsonBody as { events: Array<{ id: string }> }).events.map((e) => e.id)).toEqual(['e2']);
+    const atts = await route('getAttachment')(restRequest({ messageId: 'm1' }), ctx);
+    expect((atts.jsonBody as { attachments: Array<{ id: string }> }).attachments.map((a) => a.id)).toEqual(['a2']);
+    expect(deniedRows().map((r) => [r.operation, r.resource])).toEqual([
+      ['onedrive.list', '/me/drive/items/item-1'],
+      ['calendar.list', '/me/events/e1'],
+      ['mail.get', '/me/messages/m1/attachments/a1'],
+    ]);
   });
 });
 

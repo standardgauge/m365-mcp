@@ -16,6 +16,9 @@
  *     body, a preview, an attachment or a reply draft is produced.
  *   - Mail attachments: the parent message's label, then the label inside the
  *     attachment's own bytes.
+ *   - Listings (OneDrive and SharePoint folder listings, events, a message's
+ *     attachments): an item whose label is blocked or can't be read is dropped,
+ *     so its name, subject, size and dates don't come back either.
  *
  * It fails closed. A label-capable file whose label can't be read, an encrypted
  * message with no readable label, and every item while the blocked-label policy
@@ -35,6 +38,7 @@ import { loadBlockedLabelIds } from './labelPolicy.js';
 import type { DenySubject } from './denyList.js';
 import { isLabelCapableFile, labelsFromMsipText, readEmbeddedFileLabels } from './embeddedLabels.js';
 import { readDriveFileContent, type DriveFileMetadata } from './driveFileRead.js';
+import { readMailAttachment, type AttachmentKind } from './mailAttachmentContent.js';
 
 type GraphLike = Pick<Client, 'api'>;
 
@@ -254,13 +258,15 @@ export class LabelGate {
   }
 
   /**
-   * Drop drive items (search hits) whose label is blocked or can't be read. Each
-   * drop is audited. `itemPathOf` returns null when the item can't be addressed,
-   * which drops a label-capable item rather than letting it through unchecked.
+   * Drop drive items (search hits, folder listings) whose label is blocked or
+   * can't be read. Each drop is audited. Folders carry no file label and are
+   * kept. `itemPathOf` returns null when the item can't be addressed, which drops
+   * a label-capable item rather than letting it through unchecked.
    */
-  async filterDriveItems<T extends { id?: string; name?: string }>(graph: GraphLike, items: T[], itemPathOf: (item: T) => string | null): Promise<T[]> {
+  async filterDriveItems<T extends { id?: string; name?: string; type?: string; folder?: unknown }>(graph: GraphLike, items: T[], itemPathOf: (item: T) => string | null): Promise<T[]> {
     if (items.length === 0 || !(await this.active())) return items;
     const verdicts = await mapLimit(items, CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
+      if (item.type === 'folder' || item.folder !== undefined) return { refusal: await this.judge([]), resource: '' };
       const path = itemPathOf(item);
       if (!path) {
         if (!isLabelCapableFile(item.name)) return { refusal: await this.judge([]), resource: '' };
@@ -328,6 +334,15 @@ export class LabelGate {
     });
   }
 
+  /** The verdict on an attachment's bytes: a file by the label inside it, an attached email by its MIME `msip_labels`. */
+  private async judgeAttachmentBytes(attachment: { name?: string; attachmentType: string }, bytes: Buffer): Promise<Refusal> {
+    if (attachment.attachmentType === 'item') return this.judge(labelsFromMsipText(bytes.toString('latin1')));
+    const embedded = readEmbeddedFileLabels(attachment.name, bytes);
+    return embedded.kind === 'labels'
+      ? this.judge(embedded.labels)
+      : this.judge([], embedded.kind === 'unreadable' ? embedded.reason : undefined);
+  }
+
   /**
    * Refuse an attachment's bytes: a file attachment by the label inside the file,
    * an attached email by the `msip_labels` header in its MIME. The parent message
@@ -335,15 +350,41 @@ export class LabelGate {
    */
   async assertAttachment(resource: string, attachment: { name?: string; attachmentType: string; contentType?: string }, bytes: Buffer): Promise<void> {
     if (!(await this.active())) return;
-    let refusal: Refusal;
-    if (attachment.attachmentType === 'item') {
-      refusal = await this.judge(labelsFromMsipText(bytes.toString('latin1')));
-    } else {
-      const embedded = readEmbeddedFileLabels(attachment.name, bytes);
-      refusal = embedded.kind === 'labels'
-        ? await this.judge(embedded.labels)
-        : await this.judge([], embedded.kind === 'unreadable' ? embedded.reason : undefined);
-    }
+    const refusal = await this.judgeAttachmentBytes(attachment, bytes);
     if (refusal) this.refuse(resource, refusal);
+  }
+
+  /**
+   * Drop attachments from a message's attachment list whose own label is blocked
+   * or can't be read. Graph reports no label for an attachment, so a file of a
+   * label-capable type and an attached item are fetched and judged by their
+   * bytes; other file types and links to cloud files are kept. The parent message
+   * has already been checked with assertOutlookItem. Each drop is audited.
+   */
+  async filterAttachments<T extends { id?: string; name?: string; '@odata.type'?: string }>(graph: GraphLike, messagePath: string, items: T[]): Promise<T[]> {
+    if (items.length === 0 || !(await this.active())) return items;
+    const verdicts = await mapLimit(items, CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
+      const kind: AttachmentKind = item['@odata.type'] === '#microsoft.graph.itemAttachment' ? 'item'
+        : item['@odata.type'] === '#microsoft.graph.referenceAttachment' ? 'reference' : 'file';
+      if (kind === 'reference' || (kind === 'file' && !isLabelCapableFile(item.name))) return { refusal: await this.judge([]), resource: '' };
+      const resource = `${messagePath}/attachments/${item.id ?? ''}`;
+      if (!item.id) return { refusal: await this.judge([], 'the attachment has no id to read its label by'), resource };
+      let verdict: Refusal | undefined;
+      try {
+        await readMailAttachment(graph, resource, async (att, bytes) => {
+          verdict = await this.judgeAttachmentBytes(att, bytes);
+        });
+      } catch {
+        verdict = undefined;
+      }
+      return { refusal: verdict === undefined ? await this.judge([], 'the attachment could not be read to check its label') : verdict, resource };
+    });
+    return items.filter((_item, i) => {
+      // eslint-disable-next-line security/detect-object-injection -- i is the filter index into the parallel verdicts array
+      const v = verdicts[i];
+      if (!v.refusal) return true;
+      this.audit(v.resource, v.refusal);
+      return false;
+    });
   }
 }

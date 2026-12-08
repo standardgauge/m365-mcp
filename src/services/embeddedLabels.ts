@@ -9,8 +9,10 @@
  *
  *   - Word, Excel and PowerPoint (Open XML) carry `MSIP_Label_<id>_Enabled` in
  *     `docProps/custom.xml`, and newer Office writes `docMetadata/LabelInfo.xml`.
+ *   - Legacy Word, Excel, PowerPoint and Visio files (compound files) carry the
+ *     same keys as custom properties in `\x05DocumentSummaryInformation`.
  *   - PDF carries the same `MSIP_Label_<id>_Enabled` keys in its XMP metadata or
- *     its document information dictionary.
+ *     its document information dictionary, often inside a compressed stream.
  *   - Mail and calendar items carry them in the `msip_labels` header, which an
  *     attached email keeps in its MIME.
  *
@@ -19,7 +21,7 @@
  * is an OLE compound file, not a zip, and is the common case.
  */
 
-import { inflateRawSync } from 'node:zlib';
+import { constants as zlibConstants, inflateRawSync, inflateSync } from 'node:zlib';
 
 /** What the bytes say about the label. */
 export type EmbeddedLabelResult =
@@ -31,17 +33,26 @@ const OOXML_EXTENSIONS: ReadonlySet<string> = new Set([
   'docx', 'docm', 'dotx', 'dotm',
   'xlsx', 'xlsm', 'xlsb', 'xltx', 'xltm', 'xlam',
   'pptx', 'pptm', 'potx', 'potm', 'ppsx', 'ppsm', 'ppam',
+  'vsdx', 'vsdm', 'vssx', 'vssm', 'vstx', 'vstm',
+]);
+
+/** Legacy binary Office formats: compound (OLE) files with the label in their property streams. */
+const LEGACY_OFFICE_EXTENSIONS: ReadonlySet<string> = new Set([
+  'doc', 'dot', 'xls', 'xlt', 'xla', 'ppt', 'pot', 'pps', 'vsd', 'vss', 'vst',
 ]);
 
 /**
- * File types SharePoint and OneDrive label and report a label for: Open XML Office
- * files and PDF. A label-capable file whose label can't be read is refused; any
- * other file type is not checked, because nothing in Microsoft 365 reports a label
- * for it.
+ * File types that can carry a sensitivity label: Office files, Open XML and
+ * legacy binary, and PDF. Microsoft documents SharePoint and OneDrive extracting
+ * labels from the legacy formats too
+ * (https://learn.microsoft.com/purview/sensitivity-labels-sharepoint-onedrive-files#supported-file-types),
+ * so every one of these is checked through Graph, and a label-capable file whose
+ * label can't be read is refused. Any other file type is not checked, because
+ * nothing in Microsoft 365 reports a label for it.
  */
 export function isLabelCapableFile(name: string | undefined | null): boolean {
   const ext = fileExtension(name);
-  return ext === 'pdf' || OOXML_EXTENSIONS.has(ext);
+  return ext === 'pdf' || OOXML_EXTENSIONS.has(ext) || LEGACY_OFFICE_EXTENSIONS.has(ext);
 }
 
 export function fileExtension(name: string | undefined | null): string {
@@ -168,14 +179,216 @@ function ooxmlLabels(bytes: Buffer): EmbeddedLabelResult {
   }
 }
 
+/** Largest single PDF stream inflated, and the total across one file. */
+const MAX_PDF_STREAM_BYTES = 8 * 1024 * 1024;
+const MAX_PDF_INFLATE_TOTAL = 32 * 1024 * 1024;
+
+/** The dictionary text that opens at the `<<` matching the `>>` ending at `end`. */
+function dictBefore(text: string, end: number): string | null {
+  let depth = 0;
+  for (let i = end - 2; i >= 0 && end - i < 16384; i--) {
+    if (text.startsWith('>>', i)) { depth++; i--; continue; }
+    if (text.startsWith('<<', i)) {
+      depth--;
+      if (depth === 0) return text.slice(i, end);
+      i--;
+    }
+  }
+  return null;
+}
+
+/**
+ * Text from the PDF streams that can hold a label: XMP metadata streams and
+ * object streams (which can hold the information dictionary). Only FlateDecode
+ * is decoded, which is what Office, Acrobat and the MIP SDK write; a candidate
+ * stream that can't be decoded is counted so the caller can fail closed.
+ */
+function pdfStreamTexts(text: string, bytes: Buffer): { texts: string[]; undecodable: number } {
+  const texts: string[] = [];
+  let undecodable = 0;
+  let inflated = 0;
+  const re = />>\s*stream(\r\n|\n|\r)/g;
+  for (const m of text.matchAll(re)) {
+    const close = (m.index ?? 0) + 2;
+    const dict = dictBefore(text, close);
+    if (!dict) continue;
+    if (!/\/Type\s*\/(Metadata|ObjStm)\b/.test(dict) && !/\/Subtype\s*\/XML\b/.test(dict)) continue;
+    const start = (m.index ?? 0) + m[0].length;
+    const stop = text.indexOf('endstream', start);
+    if (stop === -1) { undecodable++; continue; }
+    const data = bytes.subarray(start, stop);
+    const filter = /\/Filter\s*(\[[^\]]*\]|\/\w+)/.exec(dict)?.[1].replace(/[[\]\s]/g, '');
+    if (!filter) { texts.push(data.toString('latin1')); continue; }
+    const predictor = /\/Predictor\s+(\d+)/.exec(dict);
+    if (filter !== '/FlateDecode' || (predictor && Number(predictor[1]) > 1) || inflated >= MAX_PDF_INFLATE_TOTAL) { undecodable++; continue; }
+    try {
+      const out = inflateSync(data, { maxOutputLength: MAX_PDF_STREAM_BYTES, finishFlush: zlibConstants.Z_SYNC_FLUSH });
+      inflated += out.length;
+      texts.push(out.toString('latin1'));
+    } catch {
+      undecodable++;
+    }
+  }
+  return { texts, undecodable };
+}
+
 function pdfLabels(bytes: Buffer): EmbeddedLabelResult {
   if (bytes.subarray(0, 1024).indexOf('%PDF') === -1) return { kind: 'unreadable', reason: 'not a readable PDF' };
   const text = bytes.toString('latin1');
-  const labels = labelsFromPdfText(text);
-  // An encrypted PDF can hide its metadata. With a label in clear text the label
-  // decides; with none, the label can't be told apart from no label.
+  const streams = pdfStreamTexts(text, bytes);
+  const labels = unique([text, ...streams.texts].flatMap(labelsFromPdfText));
+  // With a label found the label decides. With none, an encrypted PDF or a
+  // metadata stream that couldn't be decoded can still hide one.
   if (labels.length === 0 && /\/Encrypt\s/.test(text)) return { kind: 'unreadable', reason: 'encrypted PDF' };
+  if (labels.length === 0 && streams.undecodable > 0) return { kind: 'unreadable', reason: 'PDF metadata stream could not be decoded' };
   return { kind: 'labels', labels };
+}
+
+// ── Minimal compound file (OLE) reader: enough to find the property streams of a legacy Office file ──
+
+const OLE_END_OF_CHAIN = 0xfffffffe;
+const OLE_FREE = 0xffffffff;
+/** Largest property stream read. The real streams are a few kilobytes. */
+const MAX_OLE_STREAM_BYTES = 2 * 1024 * 1024;
+
+class OleReadError extends Error {}
+
+interface OleEntry { name: string; type: number; start: number; size: number }
+
+interface OleFile { entries: OleEntry[]; stream(entry: OleEntry): Buffer }
+
+function readOle(buf: Buffer): OleFile {
+  if (buf.length < 512) throw new OleReadError('truncated compound file');
+  const sectorShift = buf.readUInt16LE(0x1e);
+  const miniShift = buf.readUInt16LE(0x20);
+  if ((sectorShift !== 9 && sectorShift !== 12) || miniShift !== 6) throw new OleReadError('unsupported compound file sector size');
+  const sectorSize = 1 << sectorShift;
+  const sectorCount = Math.floor((buf.length - sectorSize) / sectorSize) + 1;
+  const sectorAt = (n: number): Buffer => {
+    if (n >= sectorCount) throw new OleReadError('sector out of range');
+    const at = (n + 1) * sectorSize;
+    return buf.subarray(at, Math.min(at + sectorSize, buf.length));
+  };
+
+  // The FAT's own sectors: 109 in the header, the rest in a DIFAT chain.
+  const fatSectors: number[] = [];
+  for (let i = 0; i < 109; i++) {
+    const s = buf.readUInt32LE(0x4c + i * 4);
+    if (s !== OLE_FREE) fatSectors.push(s);
+  }
+  let difat = buf.readUInt32LE(0x44);
+  for (let guard = 0; difat !== OLE_END_OF_CHAIN && difat !== OLE_FREE; guard++) {
+    if (guard > sectorCount) throw new OleReadError('DIFAT loop');
+    const sec = sectorAt(difat);
+    const per = sectorSize / 4 - 1;
+    for (let i = 0; i < per; i++) {
+      const s = sec.readUInt32LE(i * 4);
+      if (s !== OLE_FREE) fatSectors.push(s);
+    }
+    difat = sec.readUInt32LE(per * 4);
+  }
+  const fat = Buffer.concat(fatSectors.map(sectorAt));
+  const next = (table: Buffer, n: number): number => {
+    if (n * 4 + 4 > table.length) throw new OleReadError('chain out of range');
+    return table.readUInt32LE(n * 4);
+  };
+  const chain = (table: Buffer, start: number, read: (n: number) => Buffer, limit: number): Buffer => {
+    const parts: Buffer[] = [];
+    let total = 0;
+    for (let s = start, guard = 0; s !== OLE_END_OF_CHAIN; s = next(table, s), guard++) {
+      if (s === OLE_FREE || guard > table.length / 4) throw new OleReadError('broken sector chain');
+      const part = read(s);
+      parts.push(part);
+      total += part.length;
+      if (total > limit) throw new OleReadError('stream too large');
+    }
+    return Buffer.concat(parts);
+  };
+
+  const dir = chain(fat, buf.readUInt32LE(0x30), sectorAt, 16 * 1024 * 1024);
+  const entries: OleEntry[] = [];
+  for (let at = 0; at + 128 <= dir.length; at += 128) {
+    const type = dir[at + 0x42];
+    if (type === 0) continue;
+    const nameLen = Math.min(dir.readUInt16LE(at + 0x40), 64);
+    entries.push({
+      name: dir.toString('utf16le', at, at + Math.max(0, nameLen - 2)),
+      type,
+      start: dir.readUInt32LE(at + 0x74),
+      size: dir.readUInt32LE(at + 0x78),
+    });
+  }
+  const root = entries.find((e) => e.type === 5);
+  if (!root) throw new OleReadError('no root entry');
+  const cutoff = buf.readUInt32LE(0x38);
+  let mini: { fat: Buffer; data: Buffer } | undefined;
+  const miniTables = () => {
+    mini ??= {
+      fat: chain(fat, buf.readUInt32LE(0x3c), sectorAt, 64 * 1024 * 1024),
+      data: chain(fat, root.start, sectorAt, 64 * 1024 * 1024),
+    };
+    return mini;
+  };
+  return {
+    entries,
+    stream(entry) {
+      if (entry.size > MAX_OLE_STREAM_BYTES) throw new OleReadError(`${entry.name} is too large`);
+      if (entry.size === 0) return Buffer.alloc(0);
+      const data = entry.size < cutoff
+        ? (() => {
+          const m = miniTables();
+          return chain(m.fat, entry.start, (n) => {
+            const at = n * 64;
+            if (at + 64 > m.data.length) throw new OleReadError('mini sector out of range');
+            return m.data.subarray(at, at + 64);
+          }, MAX_OLE_STREAM_BYTES + 64);
+        })()
+        : chain(fat, entry.start, sectorAt, MAX_OLE_STREAM_BYTES + sectorSize);
+      return data.subarray(0, entry.size);
+    },
+  };
+}
+
+/**
+ * Label ids named in a legacy Office file's custom properties. Office writes the
+ * label as user-defined properties `MSIP_Label_<id>_Enabled` and friends in the
+ * `\x05DocumentSummaryInformation` stream, with the names as codepage or UTF-16
+ * strings. A label is counted when its `_Enabled` property is present at all,
+ * whatever its value: refusing a file whose label was switched off is the
+ * fail-closed side of a property-set value this reader doesn't decode.
+ */
+function labelsFromPropertyStream(stream: Buffer): string[] {
+  const re = new RegExp(`MSIP_Label_(${GUID})_Enabled`, 'gi');
+  return unique([
+    ...[...stream.toString('latin1').matchAll(re)].map((m) => m[1]),
+    ...[...stream.toString('utf16le').matchAll(re)].map((m) => m[1]),
+    // A UTF-16 name that starts on an odd byte offset.
+    ...[...stream.subarray(1).toString('utf16le').matchAll(re)].map((m) => m[1]),
+  ]);
+}
+
+function legacyOfficeLabels(bytes: Buffer): EmbeddedLabelResult {
+  let ole: OleFile;
+  try {
+    ole = readOle(bytes);
+  } catch (err) {
+    return { kind: 'unreadable', reason: `Office file could not be read (${err instanceof Error ? err.message : 'unknown error'})` };
+  }
+  const names = new Set(ole.entries.map((e) => e.name.toLowerCase()));
+  // An Open XML file saved encrypted, under a legacy extension.
+  if (names.has('encryptedpackage')) return { kind: 'unreadable', reason: 'encrypted or password-protected Office file' };
+  const labels: string[] = [];
+  try {
+    for (const entry of ole.entries) {
+      if (entry.type === 2 && entry.name.toLowerCase() === '\u0005documentsummaryinformation') labels.push(...labelsFromPropertyStream(ole.stream(entry)));
+    }
+  } catch (err) {
+    return { kind: 'unreadable', reason: `Office file properties could not be read (${err instanceof Error ? err.message : 'unknown error'})` };
+  }
+  // Rights Management protection on a legacy file lives in \x06DataSpaces; its
+  // properties may be readable, but with no label in them the label is unknown.
+  if (labels.length === 0 && names.has('\u0006dataspaces')) return { kind: 'unreadable', reason: 'protected Office file with no readable label' };
+  return { kind: 'labels', labels: unique(labels) };
 }
 
 /**
@@ -186,5 +399,12 @@ export function readEmbeddedFileLabels(name: string | undefined | null, bytes: B
   const ext = fileExtension(name);
   if (OOXML_EXTENSIONS.has(ext)) return ooxmlLabels(bytes);
   if (ext === 'pdf') return pdfLabels(bytes);
+  if (LEGACY_OFFICE_EXTENSIONS.has(ext)) {
+    if (bytes.subarray(0, 8).equals(OLE_MAGIC)) return legacyOfficeLabels(bytes);
+    // An Open XML package saved under a legacy extension.
+    if (bytes.length >= 4 && bytes.readUInt32LE(0) === ZIP_LOCAL) return ooxmlLabels(bytes);
+    // Word also saves RTF and HTML as .doc; neither format carries a label.
+    return { kind: 'not-applicable' };
+  }
   return { kind: 'not-applicable' };
 }

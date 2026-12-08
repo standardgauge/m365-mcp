@@ -72,10 +72,19 @@ anything. With none blocked, the check makes no Graph calls at all.
 | Replies and forwards | `reply_to_message`, `reply_all_to_message`, `forward_message` | | `msip_labels` on the source message, because the draft quotes it |
 | Attachment content | `get_attachments` with `attachmentId` | `GET /api/mail/messages/{id}/attachments?attachmentId=` | The parent message's `msip_labels`, then the label inside the attachment: Office and PDF metadata for a file, the `msip_labels` header for an attached email |
 | Event body | `get_event` | `GET /api/calendar/events/{id}` | The event's `msip_labels` property |
+| Folder listings | `list_onedrive`, `list_folders` (with `includeFiles`) | `GET /api/onedrive/folders` | `extractSensitivityLabels` per listed file; a blocked file is dropped, name and all. Folders carry no file label and are listed. The REST SharePoint folder route lists folders only. |
+| Event lists | `list_events` | `GET /api/calendar/events` | `msip_labels` per listed event; a blocked one is dropped, subject and all |
+| Attachment lists | `get_attachments` without `attachmentId` | `GET /api/mail/messages/{id}/attachments` | The parent message's `msip_labels`, which refuses the whole list; then each attachment of a label-capable type, and each attached item, is fetched and judged by the label inside it, and dropped when blocked or unreadable |
 
 The label inside a file is read from `docProps/custom.xml` or
-`docMetadata/LabelInfo.xml` for Word, Excel and PowerPoint (Open XML), and from
-the XMP metadata or information dictionary for PDF. The message property is the
+`docMetadata/LabelInfo.xml` for Word, Excel, PowerPoint and Visio (Open XML);
+from the custom properties in the `\x05DocumentSummaryInformation` stream for the
+legacy binary formats (`.doc`, `.xls`, `.ppt` and their templates, `.vsd`); and
+from the XMP metadata or information dictionary for PDF, including metadata and
+object streams compressed with FlateDecode. In a legacy file a label counts as
+applied when its `_Enabled` property is present at all, whatever its value: the
+reader doesn't decode property values, and refusing a file whose label was
+switched off is the fail-closed side of that. The message property is the
 named property `msip_labels` in the `PS_INTERNET_HEADERS` set, which Outlook and
 Exchange write on a labelled item; the server reads it as a single-value
 extended property.
@@ -84,12 +93,19 @@ extended property.
 
 A refusal is the default whenever the label is in doubt:
 
-- A Word, Excel, PowerPoint or PDF file whose label Graph can't report (an error
+- A Word, Excel, PowerPoint, Visio or PDF file, Open XML or legacy binary, whose label Graph can't report (an error
   from `extractSensitivityLabels`, including `423` with `fileDoubleKeyEncrypted`,
   `fileDecryptionNotSupported` or `fileDecryptionDeferred`) is refused, unless
   the file's own bytes carry a readable label that is not blocked.
 - An encrypted Office file or encrypted PDF with no label Graph reports is
-  refused. Its label can't be told apart from no label.
+  refused. Its label can't be told apart from no label. The same goes for a
+  legacy Office file protected with Rights Management (a `\x06DataSpaces`
+  storage) that carries no readable label, and a compound file the reader can't
+  parse.
+- A PDF with no label in clear text and a metadata or object stream the reader
+  can't decode (a filter other than FlateDecode, a predictor, a corrupt stream)
+  is refused, because the label could be in that stream. This is what applies to
+  a PDF mail attachment, which has no Graph report to fall back on.
 - A message whose class marks it encrypted (S/MIME envelope, Rights Management)
   and that carries no readable label is refused. A signed-only message is not.
 - A failed read of a message's or event's label refuses the item. A list drops it.
@@ -103,8 +119,8 @@ Other file types (text, images, archives) are not checked. Nothing in Microsoft
 
 The agent gets an error that starts `Refused by sensitivity label policy`, naming
 the label id or why no label could be read. A REST route returns `403` with the
-same text. In a list (`list_messages`, `search_mail`, search hits) the item is
-left out and the rest are returned.
+same text. In a list (`list_messages`, `search_mail`, search hits, folder listings,
+`list_events`, attachment lists) the item is left out and the rest are returned.
 
 Every refusal writes an audit row with `result: denied`, the tool or route as
 `operation`, the item's Graph path as `resource`, and a `reason` of either
@@ -116,8 +132,11 @@ carry ids and paths, never content, the same as every other audit row.
 With a label blocked, each checked file is one extra Graph call
 (`extractSensitivityLabels`), and each checked message or event is one extra
 `GET`. Lists check only the items they are about to return, five at a time. A
-search with `maxResults` 25 makes up to 26 extra calls. A hit or message
-dropped for its label leaves the page short rather than fetching more.
+search with `maxResults` 25 makes up to 26 extra calls. A folder listing makes
+one call per Office or PDF file in the page (up to 200 for `list_onedrive`), and
+`list_events` one per event. An attachment list fetches each Office, PDF or
+attached-item attachment, since Graph reports no label for an attachment. An
+item dropped for its label leaves the page short rather than fetching more.
 
 ## Tenant prerequisites
 
@@ -181,26 +200,26 @@ label that is not blocked, then call `read_onedrive_file` (expect base64 of an
 OLE file, beginning `0M8R4KGx`), `search_sharepoint` and the REST search route
 on a phrase from the file (look at whether `summary` carries the phrase), and
 `read_message` (look at whether `body` is readable). Then block the label and
-check that all three are refused and audited. Record what you find here.
+check that all three are refused and audited. Also call `read_onedrive_file`
+on an unlabelled legacy `.doc` or `.xls` with a label blocked: if
+`extractSensitivityLabels` errors for legacy formats rather than returning an
+empty list, fail-closed refuses every legacy Office file while a label is
+blocked, and that belongs in this doc. Record what you find here.
 
 ## What it does not cover
 
-- **Names and metadata in listings.** `list_onedrive`, `list_folders`,
-  `list_events` and the attachment list return names, sizes, dates and subjects,
-  not content, and are not filtered. Anthropic's connector behaves the same way.
+- **Containers in listings.** Folder names in `list_onedrive` and
+  `list_folders`, calendar names in `list_calendars` and mail folder names are
+  listed: they carry no file label. A link attachment (`referenceAttachment`) is
+  listed by name; the cloud file it points to is checked when it is read.
 - **Writes and moves.** Overwriting, moving, renaming or deleting a labelled file
   or message is not refused. Read-only mode and the deny lists are the controls
   for that.
 - **OneNote, Planner, Teams and contacts.** No label is read on these.
 - **SharePoint list items** (`list_sharepoint_list_items`) are returned as fields,
   and lists carry no file label.
-- **MP4 and other file types.** Only Open XML Office files and PDF are checked.
-- **Legacy binary Office files** (`.doc`, `.xls`, `.ppt`) are not checked: Graph
-  reports no label for them through this route, and their in-file label format is
-  not read.
-- **PDF metadata inside compressed object streams.** The in-file PDF check reads
-  uncompressed metadata only. For a drive file Graph's report covers it; for a PDF
-  mail attachment a label in a compressed stream is missed.
+- **MP4 and other file types.** Only Office files (Open XML and legacy binary)
+  and PDF are checked.
 - **Container labels.** A label on a Team, group or site (as opposed to a file) is
   not read. The SharePoint site allow-list is the control for sites.
 - **DLP.** Nothing inspects content for regulated data before it reaches the

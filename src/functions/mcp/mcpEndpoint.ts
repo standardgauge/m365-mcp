@@ -634,7 +634,10 @@ const tools: ToolDef[] = [
       });
       const tenantId = getTenantIdFromSession(session);
       // Files are subject to the same deny-list filtering as folders.
-      const items = await filterDeniedPaths(tenantId, session.userId, 'sharepoint', mapped);
+      const denied = await filterDeniedPaths(tenantId, session.userId, 'sharepoint', mapped);
+      // A file whose sensitivity label is blocked is dropped, name and all. The
+      // page can come back short; paging is by Graph offset, so nothing is skipped.
+      const items = await labelGate(session, 'list_folders').filterDriveItems(graph, denied, (it) => (it.id ? `${drivePath}/items/${it.id}` : null));
       // hasMore/nextOffset drive offset paging; truncated/limit mirror them so
       // every list verb carries the same completeness contract.
       return { items, count: items.length, hasMore: page.hasMore, nextOffset: page.nextOffset, limit: maxResults, truncated: page.hasMore };
@@ -1153,16 +1156,18 @@ const tools: ToolDef[] = [
         const folderName = await resolveMailFolderName(graph, msgMeta.parentFolderId, base);
         if (folderName && await isPathDenied(tenantId, denySubject, 'mail', folderName)) throw new ToolCallError('Access restricted by deny list');
       }
+      // Content and the list both need the message's label; the attachment's own label is checked below.
+      const gate = labelGate(session, 'get_attachments', denySubject);
+      await gate.assertOutlookItem(graph, `${base}/messages/${args.messageId}`);
       if (args.attachmentId) {
-        // Content needs the message's label and the attachment's own; the list below is names only.
-        const gate = labelGate(session, 'get_attachments', denySubject);
-        await gate.assertOutlookItem(graph, `${base}/messages/${args.messageId}`);
         const attachmentPath = `${base}/messages/${args.messageId}/attachments/${args.attachmentId}`;
         return readMailAttachment(graph, attachmentPath, (att, bytes) => gate.assertAttachment(attachmentPath, att, bytes));
       }
       const result = await graph.api(`${base}/messages/${args.messageId}/attachments`).select('id,name,contentType,size').get();
+      // An attachment whose own label is blocked or unreadable is dropped from the list.
+      const listed = await gate.filterAttachments(graph, `${base}/messages/${args.messageId}`, result.value ?? []);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const mapped = (result.value ?? []).map((a: any) => ({ id: a.id, name: a.name, contentType: a.contentType, size: a.size }));
+      const mapped = listed.map((a: any) => ({ id: a.id, name: a.name, contentType: a.contentType, size: a.size }));
       // List mode is a Graph collection GET like every other list verb: surface
       // truncation off @odata.nextLink so a message with more attachments than
       // one page is never presented as the complete set ( invariant 2).
@@ -1541,7 +1546,9 @@ const tools: ToolDef[] = [
         return { id: item.id, name: item.name, path: `${item.parentReference?.path ?? ''}/${item.name}`, type: isFolder ? 'folder' : 'file', ...(isFolder ? { childCount: item.folder?.childCount ?? 0 } : { size: item.size, mimeType: item.file?.mimeType ?? null }), lastModifiedDateTime: item.lastModifiedDateTime };
       });
       const tenantId = getTenantIdFromSession(session);
-      const allowed = await filterDeniedPaths(tenantId, session.userId, 'onedrive', mapped);
+      const denied = await filterDeniedPaths(tenantId, session.userId, 'onedrive', mapped);
+      // A file whose sensitivity label is blocked is dropped, name and all.
+      const allowed = await labelGate(session, 'list_onedrive').filterDriveItems(graph, denied, (it: { id?: string }) => (it.id ? `/me/drive/items/${it.id}` : null));
       const { items, count, limit, truncated } = toEnvelope(allowed, 200, graphCollectionHasMore(result));
       return { items, count, limit, truncated };
     },
@@ -1762,7 +1769,9 @@ const tools: ToolDef[] = [
         result = await graph.api(apiPath).select(select).top(top).orderby('start/dateTime').get();
       }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const events = (result.value ?? []).map((e: any) => ({ id: e.id, subject: e.subject, start: e.start, end: e.end, location: e.location?.displayName, organizer: e.organizer?.emailAddress?.address, attendees: (e.attendees ?? []).map((a: any) => a.emailAddress?.address), isAllDay: e.isAllDay, webLink: e.webLink }));
+      const mappedEvents = (result.value ?? []).map((e: any) => ({ id: e.id, subject: e.subject, start: e.start, end: e.end, location: e.location?.displayName, organizer: e.organizer?.emailAddress?.address, attendees: (e.attendees ?? []).map((a: any) => a.emailAddress?.address), isAllDay: e.isAllDay, webLink: e.webLink }));
+      // An event whose sensitivity label is blocked is dropped, subject and all.
+      const events = await labelGate(session, 'list_events').filterOutlookItems(graph, '/me/events', mappedEvents as { id?: string }[]);
       const { items, count, limit, truncated } = toEnvelope(events, top, graphCollectionHasMore(result));
       return { items, count, limit, truncated };
     },
