@@ -75,7 +75,10 @@ anything. With none blocked, the check makes no Graph calls at all.
 
 The label inside a file is read from `docProps/custom.xml` or
 `docMetadata/LabelInfo.xml` for Word, Excel and PowerPoint (Open XML), and from
-the XMP metadata or information dictionary for PDF. The message property is the
+the XMP metadata or information dictionary for PDF. A PDF's metadata is often
+compressed (a Flate-encoded XMP stream, or an information dictionary inside an
+object stream), so the reader decodes every stream that isn't image data before
+it concludes a PDF carries no label. The message property is the
 named property `msip_labels` in the `PS_INTERNET_HEADERS` set, which Outlook and
 Exchange write on a labelled item; the server reads it as a single-value
 extended property.
@@ -89,7 +92,16 @@ A refusal is the default whenever the label is in doubt:
   `fileDecryptionNotSupported` or `fileDecryptionDeferred`) is refused, unless
   the file's own bytes carry a readable label that is not blocked.
 - An encrypted Office file or encrypted PDF with no label Graph reports is
-  refused. Its label can't be told apart from no label.
+  refused. Its label can't be told apart from no label. For an encrypted PDF that
+  holds even when a label shows in clear text, since another can sit in the
+  encrypted streams.
+- A PDF with no label Graph reports is refused when any of its streams can't be
+  read: an encoding the reader doesn't decode (`LZWDecode`, a crypt filter, an
+  indirect filter, a predictor outside a cross-reference stream), corrupt
+  compressed data, a stream that can't be located, or more than 256 MB of
+  decoded data. Image data and cross-reference streams carry no metadata and are
+  skipped. For a mail attachment Graph reports no label at all, so this is the
+  only check.
 - A message whose class marks it encrypted (S/MIME envelope, Rights Management)
   and that carries no readable label is refused. A signed-only message is not.
 - A failed read of a message's or event's label refuses the item. A list drops it.
@@ -198,9 +210,6 @@ check that all three are refused and audited. Record what you find here.
 - **Legacy binary Office files** (`.doc`, `.xls`, `.ppt`) are not checked: Graph
   reports no label for them through this route, and their in-file label format is
   not read.
-- **PDF metadata inside compressed object streams.** The in-file PDF check reads
-  uncompressed metadata only. For a drive file Graph's report covers it; for a PDF
-  mail attachment a label in a compressed stream is missed.
 - **Container labels.** A label on a Team, group or site (as opposed to a file) is
   not read. The SharePoint site allow-list is the control for sites.
 - **DLP.** Nothing inspects content for regulated data before it reaches the

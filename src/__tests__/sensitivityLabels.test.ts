@@ -4,6 +4,8 @@
  * Covered:
  *   - labels read from Open XML (custom.xml and LabelInfo.xml), PDF, the
  *     msip_labels header and MIME; encrypted files report unreadable;
+ *   - a PDF label inside a compressed metadata stream or object stream is read,
+ *     and a PDF with a stream that can't be decoded or located is unreadable;
  *   - label ids are canonicalised and a non-GUID label entry is refused;
  *   - with no blocked labels the gate makes no Graph call;
  *   - a blocked label refuses a drive file before download, from the label Graph
@@ -17,9 +19,11 @@
 
 import { jest } from '@jest/globals';
 import { Readable } from 'node:stream';
+import { deflateSync } from 'node:zlib';
 import { GraphError } from '@microsoft/microsoft-graph-client';
 import {
   labelledDocx, labelInfoDocx, unlabelledDocx, encryptedOfficeFile, labelledPdf, encryptedPdf,
+  compressedXmpPdf, objectStreamPdf, compressedUnlabelledPdf, pdfWithStreams,
   msipLabelsHeader, labelledMime, zip,
 } from './fixtures/labelledFiles.js';
 
@@ -147,6 +151,71 @@ describe('embedded labels', () => {
   it('reads a PDF label from XMP metadata, and an encrypted PDF without one is unreadable', () => {
     expect(readEmbeddedFileLabels('a.pdf', labelledPdf(BLOCKED))).toEqual({ kind: 'labels', labels: [BLOCKED] });
     expect(readEmbeddedFileLabels('a.pdf', encryptedPdf())).toMatchObject({ kind: 'unreadable' });
+  });
+
+  it('reads a PDF label from a compressed XMP stream and from a compressed object stream', () => {
+    expect(readEmbeddedFileLabels('a.pdf', compressedXmpPdf(BLOCKED))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(readEmbeddedFileLabels('a.pdf', objectStreamPdf(BLOCKED))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    // The label is not in the raw bytes, so a raw scan alone would miss it.
+    expect(objectStreamPdf(BLOCKED).toString('latin1')).not.toContain('MSIP_Label');
+    expect(readEmbeddedFileLabels('a.pdf', compressedUnlabelledPdf())).toEqual({ kind: 'labels', labels: [] });
+  });
+
+  it('reads a PDF label through ASCII85, ASCIIHex and RunLength filters, a chain, a wrong /Length, and UTF-16', () => {
+    const info = Buffer.from(`<< /MSIP_Label_${BLOCKED}_Enabled (true) >>`, 'latin1');
+    const a85 = (b: Buffer): Buffer => {
+      let out = '';
+      for (let i = 0; i < b.length; i += 4) {
+        const chunk = Buffer.alloc(4); b.copy(chunk, 0, i, i + 4);
+        let v = chunk.readUInt32BE(0); const d: string[] = [];
+        for (let k = 0; k < 5; k++) { d.unshift(String.fromCharCode((v % 85) + 33)); v = Math.floor(v / 85); }
+        out += d.join('').slice(0, Math.min(4, b.length - i) + 1);
+      }
+      return Buffer.from(`${out}~>`, 'latin1');
+    };
+    const rl = (b: Buffer): Buffer => Buffer.concat([Buffer.from([b.length - 1]), b, Buffer.from([128])]);
+    const read = (dict: string, data: Buffer, opts?: { lengthless?: boolean }): unknown =>
+      readEmbeddedFileLabels('a.pdf', pdfWithStreams([{ dict, data }], opts));
+    expect(read('/Type /ObjStm /Filter /ASCII85Decode', a85(info))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(read('/Type /ObjStm /Filter /ASCIIHexDecode', Buffer.from(`${info.toString('hex')}>`))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(read('/Type /ObjStm /Filter /RunLengthDecode', rl(info))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(read('/Type /ObjStm /Filter [/ASCIIHexDecode /FlateDecode]', Buffer.from(`${deflateSync(info).toString('hex')}>`))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    expect(read('/Type /ObjStm /Filter /FlateDecode /Length 3 0 R', deflateSync(info), { lengthless: true })).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    const utf16 = Buffer.from(`\ufeff<x:xmpmeta><pdfx:MSIP_Label_${BLOCKED}_Enabled>true</pdfx:MSIP_Label_${BLOCKED}_Enabled></x:xmpmeta>`, 'utf16le');
+    expect(read('/Type /Metadata /Subtype /XML /Filter /FlateDecode', deflateSync(utf16))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+    const hexTrue = Buffer.from(`<< /MSIP_Label_${BLOCKED}_Enabled <74727565> >>`, 'latin1');
+    expect(read('/Type /ObjStm /Filter /FlateDecode', deflateSync(hexTrue))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+  });
+
+  it('skips image data and cross-reference streams', () => {
+    const pdf = pdfWithStreams([
+      { dict: '/Type /XObject /Subtype /Image /Filter /DCTDecode', data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00]) },
+      { dict: '/Filter /JBIG2Decode', data: Buffer.from([0x97, 0x4a]) },
+      { dict: '/Type /XRef /Filter /FlateDecode /DecodeParms << /Columns 4 /Predictor 12 >>', data: Buffer.from([1, 2, 3]) },
+    ]);
+    expect(readEmbeddedFileLabels('a.pdf', pdf)).toEqual({ kind: 'labels', labels: [] });
+  });
+
+  it('reports a PDF as unreadable when any stream that could hold a label cannot be read', () => {
+    const read = (dict: string, data: Buffer): unknown => readEmbeddedFileLabels('a.pdf', pdfWithStreams([{ dict, data }]));
+    // An encoding this reader doesn't implement.
+    expect(read('/Type /ObjStm /Filter /LZWDecode', Buffer.from([0x80, 0x0b, 0x60]))).toMatchObject({ kind: 'unreadable' });
+    expect(read('/Type /ObjStm /Filter /Crypt', Buffer.from('x'))).toMatchObject({ kind: 'unreadable' });
+    expect(read('/Type /ObjStm /Filter 4 0 R', deflateSync(Buffer.from('x')))).toMatchObject({ kind: 'unreadable' });
+    // A predictor on a stream that isn't a cross-reference stream.
+    expect(read('/Type /ObjStm /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 5 >>', deflateSync(Buffer.from('x')))).toMatchObject({ kind: 'unreadable' });
+    // Corrupt compressed data.
+    expect(read('/Type /ObjStm /Filter /FlateDecode', Buffer.from('not deflate at all'))).toMatchObject({ kind: 'unreadable' });
+    // A stream with no end, and a stream the reader can't locate.
+    const open = Buffer.from('%PDF-1.7\n1 0 obj << /Filter /FlateDecode >> stream\nxx', 'latin1');
+    expect(readEmbeddedFileLabels('a.pdf', open)).toMatchObject({ kind: 'unreadable' });
+    const orphan = Buffer.from('%PDF-1.7\n1 0 obj\n[ << /Filter /FlateDecode >> ] stream\nxx\nendstream\nendobj\n%%EOF', 'latin1');
+    expect(readEmbeddedFileLabels('a.pdf', orphan)).toMatchObject({ kind: 'unreadable' });
+  });
+
+  it('reports an encrypted PDF as unreadable even with a label in clear text', () => {
+    const pdf = pdfWithStreams([{ dict: '/Type /Metadata /Subtype /XML', data: Buffer.from(`<pdfx:MSIP_Label_${ALLOWED}_Enabled>true</pdfx:MSIP_Label_${ALLOWED}_Enabled>`) }], { trailer: '/Encrypt 9 0 R ' });
+    expect(readEmbeddedFileLabels('a.pdf', pdf)).toMatchObject({ kind: 'unreadable', reason: 'encrypted PDF' });
   });
 
   it('does not judge file types that carry no label', () => {
@@ -315,5 +384,21 @@ describe('LabelGate — mail and calendar', () => {
     await expect(gate().assertAttachment(res, { name: 'deal.docx', attachmentType: 'file' }, encryptedOfficeFile())).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
     await expect(gate().assertAttachment(res, { name: 'ok.docx', attachmentType: 'file' }, labelledDocx(ALLOWED))).resolves.toBeUndefined();
     await expect(gate().assertAttachment(res, { name: 'photo.png', attachmentType: 'file' }, Buffer.from('png'))).resolves.toBeUndefined();
+  });
+
+  it('refuses a PDF attachment whose blocked label is in a compressed stream, or whose streams cannot be read', async () => {
+    // Graph reports no label for an attachment, so the bytes are the only check.
+    const res = '/me/messages/m1/attachments/a1';
+    await expect(gate().assertAttachment(res, { name: 'deal.pdf', attachmentType: 'file' }, objectStreamPdf(BLOCKED))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
+    await expect(gate().assertAttachment(res, { name: 'deal.pdf', attachmentType: 'file' }, compressedXmpPdf(BLOCKED))).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
+    const lzw = pdfWithStreams([{ dict: '/Type /ObjStm /Filter /LZWDecode', data: Buffer.from([0x80, 0x0b, 0x60]) }]);
+    await expect(gate().assertAttachment(res, { name: 'deal.pdf', attachmentType: 'file' }, lzw)).rejects.toBeInstanceOf(SensitivityLabelBlockedError);
+    await expect(gate().assertAttachment(res, { name: 'ok.pdf', attachmentType: 'file' }, objectStreamPdf(ALLOWED))).resolves.toBeUndefined();
+    await expect(gate().assertAttachment(res, { name: 'plain.pdf', attachmentType: 'file' }, compressedUnlabelledPdf())).resolves.toBeUndefined();
+    expect(auditRows().map((r) => r.reason)).toEqual([
+      `sensitivity label ${BLOCKED} blocked`,
+      `sensitivity label ${BLOCKED} blocked`,
+      expect.stringContaining('sensitivity label unreadable: '),
+    ]);
   });
 });

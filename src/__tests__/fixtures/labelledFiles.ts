@@ -2,7 +2,7 @@
  * Byte fixtures for the sensitivity label tests: minimal Open XML packages,
  * PDFs and MIME carrying (or hiding) a Purview label.
  */
-import { deflateRawSync } from 'node:zlib';
+import { deflateRawSync, deflateSync } from 'node:zlib';
 
 /** A zip with the given entries, deflated. CRCs are zero; the reader under test doesn't check them. */
 export function zip(entries: Record<string, string>): Buffer {
@@ -85,6 +85,51 @@ export function labelledPdf(labelId: string): Buffer {
 
 export function encryptedPdf(): Buffer {
   return Buffer.from('%PDF-1.7\n1 0 obj << >> endobj\ntrailer << /Root 2 0 R /Encrypt 3 0 R >>\n%%EOF', 'latin1');
+}
+
+/**
+ * A PDF whose objects are `streams`, each a stream dictionary body (without the
+ * `<<` `>>` and `/Length`) and its already-encoded data. `/Length` is written
+ * from the data unless `lengthless` is set.
+ */
+export function pdfWithStreams(streams: Array<{ dict: string; data: Buffer }>, opts: { lengthless?: boolean; trailer?: string } = {}): Buffer {
+  const parts: Buffer[] = [Buffer.from('%PDF-1.7\n%\xe2\xe3\xcf\xd3\n', 'latin1')];
+  streams.forEach((s, i) => {
+    const length = opts.lengthless ? '' : ` /Length ${s.data.length}`;
+    parts.push(Buffer.from(`${i + 1} 0 obj\n<< ${s.dict}${length} >>\nstream\r\n`, 'latin1'), s.data, Buffer.from('\r\nendstream\nendobj\n', 'latin1'));
+  });
+  parts.push(Buffer.from(`trailer\n<< /Root ${streams.length + 1} 0 R ${opts.trailer ?? ''}>>\n%%EOF\n`, 'latin1'));
+  return Buffer.concat(parts);
+}
+
+function xmp(labelId: string): string {
+  return '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description rdf:about="" ' +
+    `xmlns:pdfx="http://ns.adobe.com/pdfx/1.3/"><pdfx:MSIP_Label_${labelId}_Enabled>true</pdfx:MSIP_Label_${labelId}_Enabled>` +
+    '</rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>';
+}
+
+/** A PDF whose XMP metadata stream, carrying the label, is Flate-compressed. */
+export function compressedXmpPdf(labelId: string): Buffer {
+  return pdfWithStreams([{ dict: '/Type /Metadata /Subtype /XML /Filter /FlateDecode', data: deflateSync(Buffer.from(xmp(labelId), 'latin1')) }]);
+}
+
+/**
+ * A PDF 1.5 file whose information dictionary, carrying the label, is object 2
+ * inside a compressed object stream, as Office's PDF export and most PDF
+ * libraries write it.
+ */
+export function objectStreamPdf(labelId: string): Buffer {
+  const info = `<< /Producer (Microsoft Word) /MSIP_Label_${labelId}_Enabled (true) /MSIP_Label_${labelId}_Method (Standard) >>`;
+  const body = Buffer.from(`2 0 ${info}`, 'latin1');
+  return pdfWithStreams(
+    [{ dict: '/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode', data: deflateSync(body) }],
+    { trailer: '/Info 2 0 R ' },
+  );
+}
+
+/** A PDF with an ordinary compressed page content stream and no label anywhere. */
+export function compressedUnlabelledPdf(): Buffer {
+  return pdfWithStreams([{ dict: '/Filter /FlateDecode', data: deflateSync(Buffer.from('BT /F1 12 Tf 72 712 Td (Hello) Tj ET', 'latin1')) }]);
 }
 
 export function msipLabelsHeader(labelId: string): string {
