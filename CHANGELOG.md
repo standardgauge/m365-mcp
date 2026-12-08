@@ -50,6 +50,22 @@ forward on its image alone.
 
 ### Security
 
+- Sensitivity label blocking no longer decides by file extension alone. A
+  labelled document renamed to an extension that carries no label (for example
+  `move_onedrive_item` with `newName: "report.zip"`), or attached to mail as
+  `.bin` or with no extension, was returned without a label check. Graph is now
+  asked for every drive file's label, and bytes in hand are judged by their
+  content (compound file, Open XML package, PDF) whatever the name, on MCP and
+  REST, in reads, listings, attachments and drive files attached to mail. It
+  costs one more Graph call per file that isn't an Office or PDF type, and an
+  attachment list now fetches every file attachment. In a listing or search
+  hit, a file Graph can't label is judged by its content, read up to a 32 MiB
+  inspection bound (or `MAX_READ_FILE_BYTES` when lower), and a file that can't
+  be addressed is dropped whatever its name. An attachment list reads each
+  attachment's raw bytes within the same bound, refusing one listed over it
+  before fetching it. A PDF is recognised by `%PDF` anywhere in its first
+  kilobyte, as PDF readers do, so a preamble ahead of the header doesn't hide
+  its label.
 - Cleared the open npm advisories: `cross-spawn` 7.1.2, `hono` 4.13.23,
   `@hono/node-server` 2.1.11 and `fast-xml-parser` 5.12.1 in the lockfile, and
   overrides that lift `glob` to 14.0.7, `minimatch` to 11.0.10 and

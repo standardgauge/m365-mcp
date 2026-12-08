@@ -65,8 +65,9 @@ export const GRAPH_LABEL_EXTENSIONS: ReadonlySet<string> = new Set([
  * File types that can carry a sensitivity label: everything Graph labels
  * (GRAPH_LABEL_EXTENSIONS), and the Office and Visio types whose bytes carry a
  * label Office wrote. Every one of these is checked through Graph, and one whose
- * label can't be read is refused. Any other file type is not checked, because
- * nothing in Microsoft 365 reports a label for it.
+ * label can't be read is refused. A file of any other type is still checked,
+ * by what Graph reports and by its bytes (sniffEmbeddedFileLabels), because a
+ * name is only a name: renaming a labelled file must not hide its label.
  */
 export function isLabelCapableFile(name: string | undefined | null): boolean {
   const ext = fileExtension(name);
@@ -618,8 +619,20 @@ function everyStreamKeywordAccounted(text: string, file: PdfFile): boolean {
   return true;
 }
 
+/**
+ * How far into a file a PDF header may sit. PDF readers accept junk ahead of
+ * `%PDF` in the first kilobyte, so the parser does, and so does the format
+ * sniffer: a preamble must not make a labelled PDF read as plain bytes.
+ */
+export const PDF_HEADER_WINDOW = 1024;
+
+/** True when `%PDF` opens within the first PDF_HEADER_WINDOW bytes, the one rule the parser and the sniffer share. */
+function hasPdfHeader(bytes: Buffer): boolean {
+  return bytes.subarray(0, PDF_HEADER_WINDOW).indexOf('%PDF', 0, 'latin1') !== -1;
+}
+
 function pdfLabels(bytes: Buffer): EmbeddedLabelResult {
-  if (bytes.subarray(0, 1024).indexOf('%PDF') === -1) return { kind: 'unreadable', reason: 'not a readable PDF' };
+  if (!hasPdfHeader(bytes)) return { kind: 'unreadable', reason: 'not a readable PDF' };
   const text = bytes.toString('latin1');
   const named = decodePdfNames(text);
   const clearLabels = labelsFromPdfText(named);
@@ -788,15 +801,54 @@ function legacyOfficeLabels(bytes: Buffer): EmbeddedLabelResult {
   return { kind: 'labels', labels: unique(labels) };
 }
 
+/** True when a zip's directory names an Open XML package part list, the mark of an Office file. */
+function isOpenXmlPackage(bytes: Buffer): boolean {
+  try {
+    return zipEntries(bytes).some((e) => e.name.toLowerCase() === '[content_types].xml');
+  } catch {
+    return false;
+  }
+}
+
 /**
- * The labels a file carries in its own bytes, judged by its name's extension.
- * Types that can't carry a label are `not-applicable`.
+ * The labels in bytes whose name says nothing, judged by what they are: a
+ * compound file (legacy Office, or an encrypted Open XML file), an Open XML
+ * package, or a PDF. A labelled document renamed to `.zip` or `.bin`, or saved
+ * with no extension, keeps its label in its bytes, and is read here. Bytes of
+ * any other kind are `not-applicable`. A plain zip archive is not an Office
+ * package and isn't judged, so an ordinary archive is not refused for having no
+ * label.
+ */
+export function sniffEmbeddedFileLabels(bytes: Buffer): EmbeddedLabelResult {
+  if (bytes.subarray(0, 8).equals(OLE_MAGIC)) return legacyOfficeLabels(bytes);
+  if (bytes.length >= 4 && bytes.readUInt32LE(0) === ZIP_LOCAL && isOpenXmlPackage(bytes)) return ooxmlLabels(bytes);
+  if (hasPdfHeader(bytes)) return pdfLabels(bytes);
+  return { kind: 'not-applicable' };
+}
+
+/**
+ * True when the first bytes of a file open one of the formats that can carry a
+ * label (a compound file, a zip, a PDF), whatever the file is called. The first
+ * PDF_HEADER_WINDOW bytes are enough to decide, because a PDF header may sit
+ * anywhere in them. A plain zip archive answers true here; only its full bytes
+ * tell it apart from an Office package.
+ */
+export function startsLikeLabelCapableFormat(head: Buffer): boolean {
+  if (head.subarray(0, 8).equals(OLE_MAGIC)) return true;
+  if (head.length >= 4 && head.readUInt32LE(0) === ZIP_LOCAL) return true;
+  return hasPdfHeader(head);
+}
+
+/**
+ * The labels a file carries in its own bytes. A label-capable name decides the
+ * format; any other name (or none) is judged by what the bytes are, so renaming
+ * a labelled file doesn't hide its label.
  */
 export function readEmbeddedFileLabels(name: string | undefined | null, bytes: Buffer): EmbeddedLabelResult {
   const ext = fileExtension(name);
   if (OOXML_EXTENSIONS.has(ext)) return ooxmlLabels(bytes);
   if (ext === 'pdf') return pdfLabels(bytes);
-  if (ext === 'mp4' || !isLabelCapableFile(name)) return { kind: 'not-applicable' };
+  if (ext === 'mp4' || !isLabelCapableFile(name)) return sniffEmbeddedFileLabels(bytes);
   // A legacy Office type, or one Graph labels that this reader has no format
   // for (.ppsxm): judged by what the bytes are.
   if (bytes.subarray(0, 8).equals(OLE_MAGIC)) return legacyOfficeLabels(bytes);
