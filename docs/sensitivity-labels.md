@@ -254,64 +254,67 @@ The Graph permission is already granted: `extractSensitivityLabels` needs
 This is what decides whether an encrypting label protects content from an agent
 even when the label is not on the blocked list.
 
-Each item below says which part Microsoft documents, in
-[sensitivity labels in SharePoint and OneDrive](https://learn.microsoft.com/purview/sensitivity-labels-sharepoint-onedrive-files),
-and which part is inferred or unknown:
+Each item below quotes what a cited page says and marks everything beyond it as
+unverified. The Microsoft page cited throughout is
+[sensitivity labels in SharePoint and OneDrive](https://learn.microsoft.com/purview/sensitivity-labels-sharepoint-onedrive-files).
+No page cited here describes what Graph returns for label-encrypted content, so every statement
+about Graph's behaviour is unverified until the live-tenant test below is run.
 
-- **Download (`driveItem/content`).** "When users download or access these
-  files from SharePoint or OneDrive, the sensitivity label and any encryption
-  settings from the label are enforced and remain with the file." Graph's own
-  download page says nothing about encryption, so that the server receives the
-  encrypted package is inferred from this, not documented for Graph: for Office
-  files an OLE compound file rather than readable XML. The server holds no
-  Rights Management client and returns it as base64 like any binary file. The
-  label check refuses it when its label is blocked or can't be read.
-- **Search.** With label support on, "SharePoint and OneDrive [are] able to
-  process the contents of Office files and optionally, PDF documents that have
-  been encrypted by using a sensitivity label", and search covers them.
-  Microsoft does not document what a Graph search result's summary contains
-  for such a file: decrypted text, nothing, or something else. That the
-  summary may carry plaintext from a file whose download is ciphertext is
-  inferred from the indexing, not documented, and is unverified until the
-  live-tenant test below is run. Because it can't be ruled out, search hits
-  are checked, and so is the REST search route, which returns the summary. For
-  the same reason, don't count on an encrypting label that is **not** blocked
-  to keep a file's text out of a search summary. Files encrypted with Double Key Encryption, a
-  hold-your-own-key topology, or an expiring access setting aren't processed
-  and aren't returned in search at all.
-- **Converted downloads (`?format=pdf`), previews and thumbnails.** Microsoft
-  documents nothing about how these treat an encrypted source. Community
-  reports say a converted label-only file comes back without its label. The
-  server never requests any of them, so nothing reaches an agent this way.
-- **Mail protected by an encrypting label.** Microsoft documents nothing about
-  what Graph returns as the body of a Rights Management message. Community
-  reports describe a placeholder body. The label check reads `msip_labels` on
-  the item, so a blocked label is refused whatever Graph would return for the
-  body, and an encrypted message whose label can't be read is refused. An
-  encrypted message whose label is readable and not blocked is returned as
-  Graph gives it.
+- **Download (`driveItem/content`).** Microsoft's page says: "When users
+  download or access these files from SharePoint or OneDrive, the sensitivity
+  label and any encryption settings from the label are enforced and remain with
+  the file."
+  [Graph's download page](https://learn.microsoft.com/graph/api/driveitem-get-content)
+  does not mention encryption or labels. So whether the server receives the encrypted package (for Office
+  files an OLE compound file rather than readable XML) is unverified. The
+  server holds no Rights Management client and returns whatever bytes Graph
+  gives it as base64, like any binary file. The label check refuses the file
+  when its label is blocked or can't be read.
+- **Search.** Microsoft's page says enabling label support results in
+  "SharePoint and OneDrive being able to process the contents of Office files
+  and optionally, PDF documents that have been encrypted by using a sensitivity
+  label", and lists search as supported for those files. It does not say what a
+  Graph search result's summary contains for such a file: decrypted text,
+  nothing, or something else. Whether a summary can carry text from an
+  encrypted file is unverified. Because it can't be ruled out, search hits are
+  checked, and so is the REST search route, which returns the summary. For the
+  same reason, don't count on an encrypting label that is **not** blocked to
+  keep a file's text out of a search summary. The same page says SharePoint and
+  OneDrive can't process files encrypted with Double Key Encryption, with an
+  on-premises key ("hold your own key"), or by a label whose user access
+  expires, and that search won't work for the first two.
+- **Converted downloads (`?format=pdf`), previews and thumbnails.** No cited
+  page says how these treat an encrypted or labelled source;
+  [Graph's convert page](https://learn.microsoft.com/graph/api/driveitem-get-content-format)
+  does not mention encryption or labels. Their behaviour is unverified. The server never requests any of them, so
+  nothing reaches an agent this way.
+- **Mail protected by an encrypting label.** No cited page says what Graph
+  returns as the body of a Rights Management message, so that is unverified.
+  The label check reads `msip_labels` on the item, so a blocked label is
+  refused whatever Graph would return for the body, and an encrypted message
+  whose label can't be read is refused. An encrypted message whose label is
+  readable and not blocked is returned as Graph gives it.
 
-Encryption is not a substitute for blocking. Exchange and SharePoint decrypt
-protected content for their own search, eDiscovery and Office for the web, and
-Anthropic's guidance for its own connector is the same: "Don't rely on the
-encryption alone to keep the content from Claude." Block every encrypting label
-that should stay away from agents.
+Encryption is not a substitute for blocking. Microsoft's page says that once
+label support is on, SharePoint and OneDrive process encrypted files for
+co-authoring, eDiscovery, data loss prevention, search and Office for the web.
+Anthropic's guidance for its own connector is the same
+([Anthropic's article](https://support.claude.com/en/articles/18549037)):
+"Don't rely on the encryption alone to keep the content from Claude." Block
+every encrypting label that should stay away from agents.
 
-**Not yet confirmed against a live tenant.** None of the three behaviours above
-is documented for Graph. What Graph's download returns is inferred from
-SharePoint's documentation, what a search summary carries is inferred from the
-indexing and unverified, and what a Rights Management message body looks like
-rests on community reports only. To
-confirm on an instance, label a test file and a test message with an encrypting
-label that is not blocked, then call `read_onedrive_file` (expect base64 of an
-OLE file, beginning `0M8R4KGx`), `search_sharepoint` and the REST search route
-on a phrase from the file (look at whether `summary` carries the phrase), and
-`read_message` (look at whether `body` is readable). Then block the label and
-check that all three are refused and audited. Also call `read_onedrive_file`
-on an unlabelled legacy `.doc` or `.xls` with a label blocked: if
-`extractSensitivityLabels` errors for legacy formats rather than returning an
-empty list, fail-closed refuses every legacy Office file while a label is
-blocked, and that belongs in this doc. Record what you find here.
+**Not yet confirmed against a live tenant.** None of the four behaviours above
+is documented for Graph. To confirm on an instance, label a test file and a
+test message with an encrypting label that is not blocked, then call
+`read_onedrive_file` (expect base64 of an OLE file, beginning `0M8R4KGx`),
+`search_sharepoint` and the REST search route on a phrase from the file (look
+at whether `summary` carries the phrase), and `read_message` (look at whether
+`body` is readable). Then block the label and check that all three are refused
+and audited. Also call `read_onedrive_file` on an unlabelled legacy `.doc` or
+`.xls` with a label blocked: if `extractSensitivityLabels` errors for legacy
+formats rather than returning an empty list, fail-closed refuses every legacy
+Office file while a label is blocked, and that belongs in this doc. Record what
+you find here.
 
 ## What it does not cover
 
