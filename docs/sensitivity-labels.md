@@ -241,8 +241,10 @@ The label check is only as good as what Microsoft 365 reports.
 - **Files labelled before label support was enabled** aren't recognised by
   SharePoint until they are downloaded and uploaded again, or edited. The server
   also reads the label inside the file, which covers an unencrypted file in that
-  state. An encrypted one comes back as an encrypted package with no label Graph
-  reports, and is refused.
+  state. For an encrypted one Graph reports no label, and what its download
+  returns is unverified (see the next section). If the bytes are the encrypted
+  package, the label inside can't be read and the file is refused; if they come
+  back decrypted, the label inside them is read and judged like any other.
 - **New labels replicate** to SharePoint over about an hour. A file labelled
   before that may not report its label yet, and the same in-file check applies.
 
@@ -306,7 +308,9 @@ every encrypting label that should stay away from agents.
 **Not yet confirmed against a live tenant.** None of the four behaviours above
 is documented for Graph. To confirm on an instance, label a test file and a
 test message with an encrypting label that is not blocked, then call
-`read_onedrive_file` (expect base64 of an OLE file, beginning `0M8R4KGx`),
+`read_onedrive_file` (record what the bytes are: base64 beginning `0M8R4KGx`
+is an OLE compound file, which for an Office file means the encrypted package,
+and readable Open XML would mean Graph decrypted it),
 `search_sharepoint` and the REST search route on a phrase from the file (look
 at whether `summary` carries the phrase), and `read_message` (look at whether
 `body` is readable). Then block the label and check that all three are refused
