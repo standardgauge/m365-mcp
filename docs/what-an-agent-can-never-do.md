@@ -82,7 +82,9 @@ These are gaps, stated so nobody reads them as covered.
 - **Sensitivity labels are not checked everywhere.** Item 9 covers content
   reads, previews, search hits, attachments, reply drafts, and the file, event
   and attachment listings. Writes, moves and deletes of labelled items are not
-  refused, and OneNote, Planner, Teams, contacts and SharePoint list items carry
+  refused (moving a blocked event is the one exception), `get_schedule`,
+  `move_message` and `update_event` return subjects unchecked (tracked
+  separately), and OneNote, Planner, Teams, contacts and SharePoint list items carry
   no label check. Only Office files (Open XML and legacy binary) and PDF are
   checked. The check also depends on the
   tenant having sensitivity labels for SharePoint and OneDrive turned on. Nothing

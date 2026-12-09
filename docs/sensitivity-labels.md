@@ -5,10 +5,21 @@ must never return to an agent. A file, message or calendar event carrying one of
 those labels is refused before its content leaves the server, and the refusal
 is audited with the label id.
 
-This is the same control as "Blocked sensitivity labels" in Claude's own
-Microsoft 365 connector (Organization settings > Data and privacy). That setting
-runs inside Anthropic's connector and does nothing for a custom MCP server like
-this one, so a tenant that relies on it has to set the list here as well.
+It has the same goal as "Blocked sensitivity labels" in Claude's own Microsoft
+365 connector (Organization settings > Data and privacy), but it is not the
+same control. That setting runs inside Anthropic's connector and does nothing
+for a custom MCP server like this one, so a tenant that relies on it has to set
+the list here as well. The two differ on reads as well as writes
+([Anthropic's article](https://support.claude.com/en/articles/18549037)):
+
+| | Anthropic's connector | This server |
+|---|---|---|
+| Folder listings | Lists a blocked file by name, size, modified time and link | Drops a blocked file from the listing, name and all |
+| Calendar events | Not checked; a blocked invitation can be read as an event | Checked through `msip_labels` |
+| OneNote, Loop and Whiteboard | Refused whenever the list has any label, whatever their own label | Not checked |
+| Renaming, moving, copying and deleting a blocked file; replying to, forwarding, moving or changing a blocked email | Refused | Not refused; this server gates reads, previews and reply drafts only |
+
+See [What it does not cover](#what-it-does-not-cover).
 
 It is a label check, not content inspection. Nothing here looks inside a file or
 message for regulated data. See [What it does not cover](#what-it-does-not-cover).
@@ -206,13 +217,34 @@ The label check is only as good as what Microsoft 365 reports.
   process encrypted files and may report no label for them.
 - **PDF support** (`Set-SPOTenant -EnableSensitivityLabelforPDF $true`) for
   SharePoint to report labels on PDFs.
-- **Co-authoring for files encrypted with sensitivity labels**, which Anthropic's
-  connector also lists as a prerequisite for label detection.
+- **Co-authoring for files encrypted with sensitivity labels.** Anthropic lists
+  it for its own connector, with PDF support, as a setting without which
+  "SharePoint may report no label for a file"
+  ([Anthropic's article](https://support.claude.com/en/articles/18549037)).
+  Microsoft's documentation describes co-authoring as changing where Office
+  writes label metadata, and turning it on also turns on label support for
+  SharePoint and OneDrive; it does not describe co-authoring as needed for
+  SharePoint to report a label
+  ([co-authoring](https://learn.microsoft.com/purview/sensitivity-labels-coauthoring)).
+  Microsoft doesn't document it as required for this server's label reporting
+  either. It is a tenant-wide change: newly and previously labelled files get
+  their label metadata in the new location, and Microsoft warns not to turn it
+  on while any app, service, script or tool in the tenant still reads the old
+  one, or a labelled document can appear unlabelled to it
+  ([metadata changes](https://learn.microsoft.com/purview/sensitivity-labels-coauthoring#metadata-changes-for-sensitivity-labels)).
+  This server reads both locations, which says nothing about the tenant's other
+  label consumers. Turn it on only after inventorying those and confirming each
+  one reads the new location; it is not a prerequisite for this server.
+- **Email in each blocked label's scope** (Purview), so Outlook can apply the
+  label to mail and stamp `msip_labels`. On a Multi-Geo tenant, label support is
+  turned on in each geo location.
 - **Files labelled before label support was enabled** aren't recognised by
   SharePoint until they are downloaded and uploaded again, or edited. The server
   also reads the label inside the file, which covers an unencrypted file in that
-  state. An encrypted one comes back as an encrypted package with no label Graph
-  reports, and is refused.
+  state. For an encrypted one Graph reports no label, and what its download
+  returns is unverified (see the next section). If the bytes are the encrypted
+  package, the label inside can't be read and the file is refused; if they come
+  back decrypted, the label inside them is read and judged like any other.
 - **New labels replicate** to SharePoint over about an hour. A file labelled
   before that may not report its label yet, and the same in-file check applies.
 
@@ -224,45 +256,69 @@ The Graph permission is already granted: `extractSensitivityLabels` needs
 This is what decides whether an encrypting label protects content from an agent
 even when the label is not on the blocked list.
 
-From Microsoft's documentation for
-[sensitivity labels in SharePoint and OneDrive](https://learn.microsoft.com/purview/sensitivity-labels-sharepoint-onedrive-files):
+Each item below quotes what a cited page says and marks everything beyond it as
+unverified. The Microsoft page cited throughout is
+[sensitivity labels in SharePoint and OneDrive](https://learn.microsoft.com/purview/sensitivity-labels-sharepoint-onedrive-files).
+No page cited here describes what Graph returns for label-encrypted content, so every statement
+about Graph's behaviour is unverified until the live-tenant test below is run.
 
-- **Download (`driveItem/content`).** "When users download or access these
-  files from SharePoint or OneDrive, the sensitivity label and any encryption
-  settings from the label are enforced and remain with the file." A delegated
-  download is a download, so `read_file` and `read_onedrive_file` get the
-  encrypted package: for Office files an OLE compound file rather than readable
-  XML. Text extraction would get nothing out of it. The server returns it as
-  base64 like any binary file, and the label check refuses it when its label is
-  blocked or can't be read.
-- **Search.** With label support on, "SharePoint and OneDrive [are] able to
-  process the contents of Office files and optionally, PDF documents that have
-  been encrypted by using a sensitivity label", and search covers them. So a
-  search result's summary can carry plaintext from a file whose download is
-  ciphertext. This is why search hits are checked, and why the REST search route,
-  which returns the summary, is covered. Files encrypted with Double Key
-  Encryption, a hold-your-own-key topology, or an expiring access setting aren't
-  processed and aren't returned in search at all.
-- **Converted downloads (`?format=pdf`).** Reported to come back without the
-  label. The server never requests a converted download, so nothing reaches an
-  agent this way.
-- **Mail protected by an encrypting label.** Exchange stores it as a Rights
-  Management message. The label check reads `msip_labels` on the item, so a
-  blocked label is refused whatever Graph would return for the body, and an
-  encrypted message whose label can't be read is refused.
+- **Download (`driveItem/content`).** Microsoft's page says: "When users
+  download or access these files from SharePoint or OneDrive, the sensitivity
+  label and any encryption settings from the label are enforced and remain with
+  the file."
+  [Graph's download page](https://learn.microsoft.com/graph/api/driveitem-get-content)
+  does not mention encryption or labels. So whether the server receives the encrypted package (for Office
+  files an OLE compound file rather than readable XML) is unverified. The
+  server holds no Rights Management client and returns whatever bytes Graph
+  gives it as base64, like any binary file. The label check refuses the file
+  when its label is blocked or can't be read.
+- **Search.** Microsoft's page says enabling label support results in
+  "SharePoint and OneDrive being able to process the contents of Office files
+  and optionally, PDF documents that have been encrypted by using a sensitivity
+  label", and lists search as supported for those files. It does not say what a
+  Graph search result's summary contains for such a file: decrypted text,
+  nothing, or something else. Whether a summary can carry text from an
+  encrypted file is unverified. Because it can't be ruled out, search hits are
+  checked, and so is the REST search route, which returns the summary. For the
+  same reason, don't count on an encrypting label that is **not** blocked to
+  keep a file's text out of a search summary. The same page says SharePoint and
+  OneDrive can't process files encrypted with Double Key Encryption, with an
+  on-premises key ("hold your own key"), or by a label whose user access
+  expires, and that search won't work for the first two.
+- **Converted downloads (`?format=pdf`), previews and thumbnails.** No cited
+  page says how these treat an encrypted or labelled source;
+  [Graph's convert page](https://learn.microsoft.com/graph/api/driveitem-get-content-format)
+  does not mention encryption or labels. Their behaviour is unverified. The server never requests any of them, so
+  nothing reaches an agent this way.
+- **Mail protected by an encrypting label.** No cited page says what Graph
+  returns as the body of a Rights Management message, so that is unverified.
+  The label check reads `msip_labels` on the item, so a blocked label is
+  refused whatever Graph would return for the body, and an encrypted message
+  whose label can't be read is refused. An encrypted message whose label is
+  readable and not blocked is returned as Graph gives it.
 
-**Not yet confirmed against a live tenant.** The download, search-summary and
-mail behaviour above comes from Microsoft's documentation, not from a test. To
-confirm on an instance, label a test file and a test message with an encrypting
-label that is not blocked, then call `read_onedrive_file` (expect base64 of an
-OLE file, beginning `0M8R4KGx`), `search_sharepoint` and the REST search route
-on a phrase from the file (look at whether `summary` carries the phrase), and
-`read_message` (look at whether `body` is readable). Then block the label and
-check that all three are refused and audited. Also call `read_onedrive_file`
-on an unlabelled legacy `.doc` or `.xls` with a label blocked: if
-`extractSensitivityLabels` errors for legacy formats rather than returning an
-empty list, fail-closed refuses every legacy Office file while a label is
-blocked, and that belongs in this doc. Record what you find here.
+Encryption is not a substitute for blocking. Microsoft's page says that once
+label support is on, SharePoint and OneDrive process encrypted files for
+co-authoring, eDiscovery, data loss prevention, search and Office for the web.
+Anthropic's guidance for its own connector is the same
+([Anthropic's article](https://support.claude.com/en/articles/18549037)):
+"Don't rely on the encryption alone to keep the content from Claude." Block
+every encrypting label that should stay away from agents.
+
+**Not yet confirmed against a live tenant.** None of the four behaviours above
+is documented for Graph. To confirm on an instance, label a test file and a
+test message with an encrypting label that is not blocked, then call
+`read_onedrive_file` (record what the bytes are: base64 beginning `0M8R4KGx`
+is an OLE compound file, which for an Office file means the encrypted package,
+and readable Open XML would mean Graph decrypted it),
+`search_sharepoint` and the REST search route on a phrase from the file (look
+at whether `summary` carries the phrase), and `read_message` (look at whether
+`body` is readable). Then block the label and check that all three are refused
+and audited. Also call `read_onedrive_file` on an unlabelled legacy `.doc` or
+`.xls` with a label blocked: if `extractSensitivityLabels` errors for legacy
+formats rather than returning an empty list, fail-closed refuses every legacy
+Office file while a label is blocked, and that belongs in this doc. Record what
+you find here.
 
 ## What it does not cover
 
@@ -275,6 +331,9 @@ blocked, and that belongs in this doc. Record what you find here.
   for that. The exception is `move_event`: it moves an event by copying it, and
   the copy would come out unlabelled, so a blocked event is refused rather than
   laundered into one `get_event` would return.
+- **Subjects outside listings.** `get_schedule` returns the subject of each busy
+  block, and `move_message` and `update_event` return the item's subject, with
+  no label check (tracked separately).
 - **OneNote, Planner, Teams and contacts.** No label is read on these.
 - **SharePoint list items** (`list_sharepoint_list_items`) are returned as fields,
   and lists carry no file label.
