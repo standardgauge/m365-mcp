@@ -9,6 +9,13 @@ import { assertOpaqueId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
 import { withSecurity } from '../../services/securityHeaders.js';
 import { getMailboxAddresses, validateFromAddress, toGraphFrom, FromAddressError } from '../../services/mailFrom.js';
+import {
+  parseAttachments,
+  assertInlineAttachmentsHaveHtmlBody,
+  addAttachmentsToDraft,
+  type MailAttachmentRequest,
+} from '../../services/mailAttachments.js';
+import { resolveAttachments, AttachmentSourceError } from '../../services/driveAttachments.js';
 
 interface UpdateMessageRequest {
   subject?: string;
@@ -19,6 +26,8 @@ interface UpdateMessageRequest {
   bcc?: string[];
   /** Replacement From — one of the mailbox's proxy addresses. */
   from?: string;
+  /** Attachments to add alongside the draft's existing ones; same shapes as on createDraft. */
+  attachments?: unknown[];
 }
 
 async function updateMessageHandler(
@@ -45,8 +54,18 @@ async function updateMessageHandler(
   if (reqBody.cc !== undefined) requestedDraftFields.push('cc');
   if (reqBody.bcc !== undefined) requestedDraftFields.push('bcc');
   if (reqBody.from !== undefined) requestedDraftFields.push('from');
+  if (reqBody.attachments !== undefined) requestedDraftFields.push('attachments');
   if (requestedDraftFields.length === 0) {
-    return { status: 400, jsonBody: { error: 'at least one of subject, body, to, cc, bcc, from must be provided' } };
+    return { status: 400, jsonBody: { error: 'at least one of subject, body, to, cc, bcc, from, attachments must be provided' } };
+  }
+
+  let attachmentRequests: MailAttachmentRequest[];
+  try {
+    attachmentRequests = parseAttachments(reqBody.attachments);
+    // Without a body in this call the draft keeps its own, whose type is not known here.
+    if (reqBody.body !== undefined) assertInlineAttachmentsHaveHtmlBody(attachmentRequests, reqBody.bodyType);
+  } catch (err) {
+    return { status: 400, jsonBody: { error: (err as Error).message } };
   }
 
   const mailboxId = request.query.get('mailboxId');
@@ -112,7 +131,26 @@ async function updateMessageHandler(
     }
   }
 
-  const result = await graph.api(apiPath).patch(patch);
+  // Fetch drive-item attachments before writing anything, so a refused or missing file
+  // leaves the draft untouched rather than half-updated.
+  let attachments;
+  try {
+    attachments = await resolveAttachments(graph, attachmentRequests, {
+      session: auth.session,
+      userId,
+      tenantId: await getTenantId(userId),
+      operation: 'mail.update',
+      source: 'http',
+    });
+  } catch (err) {
+    if (err instanceof AttachmentSourceError) return { status: err.status, jsonBody: { error: err.message } };
+    throw err;
+  }
+
+  const result = Object.keys(patch).length > 0
+    ? await graph.api(apiPath).patch(patch)
+    : await graph.api(apiPath).select('id,subject,webLink,lastModifiedDateTime').get();
+  await addAttachmentsToDraft(graph, mailboxBase, messageId, attachments);
 
   return {
     status: 200,
@@ -121,6 +159,7 @@ async function updateMessageHandler(
       subject: result.subject,
       webLink: result.webLink,
       lastModifiedDateTime: result.lastModifiedDateTime,
+      ...(attachments.length ? { attachmentsAdded: attachments.length } : {}),
       status: 'updated',
     },
   };

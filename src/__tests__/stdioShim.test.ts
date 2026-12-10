@@ -159,7 +159,7 @@ describe('rewriteToolCall', () => {
     jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args },
   });
 
-  it.each(['create_draft', 'send_mail'])('%s: replaces attachments[].path with base64 content', (tool) => {
+  it.each(['create_draft', 'send_mail', 'update_message'])('%s: replaces attachments[].path with base64 content', (tool) => {
     const data = crypto.randomBytes(2048);
     write('Downloads/Q3 Plan.pdf', data);
     const out = shim.rewriteToolCall(call(tool, {
@@ -175,6 +175,17 @@ describe('rewriteToolCall', () => {
     expect(fromDisk.name).toBe('Q3 Plan.pdf');
     expect(fromDisk.contentType).toBe('application/pdf');
     expect(sha256(Buffer.from(fromDisk.content, 'base64'))).toBe(sha256(data));
+  });
+
+  it('keeps contentId and isInline on a file read from disk, so a local logo can go inline', () => {
+    write('Documents/logo.png', 'png');
+    const out = shim.rewriteToolCall(call('update_message', {
+      messageId: 'm1',
+      attachments: [{ path: '~/Documents/logo.png', contentId: 'logo', isInline: true }],
+    }), opts);
+    const [logo] = out.params.arguments.attachments;
+    expect(logo).toMatchObject({ name: 'logo.png', contentId: 'logo', isInline: true });
+    expect(logo).not.toHaveProperty('path');
   });
 
   it('keeps a caller-supplied name and contentType', () => {

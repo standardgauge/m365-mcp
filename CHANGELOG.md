@@ -47,6 +47,18 @@ forward on its image alone.
   label id. `move_event` refuses a blocked event, because its copy would
   carry no label. Off until a label is listed, and then it costs one Graph call per
   checked item ([docs/sensitivity-labels.md](docs/sensitivity-labels.md)).
+- Mail attachments take `contentId` and `isInline`, so an image can be
+  embedded in an HTML body as `<img src="cid:...">` instead of arriving as an
+  attachment and a broken image. That is how a signature logo travels, since
+  Graph neither adds nor exposes the user's Outlook signature. It works on
+  `create_draft`, `send_mail` and the matching REST routes, from any attachment
+  source. An inline image on a text body is refused with the `bodyType` to set
+  ([docs/mail-signatures.md](docs/mail-signatures.md)).
+- `update_message` and `PATCH /api/mail/messages/{id}` take `attachments`,
+  added alongside the draft's existing ones. With no body in the call the
+  draft's body is untouched, so a logo can be added to a draft from
+  `reply_to_message` or `forward_message`. The stdio shim (1.2.0) resolves
+  local `path` attachments on `update_message` too.
 
 ### Security
 

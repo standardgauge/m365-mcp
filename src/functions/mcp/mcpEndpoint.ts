@@ -52,8 +52,10 @@ import {
 } from '../../services/contactFields.js';
 import {
   parseAttachments,
+  assertInlineAttachmentsHaveHtmlBody,
   createDraftWithAttachments,
   sendMailWithAttachments,
+  addAttachmentsToDraft,
 } from '../../services/mailAttachments.js';
 import { resolveAttachments } from '../../services/driveAttachments.js';
 import { getMailboxAddresses, validateFromAddress, pickReplyFrom, toGraphFrom } from '../../services/mailFrom.js';
@@ -322,7 +324,7 @@ async function stripDeniedFolders(
 // ceiling so deep offsets are reached in the fewest round trips.
 const SHAREPOINT_PAGE_SIZE = 200;
 
-// Shared input schema for the `attachments` parameter on send_mail / create_draft.
+// Shared input schema for the `attachments` parameter on send_mail / create_draft / update_message.
 // Each item is { name, contentType, content } where content is the base64-encoded file bytes,
 // or a OneDrive / SharePoint item reference the server fetches itself. No `required`
 // list: which fields are required depends on the source, and parseAttachments enforces it.
@@ -337,7 +339,9 @@ const ATTACHMENTS_SCHEMA = {
     'reading the file and re-sending it as base64; name and contentType default to the file\'s own. ' +
     'Files under 3 MB attach inline; larger files (up to 150 MB) upload via a Graph upload session. ' +
     'Inline base64 inflates size ~33% and travels inside the request body, so keep inline content to a ' +
-    'few MB in practice.',
+    'few MB in practice. To embed an image in the body (a signature logo, for example), give it a contentId, ' +
+    'set bodyType to html and reference it as <img src="cid:{contentId}">; it then shows in the body rather ' +
+    'than as an attachment. The MCP never adds an Outlook signature itself.',
   items: {
     type: 'object',
     properties: {
@@ -348,6 +352,8 @@ const ATTACHMENTS_SCHEMA = {
       siteId: prop('string', 'SharePoint site ID of a file to attach; use with itemId.'),
       itemId: prop('string', 'SharePoint file item ID to attach (from list_folders or search_sharepoint); use with siteId.'),
       driveId: prop('string', 'SharePoint document library (drive) ID, when the file is not in the site\'s default library.'),
+      contentId: prop('string', 'Content-ID for an image embedded in an HTML body, referenced there as <img src="cid:{contentId}">. Bare id, no "cid:" or angle brackets. Setting it makes the attachment inline.'),
+      isInline: prop('boolean', 'Show the attachment in the body instead of the attachment list. Defaults to true when contentId is set; true requires a contentId.'),
     },
   },
 } as const;
@@ -1191,6 +1197,7 @@ const tools: ToolDef[] = [
       const tenantId = getTenantIdFromSession(session);
       if (await isPathDenied(tenantId, session.userId, 'mail', 'Drafts')) throw new ToolCallError('Access restricted by deny list — Drafts folder is blocked');
       const attachmentRequests = parseAttachments(args.attachments);
+      assertInlineAttachmentsHaveHtmlBody(attachmentRequests, args.bodyType);
       const token = await getValidAccessTokenForSession(session);
       const graph = createGraphClient(token);
       const from = await resolveExplicitFrom(graph, '/me', args.from);
@@ -1253,10 +1260,12 @@ const tools: ToolDef[] = [
   {
     name: 'update_message',
     description:
-      'Update an existing email draft in place (subject, body, or recipients) — prefer this over delete_message + create_draft when iterating on a draft, so the message ID stays stable and the user sees an in-place edit in Outlook rather than a new draft replacing the old one. Only works on drafts; on a sent message returns an error pointing to delete_message + create_draft.',
+      'Update an existing email draft in place (subject, body, recipients, or added attachments) — prefer this over delete_message + create_draft when iterating on a draft, so the message ID stays stable and the user sees an in-place edit in Outlook rather than a new draft replacing the old one. Only works on drafts; on a sent message returns an error pointing to delete_message + create_draft. ' +
+      'attachments are added alongside the ones the draft already has, so an inline image (a signature logo) can be ' +
+      'added to a draft from reply_to_message or forward_message without touching its body.',
     inputSchema: {
       type: 'object',
-      properties: { messageId: prop('string', 'Draft message ID'), subject: prop('string', 'New subject (optional)'), body: prop('string', 'New body (optional)'), bodyType: prop('string', 'text or html'), to: { type: 'array', items: { type: 'string' }, description: 'Replacement To recipients (optional)' }, cc: { type: 'array', items: { type: 'string' }, description: 'Replacement CC recipients (optional)' }, bcc: { type: 'array', items: { type: 'string' }, description: 'Replacement BCC recipients (optional)' }, mailboxId: prop('string', 'Mailbox (default: me)'), from: prop('string', "Replacement From (optional). Must be one of the mailbox's own proxy addresses; anything else is rejected.") },
+      properties: { messageId: prop('string', 'Draft message ID'), subject: prop('string', 'New subject (optional)'), body: prop('string', 'New body (optional)'), bodyType: prop('string', 'text or html'), to: { type: 'array', items: { type: 'string' }, description: 'Replacement To recipients (optional)' }, cc: { type: 'array', items: { type: 'string' }, description: 'Replacement CC recipients (optional)' }, bcc: { type: 'array', items: { type: 'string' }, description: 'Replacement BCC recipients (optional)' }, mailboxId: prop('string', 'Mailbox (default: me)'), from: prop('string', "Replacement From (optional). Must be one of the mailbox's own proxy addresses; anything else is rejected."), attachments: ATTACHMENTS_SCHEMA },
       required: ['messageId'],
     },
     handler: async (args, session) => {
@@ -1264,9 +1273,12 @@ const tools: ToolDef[] = [
       const graph = createGraphClient(token);
       const base = args.mailboxId && args.mailboxId !== 'me' ? `/users/${args.mailboxId}` : '/me';
       const denySubject = await resolveDenySubject(graph, session.userId, args.mailboxId);
-      if (args.subject === undefined && args.body === undefined && args.to === undefined && args.cc === undefined && args.bcc === undefined && args.from === undefined) {
-        throw new ToolCallError('At least one of subject, body, to, cc, bcc, from must be provided');
+      if (args.subject === undefined && args.body === undefined && args.to === undefined && args.cc === undefined && args.bcc === undefined && args.from === undefined && args.attachments === undefined) {
+        throw new ToolCallError('At least one of subject, body, to, cc, bcc, from, attachments must be provided');
       }
+      const attachmentRequests = parseAttachments(args.attachments);
+      // Without a body in this call the draft keeps its own, whose type is not known here.
+      if (args.body !== undefined) assertInlineAttachmentsHaveHtmlBody(attachmentRequests, args.bodyType);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const msgMeta: any = await graph.api(`${base}/messages/${args.messageId}`).select('isDraft,parentFolderId').get();
       if (msgMeta.parentFolderId) {
@@ -1285,8 +1297,15 @@ const tools: ToolDef[] = [
       if (args.bcc !== undefined) patch.bccRecipients = args.bcc.map((a: string) => ({ emailAddress: { address: a } }));
       const from = await resolveExplicitFrom(graph, base, args.from);
       if (from) patch.from = toGraphFrom(from);
-      const result = await graph.api(`${base}/messages/${args.messageId}`).patch(patch);
-      return { id: result.id, subject: result.subject, webLink: result.webLink, status: 'updated' };
+      // Fetch drive-item attachments before writing anything, so a refused or missing file
+      // leaves the draft untouched rather than half-updated.
+      const attachments = await resolveAttachments(graph, attachmentRequests, { session, userId: session.userId, tenantId: getTenantIdFromSession(session), operation: 'update_message', source: 'mcp' });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const result: any = Object.keys(patch).length > 0
+        ? await graph.api(`${base}/messages/${args.messageId}`).patch(patch)
+        : await graph.api(`${base}/messages/${args.messageId}`).select('id,subject,webLink').get();
+      await addAttachmentsToDraft(graph, base, args.messageId, attachments);
+      return { id: result.id, subject: result.subject, webLink: result.webLink, ...(attachments.length ? { attachmentsAdded: attachments.length } : {}), status: 'updated' };
     },
   },
   {
@@ -1306,6 +1325,7 @@ const tools: ToolDef[] = [
     handler: async (args, session) => {
       const tenantId = getTenantIdFromSession(session);
       const attachmentRequests = parseAttachments(args.attachments);
+      assertInlineAttachmentsHaveHtmlBody(attachmentRequests, args.bodyType);
       const message: Record<string, unknown> = {
         subject: args.subject,
         body: { contentType: args.bodyType === 'html' ? 'HTML' : 'Text', content: args.body ?? '' },

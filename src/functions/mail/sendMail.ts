@@ -7,6 +7,7 @@ import type { AuthResult } from '../../services/authMiddleware.js';
 import { withSecurity } from '../../services/securityHeaders.js';
 import {
   parseAttachments,
+  assertInlineAttachmentsHaveHtmlBody,
   createDraftWithAttachments,
   sendMailWithAttachments,
   requiresUploadSession,
@@ -68,6 +69,7 @@ async function sendMailHandler(
   let attachmentRequests;
   try {
     attachmentRequests = parseAttachments(body.attachments);
+    assertInlineAttachmentsHaveHtmlBody(attachmentRequests, body.bodyType);
   } catch (err) {
     return { status: 400, jsonBody: { error: (err as Error).message } };
   }

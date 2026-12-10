@@ -1,7 +1,8 @@
 /**
  * Drive-item attachments on the REST mail routes, so the HTTP and MCP paths can't drift.
  *
- * Covers POST /api/mail/drafts and POST /api/mail/send with `{ driveItemId }`:
+ * Covers POST /api/mail/drafts and POST /api/mail/send with `{ driveItemId }`, and
+ * PATCH /api/mail/messages/{id} adding a OneDrive image to a draft as an inline logo:
  *   - the draft carries the OneDrive bytes, hash for hash;
  *   - a policy refusal on the source file is a 403 and a folder is a 400, not a 500;
  *   - saveToSentItems:false is still refused when a drive item turns out to need an
@@ -21,11 +22,13 @@ const mockGetUserEmailSettings = jest.fn<() => Promise<{ emailOutputMode: string
 interface DriveFile { name: string; parentPath: string; bytes?: Buffer; folder?: boolean }
 const driveItems = new Map<string, DriveFile>();
 const posts: Array<{ path: string; body: unknown }> = [];
+const patches: Array<{ path: string; body: unknown }> = [];
 
 function graphApi(path: string) {
   const chain = {
     select: () => chain,
     get: async () => {
+      if (path.includes('/messages/')) return { id: 'draft-9', subject: 'RE: S', webLink: 'https://outlook/draft-9', isDraft: true };
       const f = driveItems.get(path)!;
       return {
         name: f.name,
@@ -39,6 +42,10 @@ function graphApi(path: string) {
       posts.push({ path, body });
       return path.endsWith('/messages') ? { id: 'draft-1', webLink: 'https://outlook/draft-1' } : undefined;
     },
+    patch: async (body: unknown) => {
+      patches.push({ path, body });
+      return { id: 'draft-9', subject: 'S2', webLink: 'https://outlook/draft-9' };
+    },
   };
   return chain;
 }
@@ -49,6 +56,7 @@ jest.mock('../services/labelPolicy.js', () => ({ loadBlockedLabelIds: async () =
 jest.mock('../services/tokenCache.js', () => ({
   getValidAccessTokenForSession: () => Promise.resolve('access-token'),
   getTenantIdFromSession: () => 'test-tenant',
+  getTenantId: () => Promise.resolve('test-tenant'),
 }));
 jest.mock('../services/graphClient.js', () => ({ createGraphClient: () => ({ api: graphApi }) }));
 jest.mock('../services/userEmailSettings.js', () => ({ getUserEmailSettings: () => mockGetUserEmailSettings() }));
@@ -68,6 +76,7 @@ jest.mock('@azure/functions', () => ({ app: { http: jest.fn() } }));
 import { app } from '@azure/functions';
 import '../functions/mail/createDraft.js';
 import '../functions/mail/sendMail.js';
+import '../functions/mail/updateMessage.js';
 import { INLINE_ATTACHMENT_LIMIT_BYTES } from '../services/mailAttachments.js';
 
 type Handler = (req: HttpRequest, ctx: InvocationContext, auth: AuthResult) => Promise<{ status: number; jsonBody?: Record<string, unknown> }>;
@@ -92,6 +101,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   driveItems.clear();
   posts.length = 0;
+  patches.length = 0;
   mockIsPathDenied.mockResolvedValue(false);
   mockCheckServiceEnabled.mockResolvedValue(null);
   mockGetUserEmailSettings.mockResolvedValue({ emailOutputMode: 'send' });
@@ -143,5 +153,41 @@ describe('POST /api/mail/send', () => {
     expect(res.status).toBe(400);
     expect(res.jsonBody?.error).toMatch(/saveToSentItems:false is not supported/);
     expect(posts).toHaveLength(0);
+  });
+});
+
+describe('PATCH /api/mail/messages/{id}', () => {
+  const patchDraft = (body: Record<string, unknown>) =>
+    route('updateMessage')(
+      { params: { messageId: 'draft-9' }, query: new URLSearchParams(), json: () => Promise.resolve(body) } as unknown as HttpRequest,
+      ctx,
+      AUTH,
+    );
+
+  beforeEach(() => {
+    driveItems.set('/me/drive/items/LOGO', { name: 'logo.png', parentPath: '/drive/root:/Branding', bytes: Buffer.from('png bytes') });
+  });
+
+  it('adds a OneDrive image to the draft as an inline logo without touching the body', async () => {
+    const res = await patchDraft({ attachments: [{ driveItemId: 'LOGO', contentId: 'logo' }] });
+    expect(res.status).toBe(200);
+    expect(res.jsonBody).toMatchObject({ id: 'draft-9', attachmentsAdded: 1, status: 'updated' });
+    expect(patches).toHaveLength(0);
+    const added = posts.find((p) => p.path === '/me/messages/draft-9/attachments')!.body;
+    expect(added).toMatchObject({ name: 'logo.png', isInline: true, contentId: 'logo' });
+  });
+
+  it('returns 403 and writes nothing when the image is deny-listed', async () => {
+    mockIsPathDenied.mockImplementation(async (_t, _u, service) => service === 'onedrive');
+    const res = await patchDraft({ subject: 'S2', attachments: [{ driveItemId: 'LOGO', contentId: 'logo' }] });
+    expect(res.status).toBe(403);
+    expect(patches).toHaveLength(0);
+    expect(posts).toHaveLength(0);
+  });
+
+  it('returns 400 for an inline image on a text body', async () => {
+    const res = await patchDraft({ body: 'plain', attachments: [{ driveItemId: 'LOGO', contentId: 'logo' }] });
+    expect(res.status).toBe(400);
+    expect(res.jsonBody?.error).toMatch(/bodyType to "html"/);
   });
 });

@@ -308,7 +308,7 @@ iwr -useb https://<your-host>/install.ps1 | iex         # Windows
 
 Claude Desktop users can install the extension from `https://<your-host>/install` instead. Claude Cowork sessions use that extension too; [docs/claude-cowork.md](docs/claude-cowork.md) covers the install and the instructions block that makes this server the source of truth.
 
-The shim (`src/install/m365-mcp-shim.js`, served at `/install/m365-mcp-shim.js`) is the stdio process the MCP client launches. It forwards JSON-RPC to `/api/mcp` with your session token, and needs only Node.js 18 or later. It also lets `create_draft` and `send_mail` attachments, and `write_onedrive_file`, name a local file by path instead of carrying base64, so the file never passes through the model's context. Local reads are limited to `~/Downloads`, `~/Documents` and the OneDrive sync folders, refuse hidden files, and cap at 10 MB. Set `M365_MCP_ATTACH_ROOTS` in the entry's `env` to change the folders.
+The shim (`src/install/m365-mcp-shim.js`, served at `/install/m365-mcp-shim.js`) is the stdio process the MCP client launches. It forwards JSON-RPC to `/api/mcp` with your session token, and needs only Node.js 18 or later. It also lets `create_draft`, `send_mail` and `update_message` attachments, and `write_onedrive_file`, name a local file by path instead of carrying base64, so the file never passes through the model's context. Local reads are limited to `~/Downloads`, `~/Documents` and the OneDrive sync folders, refuse hidden files, and cap at 10 MB. Set `M365_MCP_ATTACH_ROOTS` in the entry's `env` to change the folders.
 
 To configure a client by hand, download the shim, give it the session token on stdin, and point the client at the store by name:
 
@@ -350,7 +350,7 @@ The shim also accepts `"--header", "Authorization:Bearer <session-token>"` in pl
 | `list_messages` | Read | Newest N messages in a mailbox or folder, newest first, optionally `since` a date |
 | `read_message` | Read | Fetch full message content |
 | `get_attachments` | Read | List or download attachments |
-| `create_draft` | Write | Create a new draft, never sends. Attachments inline or from OneDrive/SharePoint by item ID |
+| `create_draft` | Write | Create a new draft, never sends. Attachments inline or from OneDrive/SharePoint by item ID, including images embedded in an HTML body by `contentId` |
 | `reply_to_message` | Write | Draft a threaded reply to the sender |
 | `reply_all_to_message` | Write | Draft a threaded reply to everyone |
 | `forward_message` | Write | Draft a threaded forward |
@@ -359,7 +359,9 @@ The shim also accepts `"--header", "Authorization:Bearer <session-token>"` in pl
 | `move_message` | Write | Move a message between folders |
 | `delete_message` | Delete | Delete a message |
 
-**Replying properly matters more than it looks.** A reply built with `create_draft` carries an `RE:` subject and pasted-in text, but no quoted history and, more damagingly, no `In-Reply-To` or `References` headers. The recipient's mail client files it as a brand new conversation instead of collapsing it into the thread they started. Nothing about this is visible from the sending side, since your own Sent folder looks correct either way.
+**No Outlook signature is added.** Outlook adds signatures in its own client, and Graph can't read them, so put the signature in the body yourself. A logo goes in as an attachment with a `contentId`, referenced from an HTML body as `cid:`. See [docs/mail-signatures.md](docs/mail-signatures.md), which also covers replies.
+
+**Replying properly matters more than it looks. A reply built with `create_draft` carries an `RE:` subject and pasted-in text, but no quoted history and, more damagingly, no `In-Reply-To` or `References` headers. The recipient's mail client files it as a brand new conversation instead of collapsing it into the thread they started. Nothing about this is visible from the sending side, since your own Sent folder looks correct either way.
 
 `reply_to_message`, `reply_all_to_message`, and `forward_message` wrap Graph's `createReply`, `createReplyAll`, and `createForward`. Each returns a draft with the quoted original already below your text and the threading headers set correctly. Use them, then `send_draft`.
 

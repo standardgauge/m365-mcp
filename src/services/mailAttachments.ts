@@ -7,6 +7,8 @@
  * file bytes, or a reference to a file already in M365: `{ driveItemId }` for
  * OneDrive or `{ siteId, itemId, driveId? }` for SharePoint. The server fetches referenced
  * files itself (driveAttachments.ts), so their bytes never pass through the caller.
+ * Any item may also carry `contentId` (and `isInline`) to embed it in an HTML body as
+ * `<img src="cid:...">`, which is how a signature logo travels (docs/mail-signatures.md).
  *
  * Microsoft Graph has two ways to attach a file:
  *   - Files under 3 MB ride along inline on the message POST as a
@@ -34,10 +36,20 @@ import { ToolCallError } from './toolCallError.js';
  * input normalizes straight to this; a drive reference becomes one once the server has fetched
  * the item (`resolveAttachments` in driveAttachments.ts).
  */
-export interface MailAttachmentInput {
+export interface MailAttachmentInput extends InlineAttachmentFields {
   name: string;
   contentType?: string;
   content: string;
+}
+
+/**
+ * Graph's inline-image fields. An attachment with `isInline: true` and a `contentId` is shown in
+ * the HTML body where `<img src="cid:{contentId}">` references it, instead of in the attachment
+ * list. Both are omitted for an ordinary attachment.
+ */
+export interface InlineAttachmentFields {
+  isInline?: boolean;
+  contentId?: string;
 }
 
 /**
@@ -48,8 +60,8 @@ export interface MailAttachmentInput {
  */
 export type MailAttachmentRequest =
   | ({ source: 'inline' } & MailAttachmentInput)
-  | { source: 'onedrive'; index: number; itemId: string; name?: string; contentType?: string }
-  | {
+  | ({ source: 'onedrive'; index: number; itemId: string; name?: string; contentType?: string } & InlineAttachmentFields)
+  | ({
       source: 'sharepoint';
       index: number;
       siteId: string;
@@ -57,7 +69,7 @@ export type MailAttachmentRequest =
       itemId: string;
       name?: string;
       contentType?: string;
-    };
+    } & InlineAttachmentFields);
 
 /** Graph `#microsoft.graph.fileAttachment` resource for an inline (single-request) attachment. */
 export interface GraphFileAttachment {
@@ -65,6 +77,8 @@ export interface GraphFileAttachment {
   name: string;
   contentType: string;
   contentBytes: string;
+  isInline?: boolean;
+  contentId?: string;
 }
 
 // Graph attaches files < 3 MB inline on the message POST; larger files (up to 150 MB)
@@ -98,6 +112,43 @@ function requiredId(value: unknown, field: string): string {
   return value;
 }
 
+// A Content-ID is an RFC 2392 addr-spec without its angle brackets: atext characters, dots and
+// one or more @. Anything else (quotes, spaces, brackets) would not survive being written into
+// an src="cid:..." attribute, so it is refused rather than passed to Graph.
+const CONTENT_ID_RE = /^[A-Za-z0-9!#$%&'*+\-/=?^_`{|}~.@]+$/;
+const MAX_CONTENT_ID_LENGTH = 255;
+
+/**
+ * Validate an item's `isInline` / `contentId`. A `contentId` on its own makes the item inline,
+ * since a Content-ID is only useful to a body that references it; `isInline: true` without one
+ * is refused, because nothing in the body could point at the image.
+ */
+function parseInlineFields(isInline: unknown, contentId: unknown, i: number): InlineAttachmentFields {
+  if (isInline !== undefined && isInline !== null && typeof isInline !== 'boolean') {
+    throw new ToolCallError(`attachments[${i}].isInline must be a boolean`);
+  }
+  if (contentId === undefined || contentId === null) {
+    if (isInline === true) {
+      throw new ToolCallError(
+        `attachments[${i}] is inline but has no contentId; give it one and reference it from the HTML body as <img src="cid:{contentId}">`,
+      );
+    }
+    return isInline === false ? { isInline: false } : {};
+  }
+  if (typeof contentId !== 'string' || contentId === '') {
+    throw new ToolCallError(`attachments[${i}].contentId must be a non-empty string`);
+  }
+  if (/^cid:/i.test(contentId)) {
+    throw new ToolCallError(`attachments[${i}].contentId takes the bare id; "cid:" belongs only in the body's <img src>`);
+  }
+  if (contentId.length > MAX_CONTENT_ID_LENGTH || !CONTENT_ID_RE.test(contentId)) {
+    throw new ToolCallError(
+      `attachments[${i}].contentId may use only letters, digits, . @ and the punctuation ! # $ % & ' * + - / = ? ^ _ \` { | } ~, up to ${MAX_CONTENT_ID_LENGTH} characters`,
+    );
+  }
+  return { isInline: isInline === false ? false : true, contentId };
+}
+
 /**
  * Validate a caller-supplied `attachments` value into `MailAttachmentRequest[]`. Returns `[]`
  * when the field is omitted. Throws a descriptive Error on malformed input so the handler can
@@ -108,11 +159,24 @@ export function parseAttachments(raw: unknown): MailAttachmentRequest[] {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new ToolCallError('attachments must be an array');
 
+  const seenContentIds = new Map<string, number>();
   return raw.map((item, i): MailAttachmentRequest => {
     if (typeof item !== 'object' || item === null || Array.isArray(item)) {
       throw new ToolCallError(`attachments[${i}] must be an object`);
     }
-    const { name, contentType, content, driveItemId, siteId, itemId, driveId } = item as Record<string, unknown>;
+    const { name, contentType, content, driveItemId, siteId, itemId, driveId, isInline, contentId } =
+      item as Record<string, unknown>;
+    const inline = parseInlineFields(isInline, contentId, i);
+    if (inline.contentId !== undefined) {
+      // Content-IDs are compared case-insensitively by mail clients, so two that differ only in
+      // case would leave one cid: reference pointing at the wrong image.
+      const key = inline.contentId.toLowerCase();
+      const earlier = seenContentIds.get(key);
+      if (earlier !== undefined) {
+        throw new ToolCallError(`attachments[${i}].contentId "${inline.contentId}" is already used by attachments[${earlier}]`);
+      }
+      seenContentIds.set(key, i);
+    }
 
     const sources = [
       content !== undefined && 'content',
@@ -135,6 +199,7 @@ export function parseAttachments(raw: unknown): MailAttachmentRequest[] {
         itemId: requiredId(driveItemId, `attachments[${i}].driveItemId`),
         name: optionalString(name, `attachments[${i}].name`),
         contentType: optionalString(contentType, `attachments[${i}].contentType`),
+        ...inline,
       };
     }
 
@@ -150,6 +215,7 @@ export function parseAttachments(raw: unknown): MailAttachmentRequest[] {
         ...(driveId !== undefined ? { driveId: requiredId(driveId, `attachments[${i}].driveId`) } : {}),
         name: optionalString(name, `attachments[${i}].name`),
         contentType: optionalString(contentType, `attachments[${i}].contentType`),
+        ...inline,
       };
     }
 
@@ -177,8 +243,33 @@ export function parseAttachments(raw: unknown): MailAttachmentRequest[] {
       name,
       contentType: typeof contentType === 'string' && contentType ? contentType : DEFAULT_CONTENT_TYPE,
       content: stripped,
+      ...inline,
     };
   });
+}
+
+/**
+ * Refuse inline attachments on a plain-text body. Graph renders a Text body literally, so a
+ * `cid:` reference in it is never resolved and the image shows as a broken attachment. Call
+ * it wherever the call itself sets the body; `bodyType` is the caller's raw value.
+ */
+export function assertInlineAttachmentsHaveHtmlBody(requests: MailAttachmentRequest[], bodyType: unknown): void {
+  if (bodyType === 'html') return;
+  const i = requests.findIndex((r) => r.isInline === true);
+  if (i === -1) return;
+  const cid = requests.find((r) => r.isInline === true)?.contentId ?? '';
+  throw new ToolCallError(
+    `attachments[${i}] is an inline image (contentId "${cid}"), which only an HTML body can show; ` +
+      `set bodyType to "html" and reference it as <img src="cid:${cid}">`,
+  );
+}
+
+/** The inline-image fields of an attachment, omitting any that are unset. */
+export function inlineFieldsOf(a: InlineAttachmentFields): InlineAttachmentFields {
+  return {
+    ...(a.isInline !== undefined ? { isInline: a.isInline } : {}),
+    ...(a.contentId !== undefined ? { contentId: a.contentId } : {}),
+  };
 }
 
 /** Convert a normalized attachment into Graph's inline `fileAttachment` shape. */
@@ -188,6 +279,7 @@ export function toFileAttachment(a: MailAttachmentInput): GraphFileAttachment {
     name: a.name,
     contentType: a.contentType ?? DEFAULT_CONTENT_TYPE,
     contentBytes: a.content,
+    ...inlineFieldsOf(a),
   };
 }
 
@@ -229,6 +321,7 @@ export async function uploadAttachmentViaSession(
         name: att.name,
         size,
         contentType: att.contentType ?? DEFAULT_CONTENT_TYPE,
+        ...inlineFieldsOf(att),
       },
     })) as { uploadUrl?: string };
 
@@ -275,6 +368,25 @@ export async function createDraftWithAttachments(
     await uploadAttachmentViaSession(graph, basePath, draft.id, a);
   }
   return draft;
+}
+
+/**
+ * Add attachments to an existing draft, keeping the ones it already has. Small files are
+ * POSTed to the draft's attachments collection one at a time; large ones use upload sessions.
+ */
+export async function addAttachmentsToDraft(
+  graph: Client,
+  basePath: string,
+  messageId: string,
+  atts: MailAttachmentInput[],
+): Promise<void> {
+  const { inline, large } = partitionAttachments(atts);
+  for (const a of inline) {
+    await graph.api(`${basePath}/messages/${messageId}/attachments`).post(toFileAttachment(a));
+  }
+  for (const a of large) {
+    await uploadAttachmentViaSession(graph, basePath, messageId, a);
+  }
 }
 
 /**
