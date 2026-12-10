@@ -4,7 +4,8 @@
  * MCP clients call the JSON-RPC /api/mcp tools directly. These tests assert that
  * send_mail and create_draft advertise the `attachments` parameter in tools/list
  * and that the handlers forward attachments to Graph (inline for small files) and
- * reject malformed attachment input.
+ * reject malformed attachment input. Also covers inline images (contentId) on those
+ * tools and attachments added to an existing draft through update_message.
  */
 
 import { jest } from '@jest/globals';
@@ -120,8 +121,9 @@ describe('tools/list advertises attachments', () => {
       // No fixed required list: the fields depend on the source.
       expect(att.items?.required).toBeUndefined();
       const itemProps = Object.keys((att.items as unknown as { properties: Record<string, unknown> }).properties);
-      expect(itemProps).toEqual(expect.arrayContaining(['name', 'contentType', 'content', 'driveItemId', 'siteId', 'itemId', 'driveId']));
+      expect(itemProps).toEqual(expect.arrayContaining(['name', 'contentType', 'content', 'driveItemId', 'siteId', 'itemId', 'driveId', 'contentId', 'isInline']));
     }
+    expect(byName.update_message.inputSchema.properties.attachments?.type).toBe('array');
   });
 });
 
@@ -168,5 +170,89 @@ describe('send_mail forwards attachments (send mode)', () => {
     const postedBody = mockGraphPost.mock.calls[0][0] as { message: { attachments?: unknown[] }; saveToSentItems: boolean };
     expect(postedBody.message.attachments).toHaveLength(1);
     expect(postedBody.saveToSentItems).toBe(true);
+  });
+});
+
+describe('inline images', () => {
+  const LOGO = { name: 'logo.png', contentType: 'image/png', content: B64, contentId: 'logo' };
+
+  it('create_draft passes contentId and isInline to Graph with an HTML body', async () => {
+    mockGraphPost.mockResolvedValue({ id: 'draft-1', webLink: 'https://outlook/draft-1' });
+    const res = await rpc('tools/call', {
+      name: 'create_draft',
+      arguments: { subject: 'S', body: '<p>Hi</p><img src="cid:logo">', bodyType: 'html', to: ['a@example.com'], attachments: [LOGO] },
+    });
+    expect(toolResult(res).isError).toBe(false);
+    const posted = mockGraphPost.mock.calls[0][0] as { body: { contentType: string }; attachments: unknown[] };
+    expect(posted.body.contentType).toBe('HTML');
+    expect(posted.attachments[0]).toMatchObject({ name: 'logo.png', isInline: true, contentId: 'logo' });
+  });
+
+  it.each(['create_draft', 'send_mail'])('%s refuses an inline image on a text body before calling Graph', async (name) => {
+    mockGetUserEmailSettings.mockResolvedValue({ emailOutputMode: 'send' });
+    const res = await rpc('tools/call', {
+      name,
+      arguments: { subject: 'S', body: '<img src="cid:logo">', to: ['a@example.com'], attachments: [LOGO] },
+    });
+    const body = res.jsonBody as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    expect(body.result.isError).toBe(true);
+    expect(body.result.content[0].text).toMatch(/bodyType to "html"/);
+    expect(mockGraphPost).not.toHaveBeenCalled();
+  });
+});
+
+describe('update_message adds attachments to a draft', () => {
+  const mockPatch = jest.fn<(payload: unknown) => Promise<unknown>>();
+  const mockGet = jest.fn<() => Promise<unknown>>();
+  const paths: string[] = [];
+
+  beforeEach(() => {
+    paths.length = 0;
+    mockPatch.mockResolvedValue({ id: 'draft-9', subject: 'S2', webLink: 'https://outlook/draft-9' });
+    mockGet.mockResolvedValue({ id: 'draft-9', subject: 'RE: S', webLink: 'https://outlook/draft-9', isDraft: true });
+    mockGraphPost.mockResolvedValue({ id: 'att-1' });
+    const request = { post: mockGraphPost, patch: mockPatch, get: mockGet, select: () => request };
+    mockGraphApi.mockImplementation(((path: string) => {
+      paths.push(path);
+      return request;
+    }) as never);
+  });
+
+  afterEach(() => {
+    mockGraphApi.mockImplementation((_path: string) => ({ post: mockGraphPost }));
+  });
+
+  it('with attachments alone, keeps the body and POSTs the inline image to the draft', async () => {
+    const res = await rpc('tools/call', {
+      name: 'update_message',
+      arguments: { messageId: 'draft-9', attachments: [{ name: 'logo.png', content: B64, contentId: 'logo' }] },
+    });
+    const { parsed, isError } = toolResult(res);
+
+    expect(isError).toBe(false);
+    expect(parsed).toMatchObject({ id: 'draft-9', subject: 'RE: S', status: 'updated', attachmentsAdded: 1 });
+    expect(mockPatch).not.toHaveBeenCalled();
+    expect(paths).toContain('/me/messages/draft-9/attachments');
+    expect(mockGraphPost.mock.calls[0][0]).toMatchObject({ name: 'logo.png', isInline: true, contentId: 'logo' });
+  });
+
+  it('patches the body first, then adds the attachment', async () => {
+    const res = await rpc('tools/call', {
+      name: 'update_message',
+      arguments: { messageId: 'draft-9', subject: 'S2', body: '<img src="cid:logo">', bodyType: 'html', attachments: [{ name: 'logo.png', content: B64, contentId: 'logo' }] },
+    });
+    expect(toolResult(res).parsed).toMatchObject({ subject: 'S2', attachmentsAdded: 1 });
+    expect(mockPatch).toHaveBeenCalledTimes(1);
+    expect(mockGraphPost).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses an inline image when the same call sets a text body, writing nothing', async () => {
+    const res = await rpc('tools/call', {
+      name: 'update_message',
+      arguments: { messageId: 'draft-9', body: 'plain', attachments: [{ name: 'logo.png', content: B64, contentId: 'logo' }] },
+    });
+    expect(toolResult(res).isError).toBe(true);
+    expect(mockPatch).not.toHaveBeenCalled();
+    expect(mockGraphPost).not.toHaveBeenCalled();
   });
 });

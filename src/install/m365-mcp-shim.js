@@ -12,7 +12,8 @@
  * It does one thing supergateway did not: it lets a tool call name a LOCAL file
  * instead of carrying its bytes.
  *
- *   create_draft / send_mail   attachments[i].path  -> attachments[i].content
+ *   create_draft / send_mail / update_message
+ *                              attachments[i].path  -> attachments[i].content
  *   write_onedrive_file        localPath            -> content + encoding: base64
  *
  * The shim reads the file and substitutes base64 before forwarding, so the
@@ -63,9 +64,9 @@ const readline = require('readline');
 
 const { execFileSync } = require('child_process');
 
-const SHIM_VERSION = '1.1.0';
+const SHIM_VERSION = '1.2.0';
 const MAX_LOCAL_FILE_BYTES = 10 * 1024 * 1024;
-const ATTACHMENT_TOOLS = new Set(['create_draft', 'send_mail']);
+const ATTACHMENT_TOOLS = new Set(['create_draft', 'send_mail', 'update_message']);
 const LOCAL_PATH_TOOL = 'write_onedrive_file';
 
 // Extension -> MIME for the common office and image types. Anything else goes

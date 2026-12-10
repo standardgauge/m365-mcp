@@ -11,6 +11,8 @@
  *   - sendMailWithAttachments: single /sendMail for inline-only; draft + upload +
  *     /send when a large attachment is present
  *   - uploadAttachmentViaSession: chunked PUTs with correct Content-Range headers
+ *   - inline images: contentId / isInline validation, the HTML-body guard, and both
+ *     reaching Graph on the inline and upload-session paths and on addAttachmentsToDraft
  */
 
 import { jest } from '@jest/globals';
@@ -21,6 +23,8 @@ import {
   requiresUploadSession,
   createDraftWithAttachments,
   sendMailWithAttachments,
+  addAttachmentsToDraft,
+  assertInlineAttachmentsHaveHtmlBody,
   INLINE_ATTACHMENT_LIMIT_BYTES,
   MAX_ATTACHMENT_BYTES,
   type MailAttachmentInput,
@@ -281,5 +285,116 @@ describe('sendMailWithAttachments', () => {
     expect(paths).toContain('/me/messages');
     expect(paths).toContain('/me/messages/draft-1/attachments/createUploadSession');
     expect(paths).toContain('/me/messages/draft-1/send');
+  });
+});
+
+describe('inline images (contentId / isInline)', () => {
+  const logo = { name: 'logo.png', contentType: 'image/png', content: b64('png') };
+
+  it('makes an item with a contentId inline, on every source', () => {
+    const parsed = parseAttachments([
+      { ...logo, contentId: 'logo@example.com' },
+      { driveItemId: 'item-1', contentId: 'banner' },
+      { siteId: 'site-1', itemId: 'item-2', contentId: 'icon.png' },
+    ]);
+    expect(parsed.map((a) => [a.isInline, a.contentId])).toEqual([
+      [true, 'logo@example.com'],
+      [true, 'banner'],
+      [true, 'icon.png'],
+    ]);
+  });
+
+  it('honours an explicit isInline: false alongside a contentId', () => {
+    expect(parseAttachments([{ ...logo, contentId: 'logo', isInline: false }])[0]).toMatchObject({ isInline: false, contentId: 'logo' });
+  });
+
+  it('leaves an ordinary attachment without either field', () => {
+    const [a] = parseAttachments([logo]);
+    expect(a).not.toHaveProperty('isInline');
+    expect(a).not.toHaveProperty('contentId');
+  });
+
+  it('refuses isInline: true with no contentId', () => {
+    expect(() => parseAttachments([{ ...logo, isInline: true }])).toThrow(/no contentId/);
+  });
+
+  it('refuses a non-boolean isInline', () => {
+    expect(() => parseAttachments([{ ...logo, isInline: 'yes', contentId: 'x' }])).toThrow(/isInline must be a boolean/);
+  });
+
+  it.each([
+    ['empty', ''],
+    ['a cid: prefix', 'cid:logo'],
+    ['angle brackets', '<logo>'],
+    ['a quote', 'lo"go'],
+    ['a space', 'my logo'],
+    ['over 255 characters', 'a'.repeat(256)],
+  ])('refuses a contentId with %s', (_label, contentId) => {
+    expect(() => parseAttachments([{ ...logo, contentId }])).toThrow(/contentId/);
+  });
+
+  it('refuses two items with the same contentId, ignoring case', () => {
+    expect(() => parseAttachments([{ ...logo, contentId: 'Logo' }, { ...logo, contentId: 'logo' }])).toThrow(
+      /already used by attachments\[0\]/,
+    );
+  });
+
+  it('adds both fields to the Graph fileAttachment', () => {
+    const [a] = inlineAttachments([{ ...logo, contentId: 'logo' }]);
+    expect(toFileAttachment(a)).toEqual({
+      '@odata.type': '#microsoft.graph.fileAttachment',
+      name: 'logo.png',
+      contentType: 'image/png',
+      contentBytes: b64('png'),
+      isInline: true,
+      contentId: 'logo',
+    });
+  });
+
+  it('carries both fields into an upload session for a large image', async () => {
+    const realFetch = global.fetch;
+    global.fetch = jest.fn(async () => ({ ok: true, status: 201, text: async () => '' } as unknown as Response)) as unknown as typeof fetch;
+    try {
+      const { graph, calls } = makeGraphStub();
+      const atts = inlineAttachments([{ name: 'big.png', content: b64OfSize(INLINE_ATTACHMENT_LIMIT_BYTES + 100), contentId: 'big' }]);
+      await createDraftWithAttachments(graph, { subject: 'S' }, atts);
+      expect((calls[1].body as any).AttachmentItem).toMatchObject({ name: 'big.png', isInline: true, contentId: 'big' });
+    } finally {
+      global.fetch = realFetch;
+    }
+  });
+
+  describe('assertInlineAttachmentsHaveHtmlBody', () => {
+    const inline = parseAttachments([logo, { ...logo, contentId: 'logo' }]);
+
+    it('passes an inline image with an HTML body', () => {
+      expect(() => assertInlineAttachmentsHaveHtmlBody(inline, 'html')).not.toThrow();
+    });
+
+    it.each([[undefined], ['text']])('refuses an inline image when bodyType is %s', (bodyType) => {
+      expect(() => assertInlineAttachmentsHaveHtmlBody(inline, bodyType)).toThrow(/attachments\[1\].*cid:logo/);
+    });
+
+    it('passes ordinary attachments on a text body', () => {
+      expect(() => assertInlineAttachmentsHaveHtmlBody(parseAttachments([logo]), undefined)).not.toThrow();
+    });
+  });
+});
+
+describe('addAttachmentsToDraft', () => {
+  it('POSTs each small attachment to the draft and keeps the existing ones', async () => {
+    const { graph, calls } = makeGraphStub();
+    const atts = inlineAttachments([{ name: 'logo.png', content: b64('png'), contentId: 'logo' }, { name: 'a.txt', content: b64('hi') }]);
+    await addAttachmentsToDraft(graph, '/users/u-1', 'draft-9', atts);
+
+    expect(calls.map((c) => c.path)).toEqual(['/users/u-1/messages/draft-9/attachments', '/users/u-1/messages/draft-9/attachments']);
+    expect(calls[0].body).toMatchObject({ name: 'logo.png', isInline: true, contentId: 'logo' });
+    expect(calls[1].body).not.toHaveProperty('isInline');
+  });
+
+  it('does nothing with no attachments', async () => {
+    const { graph, calls } = makeGraphStub();
+    await addAttachmentsToDraft(graph, '/me', 'draft-9', []);
+    expect(calls).toHaveLength(0);
   });
 });

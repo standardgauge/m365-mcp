@@ -29,6 +29,7 @@ import { logAccess } from './auditLog.js';
 import { LabelGate, SensitivityLabelBlockedError } from './sensitivityLabels.js';
 import {
   DEFAULT_CONTENT_TYPE,
+  inlineFieldsOf,
   MAX_ATTACHMENT_BYTES,
   type MailAttachmentInput,
   type MailAttachmentRequest,
@@ -167,6 +168,7 @@ async function fetchDriveAttachment(
     name: ref.name ?? metadata.name ?? ref.itemId,
     contentType: ref.contentType ?? metadata.file.mimeType ?? DEFAULT_CONTENT_TYPE,
     content: bytes.toString('base64'),
+    ...inlineFieldsOf(ref),
   };
 }
 
@@ -187,7 +189,7 @@ export async function resolveAttachments(
   const out: MailAttachmentInput[] = [];
   for (const req of requests) {
     if (req.source === 'inline') {
-      out.push({ name: req.name, contentType: req.contentType, content: req.content });
+      out.push({ name: req.name, contentType: req.contentType, content: req.content, ...inlineFieldsOf(req) });
     } else {
       out.push(await fetchDriveAttachment(graph, req, ctx));
     }
