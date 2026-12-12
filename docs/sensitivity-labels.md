@@ -333,9 +333,6 @@ you find here.
   for that. The exception is `move_event`: it moves an event by copying it, and
   the copy would come out unlabelled, so a blocked event is refused rather than
   laundered into one `get_event` would return.
-- **Subjects outside listings.** `get_schedule` returns the subject of each busy
-  block, and `move_message` and `update_event` return the item's subject, with
-  no label check (tracked separately).
 - **OneNote, Planner, Teams and contacts.** No label is read on these.
 - **SharePoint list items** (`list_sharepoint_list_items`) are returned as fields,
   and lists carry no file label.
