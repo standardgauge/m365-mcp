@@ -199,8 +199,9 @@ jest.mock('../services/outboundPolicy.js', () => ({
   enforceOutboundPolicy: () => Promise.resolve(),
   enforceEventUpdatePolicy: () => Promise.resolve(),
 }));
+const mockGetTenantId = jest.fn<(userId: string) => Promise<string>>();
 jest.mock('../services/tokenCache.js', () => ({
-  getTenantId: () => Promise.resolve(TENANT),
+  getTenantId: (userId: string) => mockGetTenantId(userId),
   getTenantIdFromSession: () => TENANT,
   getValidAccessTokenForSession: () => Promise.resolve('fake-token'),
 }));
@@ -260,6 +261,8 @@ beforeEach(() => {
   eventLabels = { e1: msipLabelsHeader(BLOCKED) };
   graphCalls.length = 0;
   mockLogAccess.mockReset();
+  mockGetTenantId.mockReset();
+  mockGetTenantId.mockResolvedValue(TENANT);
 });
 
 describe('files', () => {
@@ -596,5 +599,19 @@ describe('subjects echoed by writes and free/busy', () => {
       ['mail.update', '/me/messages/m2'],
       ['calendar.update', '/me/events/e1'],
     ]);
+  });
+
+  it('REST message update reports success when the session is evicted after the PATCH', async () => {
+    messageLabels = { m2: msipLabelsHeader(BLOCKED) };
+    // A fresh user-index lookup fails once the draft has been written.
+    mockGetTenantId.mockImplementation(async () => {
+      if (graphCalls.some((c) => c.startsWith('PATCH'))) throw new Error(`No session for user ${USER}`);
+      return TENANT;
+    });
+    const updated = await route('updateMessage')(restWrite('PATCH', { messageId: 'm2' }, { body: 'x' }), ctx);
+    expect(graphCalls).toContain('PATCH /me/messages/m2');
+    expect(updated.status).toBe(200);
+    expect(JSON.stringify(updated.jsonBody)).not.toContain('subject m2');
+    expect(deniedRows().map((r) => [r.operation, r.resource])).toEqual([['mail.update', '/me/messages/m2']]);
   });
 });
