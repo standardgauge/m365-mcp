@@ -1,5 +1,5 @@
 import { app, HttpRequest, HttpResponseInit, InvocationContext } from '@azure/functions';
-import { getValidAccessTokenForSession, getTenantId } from '../../services/tokenCache.js';
+import { getValidAccessTokenForSession, getTenantIdFromSession } from '../../services/tokenCache.js';
 import { createGraphClient } from '../../services/graphClient.js';
 import { resolveDenySubject } from '../../services/mailboxOwner.js';
 import { isPathDenied } from '../../services/denyList.js';
@@ -37,6 +37,10 @@ async function updateMessageHandler(
   auth: AuthResult,
 ): Promise<HttpResponseInit> {
   const userId = auth.userId;
+  // From the authenticated session, once, before anything is written: a fresh
+  // lookup after the PATCH could fail on an evicted session and report an
+  // error for a draft that was already changed.
+  const tenantId = getTenantIdFromSession(auth.session);
 
   const messageId = request.params['messageId'];
   if (!messageId) {
@@ -88,7 +92,6 @@ async function updateMessageHandler(
   if (msgMeta.parentFolderId) {
     const folderName = await resolveMailFolderName(graph, msgMeta.parentFolderId, mailboxBase);
     if (folderName) {
-      const tenantId = await getTenantId(userId);
       if (await isPathDenied(tenantId, denySubject, 'mail', folderName)) {
         return { status: 403, jsonBody: { error: 'Access restricted by deny list' } };
       }
@@ -139,7 +142,7 @@ async function updateMessageHandler(
     attachments = await resolveAttachments(graph, attachmentRequests, {
       session: auth.session,
       userId,
-      tenantId: await getTenantId(userId),
+      tenantId,
       operation: 'mail.update',
       source: 'http',
     });
@@ -153,7 +156,7 @@ async function updateMessageHandler(
     : await graph.api(apiPath).select('id,subject,webLink,lastModifiedDateTime').get();
   await addAttachmentsToDraft(graph, mailboxBase, messageId, attachments);
   // A draft can carry a blocked label too: don't echo its subject back.
-  const subject = await new LabelGate({ tenantId: await getTenantId(userId), session: auth.session, subject: denySubject, operation: 'mail.update', source: 'http' })
+  const subject = await new LabelGate({ tenantId, session: auth.session, subject: denySubject, operation: 'mail.update', source: 'http' })
     .echoableSubject(graph, apiPath, result.subject);
 
   return {
