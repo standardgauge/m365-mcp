@@ -1305,7 +1305,9 @@ const tools: ToolDef[] = [
         ? await graph.api(`${base}/messages/${args.messageId}`).patch(patch)
         : await graph.api(`${base}/messages/${args.messageId}`).select('id,subject,webLink').get();
       await addAttachmentsToDraft(graph, base, args.messageId, attachments);
-      return { id: result.id, subject: result.subject, webLink: result.webLink, ...(attachments.length ? { attachmentsAdded: attachments.length } : {}), status: 'updated' };
+      // A draft can carry a blocked label too: don't echo its subject back.
+      const subject = await labelGate(session, 'update_message', denySubject).echoableSubject(graph, `${base}/messages/${args.messageId}`, result.subject);
+      return { id: result.id, subject, webLink: result.webLink, ...(attachments.length ? { attachmentsAdded: attachments.length } : {}), status: 'updated' };
     },
   },
   {
@@ -1517,7 +1519,9 @@ const tools: ToolDef[] = [
       const destName = await resolveMailFolderName(graph, args.destinationFolderId, base);
       if (destName && await isPathDenied(tenantId, denySubject, 'mail', destName)) throw new ToolCallError('Destination folder restricted by deny list');
       const result = await graph.api(`${base}/messages/${args.messageId}/move`).post({ destinationId: args.destinationFolderId });
-      return { id: result.id, subject: result.subject, status: 'moved' };
+      // The move gives the message a new id; read the label from where it now is.
+      const subject = await labelGate(session, 'move_message', denySubject).echoableSubject(graph, `${base}/messages/${encodeURIComponent(String(result.id ?? ''))}`, result.subject);
+      return { id: result.id, subject, status: 'moved' };
     },
   },
   {
@@ -1922,7 +1926,8 @@ const tools: ToolDef[] = [
       // Outbound policy: an organizer's edit goes to every attendee as an update.
       await enforceEventUpdatePolicy(graph, getTenantIdFromSession(session), session.userId, apiPath, patch, args.attendees);
       const result = await graph.api(apiPath).patch(patch);
-      return { id: result.id, subject: result.subject, status: 'updated' };
+      const subject = await labelGate(session, 'update_event').echoableSubject(graph, apiPath, result.subject);
+      return { id: result.id, subject, status: 'updated' };
     },
   },
   {
@@ -2261,12 +2266,19 @@ const tools: ToolDef[] = [
       // Mirror find_meeting_times: the Prefer hint makes Graph honor the named
       // time zone for the window and the returned free/busy blocks.
       const result = await graph.api('/me/calendar/getSchedule').header('Prefer', `outlook.timezone="${tz}"`).post(body);
+      // Free/busy blocks carry no event id and no label, so a blocked event's
+      // subject can't be told apart from any other. While a label is blocked
+      // (or the policy can't be read), no subject is returned.
+      const subjectsWithheld = await labelGate(session, 'get_schedule').active();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       return (result.value ?? []).map((s: any) => ({
         scheduleId: s.scheduleId,
         availabilityView: s.availabilityView,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        busy: (s.scheduleItems ?? []).map((i: any) => ({ status: i.status, start: i.start, end: i.end, subject: i.subject })),
+        busy: (s.scheduleItems ?? []).map(
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          (i: any) => (subjectsWithheld ? { status: i.status, start: i.start, end: i.end } : { status: i.status, start: i.start, end: i.end, subject: i.subject }),
+        ),
+        ...(subjectsWithheld ? { subjectsWithheld: 'sensitivity label policy' } : {}),
         workingHours: s.workingHours ?? null,
         error: s.error?.message ?? null,
       }));

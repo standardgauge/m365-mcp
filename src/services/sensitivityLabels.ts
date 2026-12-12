@@ -249,13 +249,14 @@ export class LabelGate {
   }
 
   /** Write the audit row for a refusal. Identifiers and the label id only, never content. */
-  private audit(resource: string, refusal: NonNullable<Refusal>): void {
+  private audit(resource: string, refusal: NonNullable<Refusal>, withheld?: string): void {
+    const why = refusal.labelId ? `sensitivity label ${refusal.labelId} blocked` : `sensitivity label unreadable: ${refusal.detail}`;
     logAccess({
       ...auditActor({ ...this.ctx.session, tenantId: this.ctx.tenantId }),
       operation: this.ctx.operation,
       resource,
       result: 'denied',
-      reason: refusal.labelId ? `sensitivity label ${refusal.labelId} blocked` : `sensitivity label unreadable: ${refusal.detail}`,
+      reason: withheld ? `${withheld} withheld: ${why}` : why,
       source: this.ctx.source,
     });
   }
@@ -416,6 +417,25 @@ export class LabelGate {
       refusal = await this.judge([], 'Microsoft Graph could not read the item\'s label');
     }
     if (refusal) this.refuse(itemPath, refusal);
+  }
+
+  /**
+   * The subject a write may echo back for the message or event at `itemPath`
+   * (move, update): the subject, or undefined when the item's label is blocked
+   * or can't be read. The write itself has already happened; only the echo is
+   * withheld, and the withholding is audited.
+   */
+  async echoableSubject(graph: GraphLike, itemPath: string, subject: string | undefined): Promise<string | undefined> {
+    if (subject === undefined || !(await this.active())) return subject;
+    let refusal: Refusal;
+    try {
+      refusal = await this.judgeOutlookItem(await this.fetchOutlookLabels(graph, itemPath));
+    } catch {
+      refusal = await this.judge([], 'Microsoft Graph could not read the item\'s label');
+    }
+    if (!refusal) return subject;
+    this.audit(itemPath, refusal, 'subject');
+    return undefined;
   }
 
   /** Drop messages or events (by id under `collectionPath`, e.g. `/me/messages`) whose label is blocked or unreadable. */

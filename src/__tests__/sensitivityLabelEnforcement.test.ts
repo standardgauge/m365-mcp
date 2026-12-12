@@ -65,6 +65,12 @@ function graphApi(path: string) {
         return { value: { labels: labels.map((sensitivityLabelId) => ({ sensitivityLabelId })) } };
       }
       if (path.endsWith('/events')) return { id: 'e-new' };
+      // A move gives the message a new id: m1 lands as m1-moved.
+      const moved = /\/messages\/([^/]+)\/move$/.exec(path);
+      if (moved) return { id: `${moved[1]}-moved`, subject: `subject ${moved[1]}`, parentFolderId: 'f2' };
+      if (path === '/me/calendar/getSchedule') {
+        return { value: [{ scheduleId: 'a@example.com', availabilityView: '2', scheduleItems: [{ status: 'busy', subject: 'Board subject', start: { dateTime: 's' }, end: { dateTime: 'e' } }] }] };
+      }
       throw new Error(`unexpected POST ${path}`);
     },
     delete: async () => {
@@ -76,6 +82,10 @@ function graphApi(path: string) {
         if (body.name) fileName = body.name;
         return { id: 'item-1', name: fileName };
       }
+      const ev = /\/events\/([^/]+)$/.exec(path);
+      if (ev) return { id: ev[1], subject: 'Board subject' };
+      const msg = /\/messages\/([^/]+)$/.exec(path);
+      if (msg) return { id: msg[1], subject: `subject ${msg[1]}`, webLink: 'https://example.com/m' };
       throw new Error(`unexpected PATCH ${path}`);
     },
     get: async () => {
@@ -148,7 +158,9 @@ function attachmentFile(id: string): [string, Buffer] {
 
 const mockLogAccess = jest.fn();
 
-jest.mock('../services/labelPolicy.js', () => ({ loadBlockedLabelIds: async () => new Set([BLOCKED]) }));
+/** The tenant's blocked labels; emptied to test a tenant with nothing to enforce. */
+let mockBlocked: Set<string> = new Set();
+jest.mock('../services/labelPolicy.js', () => ({ loadBlockedLabelIds: async () => mockBlocked }));
 jest.mock('../services/telemetry.js', () => ({}));
 jest.mock('../services/authMiddleware.js', () => ({
   authenticateRequest: () => Promise.resolve({ userId: USER, session: SESSION } as unknown as AuthResult),
@@ -177,10 +189,15 @@ jest.mock('../services/denyList.js', () => ({
   filterDeniedPaths: (_t: string, _u: string, _s: string, items: unknown[]) => Promise.resolve(items),
 }));
 jest.mock('../services/mailboxOwner.js', () => ({ resolveDenySubject: async (_g: unknown, userId: string) => userId }));
+jest.mock('../services/containerResolver.js', () => ({
+  ...jest.requireActual<typeof import('../services/containerResolver.js')>('../services/containerResolver.js'),
+  resolveMailFolderName: () => Promise.resolve(null),
+}));
 jest.mock('../services/calendarAccess.js', () => ({ checkCalendarAccess: async () => null }));
 jest.mock('../services/outboundPolicy.js', () => ({
   ...jest.requireActual<typeof import('../services/outboundPolicy.js')>('../services/outboundPolicy.js'),
   enforceOutboundPolicy: () => Promise.resolve(),
+  enforceEventUpdatePolicy: () => Promise.resolve(),
 }));
 jest.mock('../services/tokenCache.js', () => ({
   getTenantId: () => Promise.resolve(TENANT),
@@ -198,6 +215,9 @@ import '../functions/mail/readMessage.js';
 import '../functions/onedrive/listOneDriveFolders.js';
 import '../functions/calendar/listEvents.js';
 import '../functions/mail/getAttachment.js';
+import '../functions/mail/moveMessage.js';
+import '../functions/mail/updateMessage.js';
+import '../functions/calendar/updateEvent.js';
 import { LABEL_REFUSAL_PREFIX } from '../services/sensitivityLabels.js';
 
 type Handler = (req: HttpRequest, ctx: InvocationContext) => Promise<{ status: number; jsonBody?: unknown }>;
@@ -226,7 +246,12 @@ function deniedRows(): Array<Record<string, unknown>> {
   return mockLogAccess.mock.calls.map((c) => c[0] as Record<string, unknown>).filter((r) => r.result === 'denied');
 }
 
+function restWrite(method: string, params: Record<string, string>, body: unknown): HttpRequest {
+  return { ...restRequest(params), method, json: () => Promise.resolve(body) } as unknown as HttpRequest;
+}
+
 beforeEach(() => {
+  mockBlocked = new Set([BLOCKED]);
   fileName = 'deal.docx';
   fileContent = Buffer.from(SECRET);
   fileLabels = [];
@@ -492,5 +517,84 @@ describe('mail and calendar', () => {
     expect(JSON.parse(r.text)).toMatchObject({ status: 'moved', eventId: 'e-new' });
     expect(graphCalls).toEqual(expect.arrayContaining(['POST /me/calendars/cal-b/events', 'DELETE /me/calendars/cal-a/events/e2']));
     expect(deniedRows()).toEqual([]);
+  });
+});
+
+describe('subjects echoed by writes and free/busy', () => {
+  it('MCP move_message withholds the subject of a blocked message, read at its new id, and audits it', async () => {
+    messageLabels = { 'm1-moved': msipLabelsHeader(BLOCKED) };
+    const r = await callTool('move_message', { messageId: 'm1', destinationFolderId: 'f2' });
+    expect(r.isError).toBe(false);
+    expect(JSON.parse(r.text)).toEqual({ id: 'm1-moved', status: 'moved' });
+    expect(deniedRows()[0]).toMatchObject({ operation: 'move_message', resource: '/me/messages/m1-moved', reason: `subject withheld: sensitivity label ${BLOCKED} blocked` });
+  });
+
+  it('MCP move_message returns the subject of an unlabelled message', async () => {
+    const r = await callTool('move_message', { messageId: 'm1', destinationFolderId: 'f2' });
+    expect(JSON.parse(r.text)).toEqual({ id: 'm1-moved', subject: 'subject m1', status: 'moved' });
+    expect(deniedRows()).toEqual([]);
+  });
+
+  it('MCP update_event withholds the subject of a blocked event', async () => {
+    const r = await callTool('update_event', { eventId: 'e1', location: 'Room 2' });
+    expect(r.isError).toBe(false);
+    expect(r.text).not.toContain('Board subject');
+    expect(deniedRows()[0]).toMatchObject({ operation: 'update_event', resource: '/me/events/e1' });
+  });
+
+  it('MCP update_event withholds the subject when the label cannot be read', async () => {
+    eventLabels = { e1: UNREADABLE };
+    const r = await callTool('update_event', { eventId: 'e1', location: 'Room 2' });
+    expect(r.text).not.toContain('Board subject');
+    expect(deniedRows()[0]).toMatchObject({ operation: 'update_event', reason: expect.stringMatching(/^subject withheld: sensitivity label unreadable/) });
+  });
+
+  it('MCP update_event returns the subject of an unlabelled event', async () => {
+    eventLabels = {};
+    const r = await callTool('update_event', { eventId: 'e2', location: 'Room 2' });
+    expect(JSON.parse(r.text)).toEqual({ id: 'e2', subject: 'Board subject', status: 'updated' });
+  });
+
+  it('MCP update_message withholds the subject of a blocked draft', async () => {
+    messageLabels = { m1: msipLabelsHeader(BLOCKED) };
+    const r = await callTool('update_message', { messageId: 'm1', body: 'new body' });
+    expect(r.isError).toBe(false);
+    expect(r.text).not.toContain('subject m1');
+    expect(deniedRows()[0]).toMatchObject({ operation: 'update_message', resource: '/me/messages/m1' });
+  });
+
+  it('MCP get_schedule returns no subjects while a label is blocked', async () => {
+    const r = await callTool('get_schedule', { schedules: ['a@example.com'], startDateTime: '2026-12-01T09:00:00', endDateTime: '2026-12-01T17:00:00' });
+    expect(r.isError).toBe(false);
+    expect(r.text).not.toContain('Board subject');
+    const [schedule] = JSON.parse(r.text) as Array<{ busy: Array<Record<string, unknown>>; subjectsWithheld?: string }>;
+    expect(schedule.busy).toEqual([{ status: 'busy', start: { dateTime: 's' }, end: { dateTime: 'e' } }]);
+    expect(schedule.subjectsWithheld).toBe('sensitivity label policy');
+  });
+
+  it('MCP get_schedule returns subjects when no label is blocked', async () => {
+    mockBlocked = new Set();
+    const r = await callTool('get_schedule', { schedules: ['a@example.com'], startDateTime: '2026-12-01T09:00:00', endDateTime: '2026-12-01T17:00:00' });
+    const [schedule] = JSON.parse(r.text) as Array<{ busy: Array<Record<string, unknown>>; subjectsWithheld?: string }>;
+    expect(schedule.busy[0].subject).toBe('Board subject');
+    expect(schedule.subjectsWithheld).toBeUndefined();
+  });
+
+  it('REST move, message update and event update withhold a blocked item\'s subject', async () => {
+    messageLabels = { 'm1-moved': msipLabelsHeader(BLOCKED), m2: msipLabelsHeader(BLOCKED) };
+    const moved = await route('moveMessage')(restWrite('POST', { messageId: 'm1' }, { destinationFolderId: 'f2' }), ctx);
+    expect(moved.status).toBe(200);
+    expect(JSON.stringify(moved.jsonBody)).not.toContain('subject m1');
+    const updated = await route('updateMessage')(restWrite('PATCH', { messageId: 'm2' }, { body: 'x' }), ctx);
+    expect(updated.status).toBe(200);
+    expect(JSON.stringify(updated.jsonBody)).not.toContain('subject m2');
+    const event = await route('updateEvent')(restWrite('PATCH', { eventId: 'e1' }, { location: 'Room 2' }), ctx);
+    expect(event.status).toBe(200);
+    expect(JSON.stringify(event.jsonBody)).not.toContain('Board subject');
+    expect(deniedRows().map((r) => [r.operation, r.resource])).toEqual([
+      ['mail.move', '/me/messages/m1-moved'],
+      ['mail.update', '/me/messages/m2'],
+      ['calendar.update', '/me/events/e1'],
+    ]);
   });
 });

@@ -80,11 +80,11 @@ These are gaps, stated so nobody reads them as covered.
   the model. Sensitivity label blocking (item 9) checks labels, not content, so
   unlabelled content is returned as Graph gives it to the user.
 - **Sensitivity labels are not checked everywhere.** Item 9 covers content
-  reads, previews, search hits, attachments, reply drafts, and the file, event
-  and attachment listings. Writes, moves and deletes of labelled items are not
-  refused (moving a blocked event is the one exception), `get_schedule`,
-  `move_message` and `update_event` return subjects unchecked (tracked
-  separately), and OneNote, Planner, Teams, contacts and SharePoint list items carry
+  reads, previews, search hits, attachments, reply drafts, the file, event
+  and attachment listings, subjects echoed by writes, and free/busy subjects.
+  Writes, moves and deletes of labelled items are not refused (moving a
+  blocked event is the one exception; a write that echoes a blocked item's
+  subject still goes ahead, with the subject left out of the response), and OneNote, Planner, Teams, contacts and SharePoint list items carry
   no label check. Only Office files (Open XML and legacy binary) and PDF are
   checked. The check also depends on the
   tenant having sensitivity labels for SharePoint and OneDrive turned on. Nothing
