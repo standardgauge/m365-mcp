@@ -50,3 +50,32 @@ CVE-2026-48502
 CVE-2026-48510
 CVE-2026-48512
 CVE-2026-48515
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Microsoft.AspNetCore.Mvc.NewtonsoftJson 10.0.0 (Functions host) — CVE-2026-133292
+#   Fixed upstream in: 10.0.16 / 11.0.1 (GHSA-ffhp-5cmr-mj35, published 2026-12-08)
+#   Re-review by:      2027-01-15  (or sooner if the base image is bumped)
+#
+# Why this is ignored rather than bumped:
+#   A standalone NuGet package reference of the Functions host itself
+#   (azure-functions-host/Microsoft.Azure.WebJobs.Script.WebHost.deps.json), not
+#   the shared .NET runtime and not anything under /home/site/wwwroot. No
+#   published host image carries the fix: 4.1055.300-8 (pinned), -17, and
+#   4.1056.250-2 (newest at the time of writing) all ship 10.0.0, and the host's
+#   own Directory.Packages.props on its dev branch still pins 10.0.0.
+#
+# Why it is not reachable without the host master key (CWE-407, CPU DoS):
+#   The vulnerable path is Newtonsoft-based MVC input deserialization of a
+#   request body. In the host, the only MVC actions that bind a body
+#   ([FromBody]) are the /admin controllers, and every one of them carries the
+#   AdminAuthLevel authorization policy. MVC runs authorization filters before
+#   model binding, so an unauthenticated request is refused before the body is
+#   read. HTTP-trigger traffic (this app's /mcp and /health) goes through the
+#   host's function invocation middleware to the Node worker, not through MVC
+#   input formatters. Detail: docs/trivy-suppressions.md.
+#
+# Trivy enforces the re-review date: from 2027-01-15 (UTC) the `exp:` below
+# lapses and the gate fails on this CVE again. To extend, re-review the
+# reasoning, then move this date and the one in docs/trivy-suppressions.md
+# together.
+CVE-2026-133292 exp:2027-01-15

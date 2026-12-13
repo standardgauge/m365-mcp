@@ -85,6 +85,76 @@ When the scan fails on `Microsoft.NETCore.App.Runtime` or
    advisory's fixed version.
 3. Bump `Dockerfile` and `Dockerfile.backend.dev` together, tag and digest.
 
+## Microsoft.AspNetCore.Mvc.NewtonsoftJson 10.0.0 in the Functions host
+
+**Suppressed ID:** CVE-2026-133292 (GHSA-ffhp-5cmr-mj35, HIGH, CVSS 7.5)
+**Fixed upstream in:** Microsoft.AspNetCore.Mvc.NewtonsoftJson 10.0.16 / 11.0.1
+**Re-review by:** 2027-01-15, or immediately when the base image is bumped.
+**Expiry:** enforced. The entry is `CVE-2026-133292 exp:2027-01-15`, so from
+2027-01-15 (UTC) Trivy stops honouring it and the app-layer gate fails again.
+
+### What broke
+
+The advisory was published on 2026-12-08 and reached Trivy's database a few days
+later. The first main pushes after that (2026-12-12) failed the app-layer gate on
+`azure-functions-host/Microsoft.Azure.WebJobs.Script.WebHost.deps.json`. Deploy
+was skipped on the canary fork, so the fork-sync canary gate held the other
+tenants' forks back, the same chain as the November runtime CVEs above.
+
+### Why this is suppressed when the runtime CVEs were patched
+
+The section above says a .NET finding in the host is patched, never suppressed.
+That rule is about the shared runtime (`Microsoft.NETCore.App`,
+`Microsoft.AspNetCore.App`), which Microsoft ships in newer host builds well
+ahead of the rolling tag. This finding is different in both respects:
+
+- It is a standalone NuGet package the host references, not the shared runtime.
+  A newer runtime does not change it; only a host release that bumps the
+  package reference does.
+- No such host release exists. `4.1055.300-8-node22` (pinned),
+  `4.1055.300-17-node22` and `4.1056.250-2-node22`, the newest builds at the
+  time, all ship 10.0.0 in the WebHost `deps.json`, and the host's
+  `Directory.Packages.props` on its `dev` branch still pins 10.0.0. There is no
+  tag to move to.
+
+### Reachability
+
+The advisory: Newtonsoft.Json-based MVC input deserialization keeps going after
+the model-state error limit is reached, so a crafted request body can burn CPU.
+The precondition is an attacker-supplied body reaching an MVC action that binds
+it with the Newtonsoft input formatter.
+
+In the host (`WebHostServiceCollectionExtensions` registers
+`AddMvc().AddNewtonsoftJson()`), the actions that bind a body with `[FromBody]`
+are all in the `/admin` controllers: `HostController` (scale status, log,
+state), `FunctionsController` (create/update, invoke), `InstanceController`
+(assign), `KeysController` and `ExtensionsController`. Every one carries the
+`AdminAuthLevel` authorization policy, at the method or the class. MVC runs
+authorization filters before model binding, so an unauthenticated request gets
+a 401 before the formatter reads its body. The anonymous `/admin/host/ping`
+binds no body.
+
+This app's own traffic, `/mcp` and `/health`, is HTTP-trigger traffic. The host
+routes it through its function invocation middleware to the Node worker; it
+never passes through an MVC input formatter.
+
+What remains is a caller who already holds the host master key, who can stop
+the host outright through the same admin API. The finding adds nothing to that.
+
+### Exit criteria
+
+Remove the entry once a host image ships Microsoft.AspNetCore.Mvc.NewtonsoftJson
+10.0.16 or later and the pin moves to it. To check a candidate, read
+`azure-functions-host/Microsoft.Azure.WebJobs.Script.WebHost.deps.json` from
+the image and look for the `Microsoft.AspNetCore.Mvc.NewtonsoftJson/<version>`
+key. If a host change starts binding request bodies on an anonymous route,
+the reachability argument above no longer holds: re-review then.
+
+If the date arrives with no fixed host image, the gate turning red is the
+reminder. Re-check the host images and the reachability argument, then move the
+`exp:` date in `.trivyignore` and the re-review date here in the same change.
+Do not drop `exp:` to make the failure go away.
+
 ## `uuid` < 11.1.1 via `@azure/msal-node` — retired
 
 `npm audit --omit=dev` used to report two linked moderates: `uuid` <11.1.1
