@@ -73,4 +73,9 @@ CVE-2026-48515
 #   read. HTTP-trigger traffic (this app's /mcp and /health) goes through the
 #   host's function invocation middleware to the Node worker, not through MVC
 #   input formatters. Detail: docs/trivy-suppressions.md.
-CVE-2026-133292
+#
+# Trivy enforces the re-review date: from 2027-01-15 (UTC) the `exp:` below
+# lapses and the gate fails on this CVE again. To extend, re-review the
+# reasoning, then move this date and the one in docs/trivy-suppressions.md
+# together.
+CVE-2026-133292 exp:2027-01-15
