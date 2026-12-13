@@ -90,6 +90,8 @@ When the scan fails on `Microsoft.NETCore.App.Runtime` or
 **Suppressed ID:** CVE-2026-133292 (GHSA-ffhp-5cmr-mj35, HIGH, CVSS 7.5)
 **Fixed upstream in:** Microsoft.AspNetCore.Mvc.NewtonsoftJson 10.0.16 / 11.0.1
 **Re-review by:** 2027-01-15, or immediately when the base image is bumped.
+**Expiry:** enforced. The entry is `CVE-2026-133292 exp:2027-01-15`, so from
+2027-01-15 (UTC) Trivy stops honouring it and the app-layer gate fails again.
 
 ### What broke
 
@@ -147,6 +149,11 @@ Remove the entry once a host image ships Microsoft.AspNetCore.Mvc.NewtonsoftJson
 the image and look for the `Microsoft.AspNetCore.Mvc.NewtonsoftJson/<version>`
 key. If a host change starts binding request bodies on an anonymous route,
 the reachability argument above no longer holds: re-review then.
+
+If the date arrives with no fixed host image, the gate turning red is the
+reminder. Re-check the host images and the reachability argument, then move the
+`exp:` date in `.trivyignore` and the re-review date here in the same change.
+Do not drop `exp:` to make the failure go away.
 
 ## `uuid` < 11.1.1 via `@azure/msal-node` — retired
 
