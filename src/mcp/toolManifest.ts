@@ -581,9 +581,10 @@ export const TOOLS: McpTool[] = [
   {
     name: 'search_mail',
     description:
-      'Search email messages in a mailbox, optionally scoped to a folder. `q` is free text matched as a ' +
-      'phrase against subject, body and sender; an email address or domain in `q` is also matched against ' +
-      'every participant. To find mail sent TO someone, pass `participant` or `to` — plain text in `q` does ' +
+      'Search email messages in a mailbox, optionally scoped to a folder. `q` is free text matched against ' +
+      'subject, body and sender; an email address or domain in `q` is also matched against every participant. ' +
+      'By default `q` is one exact phrase, so word order and adjacency decide the result; pass `match` = `all` ' +
+      'when every word should appear in any order (most multi-word searches), or `any` for alternatives. To find mail sent TO someone, pass `participant` or `to` — plain text in `q` does ' +
       'not match recipients on folder-scoped searches. Mailbox-wide results are relevance-ranked, not ' +
       'newest-first; use list_messages to enumerate the newest messages. Every response reports which ' +
       'fields were searched and how results are ordered, and a folder scan reports how far back it looked, ' +
@@ -593,7 +594,14 @@ export const TOOLS: McpTool[] = [
       {
         name: 'q',
         type: 'string',
-        description: 'Free-text query (phrase match on subject, body, sender). Optional when participant / from / to is given. KQL property syntax (received>=, from:, participants:) is rejected: use since / from / to / participant.',
+        description: 'Free-text query matched on subject, body and sender, as one phrase unless `match` says otherwise. Optional when participant / from / to is given. KQL property syntax (received>=, from:, participants:) is rejected: use since / from / to / participant.',
+        required: false,
+      },
+      {
+        name: 'match',
+        type: 'string',
+        description: "How the words in q combine. 'phrase' (default): q is one exact phrase, so word order and adjacency decide the result. 'all': every word must appear, in any order, anywhere in the searched fields; use this for a multi-word topic search, where a phrase would miss mail that words it differently. 'any': at least one word must appear. Each word is quoted on its own, so no word is read as KQL. At most 10 words for all / any.",
+        enum: ['phrase', 'all', 'any'],
         required: false,
       },
       {

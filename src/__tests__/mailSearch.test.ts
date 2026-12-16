@@ -28,7 +28,10 @@ import {
   isBareDomain,
   KQL_RESULT_CAP,
   listMessages,
+  matchTerms,
+  MAX_MATCH_TERMS,
   messageMatches,
+  parseMatch,
   parseSince,
   searchMail,
   toMessageSummary,
@@ -525,6 +528,131 @@ describe('searchMail — mailbox-wide,', () => {
     expect(out.notes.join(' ')).toMatch(/does not reliably match a bare domain/);
     const full = await searchMail(fakeGraph(() => ({ value: [msg('m1')] })).graph, { ...BASE, q: 'jdoe@fabrikam.com' });
     expect(full.notes.join(' ')).not.toMatch(/bare domain/);
+  });
+});
+
+
+// ── match: phrase / all / any ─────────────────────────────────────────────────
+
+describe('match', () => {
+  it('defaults to phrase and validates the mode', () => {
+    expect(parseMatch(undefined)).toBe('phrase');
+    expect(parseMatch('  ')).toBe('phrase');
+    expect(parseMatch('ALL')).toBe('all');
+    expect(parseMatch('any')).toBe('any');
+    expect(() => parseMatch('fuzzy')).toThrow(/match must be one of phrase, all, any/);
+  });
+
+  it('a call without match builds exactly the KQL it built before', () => {
+    expect(buildMailKql({ q: 'quarterly budget review' })).toBe('"quarterly budget review"');
+    expect(buildMailKql({ q: 'quarterly budget review', match: 'phrase' })).toBe('"quarterly budget review"');
+  });
+
+  it('all quotes each word and joins with AND; any joins with OR', () => {
+    expect(buildMailKql({ q: 'budget review', match: 'all' })).toBe('("budget" AND "review")');
+    expect(buildMailKql({ q: 'budget review', match: 'any' })).toBe('("budget" OR "review")');
+    expect(buildMailKql({ q: 'budget review', match: 'all', to: 'fabrikam.com' })).toBe(
+      '("budget" AND "review") AND recipients:"fabrikam.com"',
+    );
+  });
+
+  it('reversing the words of an all-terms query sends the same KQL', () => {
+    const words = ['offsite', 'agenda', 'draft', 'venue'];
+    const forward = buildMailKql({ q: words.join(' '), match: 'all' });
+    expect(buildMailKql({ q: [...words].reverse().join(' '), match: 'all' })).toBe(forward);
+    expect(buildMailKql({ q: 'Agenda offsite  AGENDA', match: 'all' })).toBe('("Agenda" AND "offsite")');
+  });
+
+  it('a single word is the same query in every mode, address widening included', () => {
+    expect(buildMailKql({ q: 'budget', match: 'all' })).toBe('"budget"');
+    expect(buildMailKql({ q: 'fabrikam.com', match: 'any' })).toBe('("fabrikam.com" OR participants:"fabrikam.com")');
+  });
+
+  it('no word can escape its quotes into KQL', () => {
+    expect(buildMailKql({ q: 'x" OR "boss', match: 'all' })).toBe('("boss" AND "OR" AND "x")');
+    expect(buildMailKql({ q: 'a" NOT b\\', match: 'any' })).toBe('("a" OR "b" OR "NOT")');
+    expect(matchTerms('"" \\ "')).toEqual([]);
+    expect(() => buildMailKql({ q: '"" \\', match: 'all' })).toThrow(/no words to match/);
+  });
+
+  it('still rejects KQL property syntax in every mode', () => {
+    expect(() => buildMailKql({ q: 'roadmap from:alice', match: 'all' })).toThrow(/KQL property syntax/);
+    expect(() => buildMailKql({ q: 'received>=2026-01-01 x', match: 'any' })).toThrow(/since/);
+  });
+
+  it('caps the number of words', () => {
+    const many = Array.from({ length: MAX_MATCH_TERMS + 1 }, (_, i) => `w${i}`).join(' ');
+    expect(() => buildMailKql({ q: many, match: 'all' })).toThrow(/at most 10 words/);
+  });
+
+  it('the scan matcher applies all and any per word, in any order', () => {
+    const m = msg('m1', { subject: 'Venue for the offsite', bodyPreview: 'draft agenda attached' });
+    expect(messageMatches(m, { q: 'offsite agenda' })).toBe(false);
+    expect(messageMatches(m, { q: 'offsite agenda', match: 'all' })).toBe(true);
+    expect(messageMatches(m, { q: 'agenda offsite', match: 'all' })).toBe(true);
+    expect(messageMatches(m, { q: 'offsite agenda budget', match: 'all' })).toBe(false);
+    expect(messageMatches(m, { q: 'budget agenda', match: 'any' })).toBe(true);
+    expect(messageMatches(m, { q: 'budget invoice', match: 'any' })).toBe(false);
+    expect(messageMatches(m, { q: 'offsite fabrikam', match: 'all' })).toBe(true); // a word may match an address
+  });
+
+  it('reversing the words of an all-terms scan returns the same set', async () => {
+    const page: Page = {
+      value: [
+        msg('a', { subject: 'offsite agenda' }),
+        msg('b', { subject: 'agenda', bodyPreview: 'for the offsite' }),
+        msg('c', { subject: 'offsite only' }),
+      ],
+    };
+    const run = async (q: string) => {
+      const { graph } = fakeGraph(() => page);
+      const out = await searchMail(graph, { ...BASE, folderId: 'sent', q, match: 'all', since: '2026-01-01' });
+      return out.messages.map((x) => x.id).sort();
+    };
+    expect(await run('offsite agenda')).toEqual(['a', 'b']);
+    expect(await run('agenda offsite')).toEqual(['a', 'b']);
+  });
+
+  it('the folder $filter gets one subject/sender clause per word', async () => {
+    const { graph, calls } = fakeGraph(() => ({ value: [] }));
+    const out = await searchMail(graph, { ...BASE, folderId: 'sent', q: "O'Brien budget", match: 'all' });
+    expect(calls[0].search).toBeUndefined();
+    expect(calls[0].filter).toBe(
+      "(contains(subject,'budget') or contains(from/emailAddress/address,'budget') or contains(from/emailAddress/name,'budget')) and " +
+      "(contains(subject,'O''Brien') or contains(from/emailAddress/address,'O''Brien') or contains(from/emailAddress/name,'O''Brien'))",
+    );
+    expect(out.strategy).toBe('filter');
+    expect(out.match).toBe('all');
+
+    const anyRun = fakeGraph(() => ({ value: [] }));
+    await searchMail(anyRun.graph, { ...BASE, folderId: 'sent', q: 'budget review', match: 'any' });
+    expect(anyRun.calls[0].filter).toMatch(/\) or \(/);
+  });
+
+  it('a folder $filter without match is unchanged', async () => {
+    const { graph, calls } = fakeGraph(() => ({ value: [] }));
+    await searchMail(graph, { ...BASE, folderId: 'sent', q: 'budget review' });
+    expect(calls[0].filter).toBe(
+      "contains(subject,'budget review') or contains(from/emailAddress/address,'budget review') or contains(from/emailAddress/name,'budget review')",
+    );
+  });
+
+  it('a refused per-word folder $filter falls back to the scan', async () => {
+    const { graph, calls } = fakeGraph((_c, i) => (i === 0 ? new Error('InefficientFilter') : { value: [msg('hit', { subject: 'budget review' })] }));
+    const out = await searchMail(graph, { ...BASE, folderId: 'sent', q: 'review budget', match: 'all' });
+    expect(calls[1].orderby).toBe('receivedDateTime desc');
+    expect(out.strategy).toBe('scan');
+    expect(out.messages.map((x) => x.id)).toEqual(['hit']);
+    expect(out.notes[0]).toMatch(/\$filter failed \(InefficientFilter\); fell back to a scan/);
+  });
+
+  it('the outcome says which mode ran, and only when q was given', async () => {
+    const { graph, calls } = fakeGraph(() => ({ value: [] }));
+    expect((await searchMail(graph, { ...BASE, q: 'budget review' })).match).toBe('phrase');
+    const all = await searchMail(graph, { ...BASE, q: 'budget review', match: 'all' });
+    expect(all.match).toBe('all');
+    expect(kqlOf(calls[1].search)).toBe('("budget" AND "review")');
+    expect((await searchMail(graph, { ...BASE, to: 'fabrikam.com', match: 'all' })).match).toBeUndefined();
   });
 });
 
