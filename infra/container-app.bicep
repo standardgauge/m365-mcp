@@ -29,6 +29,10 @@ param settingsBackupRetentionState string = 'Unlocked'
 
 @description('Action group for the "settings change without a snapshot" alert. Optional.')
 param settingsBackupAlertActionGroupId string = ''
+@description('Replicas kept running at all times. 1 is the default; 2 keeps a second replica up so one crash does not cut every user off while a replacement starts, at the cost of a second always-on replica (docs/operations-runbook.md, Scaling).')
+@minValue(1)
+@maxValue(3)
+param minReplicas int = 1
 
 // ── Secrets (passed in at deploy time — never hard-code) ──────────────────────
 @secure()
@@ -337,7 +341,7 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
         }
       ]
       scale: {
-        minReplicas: 1
+        minReplicas: minReplicas
         maxReplicas: 3
         rules: [
           {

@@ -13,6 +13,7 @@ import AgentKeyPolicy from './components/AgentKeyPolicy';
 import AuditLog from './components/AuditLog';
 import ReadinessChecks from './components/ReadinessChecks';
 import SettingsBackup from './components/SettingsBackup';
+import SettingsIntegrity from './components/SettingsIntegrity';
 import { readRuntimeConfig } from './runtimeConfig';
 
 // Instance display name is injected by the Azure Function serving index.html.
@@ -190,6 +191,7 @@ function AppContent() {
       <main className="main-content">
         {view === 'admin' ? (
           <div className="admin-view">
+            <SettingsIntegrity userId={userId} />
             <ReadinessChecks />
             <CollapsibleSection storageKey="connected-services" title="Connected Services">
               <ConnectedServices

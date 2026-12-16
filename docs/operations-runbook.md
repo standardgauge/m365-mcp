@@ -104,7 +104,7 @@ Portal path: **rg-m365-mcp → m365-mcp → Metrics**
 
   * **Requests** — request volume and HTTP status code distribution. Spike in 5xx indicates an application error.
   * **CPU utilization** and **Memory utilization** — normal idle: <10% CPU, <300 MiB. Sustained >80% CPU warrants investigation or scale-up.
-  * **Replica count** — should stay at 1 during normal operation. Replicas will scale up to 3 under load (20 concurrent requests per replica threshold).
+  * **Replica count** — at rest it equals the app's minimum replicas, 1 by default or 2 on an instance that keeps a second replica running ([Scaling](#scaling)). It rises to at most 3 under load (20 concurrent requests per replica). A count below the minimum means a replica crashed and its replacement has not started yet.
   * **Response latency** — P99 above 5 seconds during non-heavy-Graph calls indicates a problem.
 
 
@@ -704,6 +704,58 @@ az storage account show -n stm365mcp -g rg-m365-mcp --query "statusOfPrimary" -o
 
 A role assignment made a moment ago can take a few minutes to apply.
 
+### Issue: every call is refused with "This deployment's settings are missing from storage"
+
+A settings table was deleted, emptied or recreated, or a tenant-wide settings
+row was deleted, after the tenant had been set up. Every settings reader treats
+a missing row as "never configured", which would lift the deny lists, read-only
+services, allowed sites, outbound policy and enforced draft mode without a
+word, so the server refuses every Microsoft 365 call for the tenant instead
+([`settingsIntegrity.ts`](../src/services/settingsIntegrity.ts)). MCP tool calls
+return the message above; REST data routes answer 403 with it. A storage outage
+is a different case: the check could not read storage, and the answer is a 503
+saying so.
+
+How it knows. Each tenant has a marker in the `DeploymentMarker` table, outside
+the settings tables, and one row per settings table that is always there once
+the marker is: the tenant-wide row itself (`serviceSettings` `enabledServices`,
+`readOnlyServices`, `allowedSites`, `agentKeyPolicy`; `OutboundPolicy` and
+`EmailOutputModePolicy` `__tenant__`), or a `__settings_sentinel__` row in the
+tables that hold one row per entry or per user (`GlobalDenyList`,
+`UserDenyList`, `UserServiceOverrides`, `UserMailConfig`). Nothing in the server
+deletes them; clearing a list from the console writes an empty list. Do not
+delete them by hand.
+
+**Alert.** Each replica logs at most one line per tenant every five minutes while
+it is refusing calls:
+
+```
+ContainerAppConsoleLogs_CL
+| where Log_s startswith "[settings-integrity] ALERT"
+```
+
+The line names the missing rows as `table/row`.
+
+**Recovery.**
+
+  1. Open the admin console. A **Settings missing** card at the top of the
+     Admin view lists what is missing. The console works while the refusal is on.
+  2. Restore the settings: from a backup, or by entering them again in the
+     console.
+  3. Select **Confirm settings**. Anything still missing is written back at its
+     default, which for the deny lists and overrides is empty, and calls are
+     allowed again on the next request. The confirmation is in the audit log as
+     `policy.settings.confirm`, with the rows that were missing.
+
+Confirming without restoring is the way to accept that the lost settings stay
+empty. From a script, `POST /api/manage/settings-integrity` with
+`{"confirm": true}` does the same; `GET` on the same route returns the state.
+
+**What it cannot see.** If the `DeploymentMarker` table is lost along with the
+settings, for example a new storage account, the tenant reads as a new install.
+A single user's row lost from a per-user table, with the table's sentinel row
+still there, is not detected either.
+
 ### Issue: OAuth redirect URI mismatch (after domain change)
 ```
 # Update the secrets and create a new revision
@@ -735,9 +787,88 @@ need the active revision name, the working form is
 
 ### Current configuration
 
-  * **Min replicas:** 1 (keeps at least one instance warm — avoids cold start for users)
+  * **Min replicas:** 1 by default, set by the Bicep `minReplicas` parameter. 1 keeps one replica warm, so users never wait on a cold start. 2 keeps a second one running as well ([below](#keeping-a-second-replica-running)).
   * **Max replicas:** 3
   * **Scale trigger:** HTTP concurrent requests ≥20 per replica
+
+Read what the app is actually running, not what the template says:
+
+```
+az containerapp show -n m365-mcp -g rg-m365-mcp \
+  --query "properties.template.scale.{min:minReplicas,max:maxReplicas}" -o table
+```
+
+### Keeping a second replica running
+
+With one replica, a crash cuts every user off until the platform starts a
+replacement, which takes as long as a cold start (10-30 seconds, longer if the
+image has to be pulled again). With `minReplicas` at 2 the other replica keeps
+serving: the requests that were running on the replica that died fail, and the
+next ones go to the survivor. Every session, the MSAL token cache, agent keys
+and the policy tables are in Table Storage, so the survivor serves the same
+users with nothing to sign in again.
+
+**What it costs.** One more replica of 0.5 vCPU and 1 GiB, running all month.
+At the Consumption list prices for East US when this was written (vCPU $0.000024
+per second active and $0.000003 idle, memory $0.000003 per GiB-second either
+way), a 30-day month is about **$11.66** for a replica that sits idle and
+**$38.88** for one that is busy the whole time. A second replica splits the
+traffic with the first, so the real figure lands between the two; budget the
+higher one. Request charges do not change, since the same requests are only
+split two ways. Prices vary by region and change; check the Container Apps
+pricing page for yours.
+
+**What it does not cover.**
+
+- Requests that were running on the replica that died fail. Clients retry
+  them.
+- A device-code sign-in (`/api/auth/device`) polls Entra from the replica it
+  started on. If that replica dies before the user finishes, the sign-in is
+  lost and has to be started again. Browser sign-in has no such state: the
+  PKCE verifier, nonce and state travel in cookies, so `/api/auth/login` and
+  `/api/auth/callback` can land on different replicas.
+- Logout and session purges reach the other replica within
+  `SESSION_REVALIDATE_MS` (30 seconds), the same bound as with three replicas
+  under load: it re-reads a cached session from storage at most that often.
+  Agent-key revocation is checked against the key row on every request; in
+  the check below the other replica refused a revoked key on the very next
+  request. The documented bound is still 30 seconds ([agent
+  keys](agent-api-keys.md#how-fast-a-revocation-takes-effect)).
+- Each replica counts the rate limits on its own, so one client address can
+  reach twice each limit at all times, not only under load ([rate
+  limiting](#rate-limiting-and-ingress-restriction)).
+
+These were checked against two replicas sharing one store, with one of them
+killed while requests were running: `dev/two-replica-check.js` runs the same
+checks locally.
+
+**New install.** Pass the parameter to the template, `infra/main.bicep` or
+`infra/container-app.bicep`:
+
+```
+az deployment group create --resource-group "$RG" \
+  --template-file infra/main.bicep \
+  --parameters ... minReplicas=2
+```
+
+**Existing install.** The deploy workflow does not apply Bicep, so set it on the
+app:
+
+```
+az containerapp update -n m365-mcp -g rg-m365-mcp --min-replicas 2
+```
+
+This creates a new revision with the same image and settings. To go back to
+one, run it again with `--min-replicas 1`.
+
+**A deploy does not reset it.** The deploy workflow and `infra/deploy.sh`
+change only the image (and, in the workflow, the ingress port and the
+container's probes); none of them sets the scale block, and
+`src/__tests__/minReplicasInvariant.test.ts` fails if one starts to. A re-run
+of the **template** is different: it applies its own `minReplicas`, which is 1
+unless you pass it. If you re-run the template on an instance that keeps two
+replicas, pass `minReplicas=2` again, then read the value back with the
+command above.
 
 
 
@@ -802,15 +933,17 @@ Things to know:
     restarts or a revision that rolls. With the template's `maxReplicas: 3` the
     worst-case ceiling per address per minute is:
 
-    | Route | One replica | Three replicas |
-    |---|---|---|
-    | `login` | 30 | 90 |
-    | `device` | 10 | 30 |
-    | `install-poll` | 120 | 360 |
-    | `install-confirm` | 30 | 90 |
-    | `mcp` | 1200 | 3600 |
+    | Route | One replica | Two replicas | Three replicas |
+    |---|---|---|---|
+    | `login` | 30 | 60 | 90 |
+    | `device` | 10 | 20 | 30 |
+    | `install-poll` | 120 | 240 | 360 |
+    | `install-confirm` | 30 | 60 | 90 |
+    | `mcp` | 1200 | 2400 | 3600 |
 
-    Raise `--max-replicas` and the ceiling rises with it. A source spread over
+    An instance that keeps a second replica running (`minReplicas` 2) is
+    always in the two-replica column, not only under load. Raise
+    `--max-replicas` and the ceiling rises with it. A source spread over
     many addresses is not slowed at all. Both are why a production instance
     puts an edge limit in front ([below](#production-ingress-edge-rate-limit-and-body-size)).
   * **Client address.** The limiter keys on the entry the ingress appended to

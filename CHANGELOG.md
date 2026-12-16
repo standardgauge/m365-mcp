@@ -48,6 +48,14 @@ forward on its image alone.
   writes each row only if it is unchanged since it was read, and stops rather
   than overwrite a change that lands while it runs.
 
+- A `minReplicas` parameter on `infra/main.bicep` and
+  `infra/container-app.bicep`, default 1, so a deployment can keep a second
+  replica running and a crash no longer cuts every user off until a
+  replacement starts. An existing install sets it with `az containerapp update
+  --min-replicas 2`; deploys leave it alone. Cost, and what two replicas do to
+  the per-address rate limits, are in the operations runbook (Scaling). A local
+  check, `dev/two-replica-check.js`, runs sign-in, device-code sign-in, logout
+  and agent-key revocation across two replicas and kills one under load.
 - A release process: `vX.Y.Z` tags, this changelog, and
   `scripts/release-check.sh`, which CI runs on every pull request and the
   release workflow runs against the tag before it builds anything
@@ -119,6 +127,20 @@ forward on its image alone.
 
 ### Security
 
+- Lost settings no longer lift every restriction. A settings table that is
+  deleted, emptied or recreated read exactly like a new install: empty deny
+  lists, no read-only services, outbound policy `allow`, draft mode not
+  enforced. Each tenant now has a marker in its own table (`DeploymentMarker`)
+  and a row in each settings table that is always there once the marker is. If
+  the marker is there and a row is not, every Microsoft 365 call for the tenant
+  is refused with the reason, a `[settings-integrity] ALERT` line is logged,
+  and the admin console lists what is missing. The console keeps working, so an
+  administrator restores the settings and then confirms them
+  (`POST /api/manage/settings-integrity`), which writes back anything still
+  missing at its default. A new install and an existing install upgrading get
+  their marker on first use with nothing to do, and clearing a list from the
+  console is not affected
+  ([operations runbook](docs/operations-runbook.md#issue-every-call-is-refused-with-this-deployments-settings-are-missing-from-storage)).
 - Sensitivity label blocking no longer decides by file extension alone. A
   labelled document renamed to an extension that carries no label (for example
   `move_onedrive_item` with `newName: "report.zip"`), or attached to mail as
