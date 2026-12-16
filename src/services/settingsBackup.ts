@@ -174,6 +174,20 @@ export async function noteSettingsChanged(operation: string, lease?: SettingsLea
 export type SettingsFence = () => Promise<void>;
 
 /**
+ * Run several settings mutations in parallel and wait for every one of them
+ * to finish before reporting. A setter that changes more than one row uses it
+ * inside withSettingsWrite instead of Promise.all, which rejects on the first
+ * failure while the others are still in flight: withSettingsWrite would then
+ * snapshot before a slower sibling landed, and the state that sibling left
+ * would have no restore point. Rethrows the first failure, in launch order.
+ */
+export async function settleSettingsMutations(mutations: ReadonlyArray<Promise<unknown>>): Promise<void> {
+  const results = await Promise.allSettled(mutations);
+  const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (failed) throw failed.reason;
+}
+
+/**
  * Run one settings write and its snapshot under the settings lease. Every
  * settings setter goes through this. The lease is taken before `write` and let
  * go after the snapshot, so no other write, on any replica, lands in between:

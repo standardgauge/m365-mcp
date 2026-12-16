@@ -98,6 +98,7 @@ beforeEach(() => {
   memoryTables.afterWrite = null;
   memoryTables.beforeGet = null;
   memoryTables.beforeList = null;
+  memoryTables.beforeDelete = null;
   store = new MemorySnapshotStore();
   setSnapshotStoreForTests(store);
   resetSettingsBackupStateForTests();
@@ -359,6 +360,47 @@ describe('backup on change', () => {
     expect(refs).toHaveLength(before + 1);
     const latest = parseSnapshot(await store.get(refs[0].name));
     expect(latest.reason).toBe('change');
+    expect(canonicalJson(latest.tables)).toBe(canonicalJson(await settings()));
+    expect((await settingsBackupStatus()).changeWithoutSnapshot).toBe(false);
+  });
+
+  it('waits for every parallel delete of a failed clear before it snapshots', async () => {
+    await addUserDenyEntry(ALICE, 'sharepoint', '/sites/hr/Private', 'Alice');
+    await addUserDenyEntry(ALICE, 'sharepoint', '/sites/legal', 'Alice');
+    await addUserDenyEntry(ALICE, 'sharepoint', '/sites/board', 'Alice');
+    const before = (await listSnapshotRefs(store)).length;
+    // The first delete is slow and lands after the second has failed.
+    let releaseSlow!: () => void;
+    const slow = new Promise<void>((resolve) => { releaseSlow = resolve; });
+    let secondFailed!: () => void;
+    const failedSeen = new Promise<void>((resolve) => { secondFailed = resolve; });
+    let deletes = 0;
+    memoryTables.beforeDelete = async (table) => {
+      if (table !== 'UserDenyList') return;
+      deletes += 1;
+      if (deletes === 1) await slow;
+      if (deletes === 2) {
+        secondFailed();
+        throw new Error('request timed out');
+      }
+    };
+    let settled = false;
+    const clearing = clearUserDenyList(ALICE, 'sharepoint').finally(() => { settled = true; });
+    clearing.catch(() => undefined);
+    await failedSeen;
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    // Promise.all would have rejected and snapshotted by now, with the slow
+    // delete still in flight.
+    expect(settled).toBe(false);
+    expect(await listSnapshotRefs(store)).toHaveLength(before);
+    releaseSlow();
+    await expect(clearing).rejects.toThrow('request timed out');
+    memoryTables.beforeDelete = null;
+    const refs = await listSnapshotRefs(store);
+    expect(refs).toHaveLength(before + 1);
+    const latest = parseSnapshot(await store.get(refs[0].name));
+    expect(latest.reason).toBe('change');
+    // The slow delete landed before the snapshot, so it is the final state.
     expect(canonicalJson(latest.tables)).toBe(canonicalJson(await settings()));
     expect((await settingsBackupStatus()).changeWithoutSnapshot).toBe(false);
   });

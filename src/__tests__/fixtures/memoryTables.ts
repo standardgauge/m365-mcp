@@ -29,6 +29,8 @@ class MemoryTables {
   beforeGet: ((table: string) => void | Promise<void>) | null = null;
   /** Awaited before every list of a table; use it to land a write in the middle of a multi-table read. */
   beforeList: ((table: string) => void | Promise<void>) | null = null;
+  /** Awaited before every delete; use it to hold one of several parallel deletes in flight. */
+  beforeDelete: ((table: string, entity: { partitionKey: string; rowKey: string }) => void | Promise<void>) | null = null;
   private clock = 0;
 
   /**
@@ -121,6 +123,7 @@ class FakeTableClient {
   }
 
   async deleteEntity(pk: string, rk: string, opts: { etag?: string } = {}): Promise<void> {
+    await memoryTables.beforeDelete?.(this.name, { partitionKey: pk, rowKey: rk });
     const t = memoryTables.table(this.name);
     memoryTables.beforeWrite?.(this.name, 'delete', { partitionKey: pk, rowKey: rk });
     const existing = t.get(key(pk, rk));

@@ -72,8 +72,10 @@ storage. A storage call can commit and then fail because its response was lost
 or timed out, and a change that touches several rows can fail after some of
 them landed. Either way the server records the change time and snapshots
 whatever is in the tables before it reports the failure, so a change that may
-have landed is never left without a restore point. A write that fails before
-it changes anything records nothing.
+have landed is never left without a restore point. A change that deletes
+several rows in parallel waits for every delete to finish, failed or not,
+before it snapshots, so a slow delete cannot land after the snapshot. A write
+that fails before it changes anything records nothing.
 
 Every change gets a snapshot of exactly the state it left. Each settings write
 holds the settings lease (a row in `settingsBackupState`, the same one a

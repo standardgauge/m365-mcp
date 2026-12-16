@@ -1,6 +1,6 @@
 import { TableClient, TableEntity, odata } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
-import { withSettingsWrite } from './settingsBackup.js';
+import { settleSettingsMutations, withSettingsWrite } from './settingsBackup.js';
 import { currentAgentKeyId } from './clientAddress.js';
 
 const GLOBAL_TABLE = 'GlobalDenyList';
@@ -202,7 +202,7 @@ export async function clearUserDenyList(
     if (entries.length === 0) return;
     const client = getTableClient(USER_TABLE);
     await fence();
-    await Promise.all(entries.map((e) => client.deleteEntity(e.partitionKey, e.rowKey)));
+    await settleSettingsMutations(entries.map((e) => client.deleteEntity(e.partitionKey, e.rowKey)));
   });
 }
 
@@ -230,7 +230,7 @@ export function isAgentKeyDenySubject(subject: string): boolean {
 /** Delete every deny entry a key carries, across all types. */
 export async function clearAgentKeyDenyEntries(keyId: string): Promise<void> {
   const subject = agentKeyDenySubject(keyId);
-  await Promise.all(DENY_LIST_TYPES.map((type) => clearUserDenyList(subject, type)));
+  await settleSettingsMutations(DENY_LIST_TYPES.map((type) => clearUserDenyList(subject, type)));
 }
 
 // ── Config-driven default deny lists ──────────────────────────────────────────
