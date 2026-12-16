@@ -67,6 +67,13 @@ forward on its image alone.
   first. [docs/zone-redundancy.md](docs/zone-redundancy.md) covers the option
   and the move, which keeps the storage account and keys so nobody signs in
   again, and its way back.
+- `scripts/work-iq-probe.js`, run by hand and never by the server: it calls
+  Microsoft Work IQ's `retrieve` for mail, tries each result field as a Graph
+  message id through `read_message` with a read-only agent key of the same
+  person, and prints how many mapped, the latency, and any cost the API shows.
+  It prints numbers only and stops at 100 calls. A replay fixture runs it with
+  no tenant. See [docs/work-iq-probe.md](docs/work-iq-probe.md). No tool,
+  route or setting changes.
 - A `minReplicas` parameter on `infra/main.bicep` and
   `infra/container-app.bicep`, default 1, so a deployment can keep a second
   replica running and a crash no longer cuts every user off until a

@@ -1,0 +1,108 @@
+{
+  "_comment": "Synthetic Work IQ retrieve responses and server reads for scripts/work-iq-probe.js --replay. Every name, id and passage is invented. Shapes follow Microsoft's published retrieve response.",
+  "queries": [
+    "What did the vendor say about the renewal quote?",
+    "Where is the signed scope for the migration?"
+  ],
+  "workiq": {
+    "claims": { "oid": "00000000-0000-0000-0000-00000000a11c", "tid": "00000000-0000-0000-0000-0000000000f0", "scp": "WorkIQAgent.Ask" },
+    "tools": ["ask", "retrieve"],
+    "calls": [
+      {
+        "delayMs": 12,
+        "result": {
+          "content": [],
+          "isError": false,
+          "structuredContent": {
+            "application/vnd.ms-workiq.retrieval": {
+              "results": [
+                {
+                  "id": "h1",
+                  "markdown": "CANARY-PASSAGE-1 Fabrikam renewal quote attached, valid until March. [^h1]",
+                  "resourceId": "AAMkAGVmMDEzMTM4LTZmYWUtNDdkNC1hMDZiLTU1OGY5OTZhYmY4OABGAAAAAAAiQ8W967B7TKBjgx9rVEURBwAiIsqMbYjsT5e_T7KzowPTAAAAAAEMAAAiIsqMbYjsT5e_T7KzowPTAAAYbvZDAAA=",
+                  "webUrl": "https://outlook.office365.com/owa/?ItemID=AAMkAGVmMDEzMTM4LTZmYWUtNDdkNC1hMDZiLTU1OGY5OTZhYmY4OABGAAAAAAAiQ8W967B7TKBjgx9rVEURBwAiIsqMbYjsT5e%2FT7KzowPTAAAAAAEMAAAiIsqMbYjsT5e%2FT7KzowPTAAAYbvZDAAA%3D&exvsurl=1&viewmodel=ReadMessageItem",
+                  "entityType": "Message",
+                  "contentProtection": "allowed",
+                  "resourceMetadata": { "email": { "subject": "CANARY-SUBJECT-1 Renewal quote", "from": "megan@fabrikam.com", "occurrenceTime": "2026-03-04T17:20:00Z" } },
+                  "relevanceScore": 0.88
+                },
+                {
+                  "id": "h2",
+                  "markdown": "CANARY-PASSAGE-2 Draft statement of work for the migration. [^h2]",
+                  "resourceId": "01ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                  "webUrl": "https://fabrikam.sharepoint.com/sites/Projects/Shared%20Documents/sow.docx",
+                  "entityUrl": "/drives/b!example/items/01ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                  "entityType": "Files",
+                  "driveId": "b!example",
+                  "itemId": "01ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                  "resourceMetadata": { "document": { "title": "CANARY-TITLE-2 SOW", "authorName": "Adele Vance" } },
+                  "relevanceScore": 0.71
+                }
+              ],
+              "resultCount": 2,
+              "stoppedReason": "completed",
+              "conversationId": "11111111-2222-3333-4444-555555555555"
+            }
+          }
+        }
+      },
+      {
+        "delayMs": 20,
+        "result": {
+          "content": [],
+          "isError": false,
+          "structuredContent": {
+            "application/vnd.ms-workiq.retrieval": {
+              "results": [
+                {
+                  "id": "h1",
+                  "markdown": "CANARY-PASSAGE-3 We agreed the scope in the call last week. [^h1]",
+                  "messageId": "<CANARY-IMID-3@fabrikam.com>",
+                  "resourceId": "AAMkAGVmMDEzMTM4LTZmYWUtNDdkNC1hMDZiLTU1OGY5OTZhYmY4OABGAAAAAAAiQ8W967B7TKBjgx9rVEURBwAiIsqMbYjsT5e_T7KzowPTAAAAAAEMAAAiIsqMbYjsT5e_T7KzowPTAAAYbvZEAAA=",
+                  "entityType": "Message",
+                  "resourceMetadata": { "email": { "subject": "CANARY-SUBJECT-3 Scope", "occurrenceTime": "2026-04-10T09:00:00Z" } },
+                  "relevanceScore": 0.64
+                },
+                {
+                  "id": "h2",
+                  "markdown": "CANARY-PASSAGE-4 Teams chat about the scope. [^h2]",
+                  "chatId": "19:example@thread.v2",
+                  "messageId": "1700000000000",
+                  "entityType": "TeamsMessage",
+                  "relevanceScore": 0.4
+                }
+              ],
+              "resultCount": 2,
+              "stoppedReason": "completed"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "server": {
+    "userId": "00000000-0000-0000-0000-00000000a11c",
+    "tools": ["list_folders_mail", "search_mail", "read_message"],
+    "readDelayMs": 3,
+    "messages": {
+      "AAMkAGVmMDEzMTM4LTZmYWUtNDdkNC1hMDZiLTU1OGY5OTZhYmY4OABGAAAAAAAiQ8W967B7TKBjgx9rVEURBwAiIsqMbYjsT5e_T7KzowPTAAAAAAEMAAAiIsqMbYjsT5e_T7KzowPTAAAYbvZDAAA=": {
+        "id": "AAMkAGVmMDEzMTM4LTZmYWUtNDdkNC1hMDZiLTU1OGY5OTZhYmY4OABGAAAAAAAiQ8W967B7TKBjgx9rVEURBwAiIsqMbYjsT5e_T7KzowPTAAAAAAEMAAAiIsqMbYjsT5e_T7KzowPTAAAYbvZDAAA=",
+        "subject": "CANARY-SUBJECT-1 Renewal quote",
+        "body": { "contentType": "text", "content": "CANARY-BODY-1 Please find the quote attached." },
+        "internetMessageId": "<CANARY-IMID-1@fabrikam.com>",
+        "receivedDateTime": "2026-03-04T17:20:12Z",
+        "sentDateTime": "2026-03-04T17:20:05Z",
+        "webLink": "https://outlook.office365.com/owa/?ItemID=AAMkAGVmMDEzMTM4LTZmYWUtNDdkNC1hMDZiLTU1OGY5OTZhYmY4OABGAAAAAAAiQ8W967B7TKBjgx9rVEURBwAiIsqMbYjsT5e%2FT7KzowPTAAAAAAEMAAAiIsqMbYjsT5e%2FT7KzowPTAAAYbvZDAAA%3D&exvsurl=1&viewmodel=ReadMessageItem"
+      },
+      "AAMkAGVmMDEzMTM4LTZmYWUtNDdkNC1hMDZiLTU1OGY5OTZhYmY4OABGAAAAAAAiQ8W967B7TKBjgx9rVEURBwAiIsqMbYjsT5e_T7KzowPTAAAAAAEMAAAiIsqMbYjsT5e_T7KzowPTAAAYbvZEAAA=": {
+        "id": "AAMkAGVmMDEzMTM4LTZmYWUtNDdkNC1hMDZiLTU1OGY5OTZhYmY4OABGAAAAAAAiQ8W967B7TKBjgx9rVEURBwAiIsqMbYjsT5e_T7KzowPTAAAAAAEMAAAiIsqMbYjsT5e_T7KzowPTAAAYbvZEAAA=",
+        "subject": "CANARY-SUBJECT-3 Scope",
+        "body": { "contentType": "text", "content": "CANARY-BODY-3 Confirming the scope." },
+        "internetMessageId": "<CANARY-IMID-3@fabrikam.com>",
+        "receivedDateTime": "2026-04-10T09:00:30Z",
+        "sentDateTime": "2026-04-10T09:00:21Z",
+        "webLink": "https://outlook.office365.com/owa/?ItemID=AAMkAGVmMDEzMTM4LTZmYWUtNDdkNC1hMDZiLTU1OGY5OTZhYmY4OABGAAAAAAAiQ8W967B7TKBjgx9rVEURBwAiIsqMbYjsT5e%2FT7KzowPTAAAAAAEMAAAiIsqMbYjsT5e%2FT7KzowPTAAAYbvZEAAA%3D&exvsurl=1&viewmodel=ReadMessageItem"
+      }
+    }
+  }
+}

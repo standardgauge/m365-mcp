@@ -49,6 +49,9 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
 - [Zone redundancy](zone-redundancy.md) — the template option that spreads
   replicas across availability zones in a virtual network, the network's
   layout, and moving an existing install to a new environment and back
+- [Work IQ probe](work-iq-probe.md): a script an operator runs by hand to
+  check whether Microsoft Work IQ's mail results map to message ids this
+  server can read as the same person, and what the calls cost; numbers only
 - [Scale review](scale-review.md) — what fails first in very large tenants:
   storage fan-out, memory, paging, throttling, observability, ranked with
   evidence and the work it implies

@@ -47,6 +47,7 @@ defence in depth, accuracy of a documented claim, or bounded nuisance.
 - [10. Availability](#10-availability)
 - [11. Supply chain and deployment](#11-supply-chain-and-deployment)
 - [12. Text extraction from untrusted files](#12-text-extraction-from-untrusted-files)
+- [13. The Work IQ probe](#13-the-work-iq-probe)
 - [Gap register](#gap-register)
 - [Penetration test scope](#penetration-test-scope)
 - [Keeping this document current](#keeping-this-document-current)
@@ -537,6 +538,26 @@ directory. `textExtraction.test.ts` points a docx template and PDF link and
 | 12.8 | I | Extraction errors or logs leak file content. | The child reports a fixed code and an error class name; the agent gets a fixed message per code; the log line carries the format, the code, the class name and the duration, never the file name or content. | None. |
 | 12.9 | T | Extracted text carries instructions for the model. | Same boundary as any file content (TB8, section 9): text extraction makes file text easier for the model to read, not more trusted. | As section 9. |
 | 12.10 | T, E | The new dependency is compromised. | `pdfjs-dist` is covered by the same `npm audit` gate, Dependabot and SBOM as every dependency (11.2), and is only loaded inside the child, never by the server process. | A compromised `pdfjs-dist` runs with the child's limits, and 12.1's gap applies to it. |
+
+---
+
+## 13. The Work IQ probe
+
+[`scripts/work-iq-probe.js`](../scripts/work-iq-probe.js) is a script an
+operator runs by hand, on their own machine, to find out whether Microsoft Work
+IQ's `retrieve` results can be mapped to Graph message ids this server can read
+([Work IQ probe](work-iq-probe.md)). The server doesn't load it and gains no
+tool, route, setting, stored credential or outbound destination from it; the
+server's side of a run is ordinary `read_message` calls under an agent key.
+What it adds is a client that holds two of the user's credentials at once and
+sees their mail in memory.
+
+| # | STRIDE | Threat | Current mitigation | Gap |
+|---|---|---|---|---|
+| 13.1 | I | The probe's output, in a terminal, a CI log or a shared report, carries mail content. | It prints and writes counts, durations, field names, fixed error codes and the run's UTC window only. Each message read is reduced to a few comparisons inside one function and dropped. Work IQ error text is never printed; an `errorCode` is printed only when it is a short token of letters, digits and `._-`. The test suite seeds the fixture with marker strings, ids and the queries and fails if any reach stdout, stderr or the report file. | Passages and message bodies are in the process's memory during the run, so a core dump or a debugger attached to it would see them. |
+| 13.2 | S, E | The Work IQ token is stolen while the probe runs. `WorkIQAgent.Ask` is described by Microsoft as read and write access to the user's Microsoft 365 data through Work IQ. | The operator supplies a short-lived access token from a separate app registration made for the probe; the probe never asks for or keeps a refresh token. It takes the token from the environment, never from a file or the command line, and refuses one that expires within five minutes. The guide says to delete the registration afterwards. | Anyone who can read the process environment during the run holds up to an hour of that access. |
+| 13.3 | I | The probe maps one person's Work IQ results through another person's agent key, reading mail the Work IQ caller couldn't. | Before any call it compares the token's `oid` with the user `GET /api/auth/me` resolves the key to and stops if they differ. Reads go through `read_message`, so the key's own policy, the deny lists and the label gate apply, and each read is audited under the key. It refuses a key that lists any write tool. | The `oid` is read from an unverified token. A forged token would fail at Work IQ, which verifies it, before any result comes back. |
+| 13.4 | D | A mistake or a loop runs up the Work IQ bill. | A hard ceiling of 100 `retrieve` calls a run, default 100. Every preflight check runs before the first call. The run stops at the first 401, 403 or 429, and at the first `retrieve` call that fails any other way, a policy denial included, whether or not it carries a `recoveryAction` or `retryAfterSeconds`. Nothing is retried. | A run's 100 calls are billed at whatever Work IQ charges, which the API doesn't show. |
 
 ---
 
