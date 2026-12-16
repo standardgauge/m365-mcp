@@ -83,7 +83,6 @@ resource account 'Microsoft.Storage/storageAccounts@2023-05-01' = {
     allowSharedKeyAccess: false
     defaultToOAuthAuthentication: true
     allowCrossTenantReplication: false
-    publicNetworkAccess: 'Enabled'
     immutableStorageWithVersioning: {
       enabled: true
       immutabilityPolicy: {
