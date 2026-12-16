@@ -52,7 +52,7 @@ import {
   SNAPSHOT_INTERVAL_MS,
 } from '../services/settingsBackup.js';
 import { applyRestore, diffSettings, findSnapshotAt, planRestore, RestoreInterrupted, RestoreRefused } from '../services/settingsRestore.js';
-import { acquireRestoreLock, RESTORE_LOCK_TTL_MS, SettingsLocked } from '../services/settingsWriteLock.js';
+import { acquireRestoreLock, acquireWriteLock, RESTORE_LOCK_TTL_MS, SettingsLocked, setWriteLockWaitAttemptsForTests, WRITE_LOCK_TTL_MS } from '../services/settingsWriteLock.js';
 import type { RestoreActor } from '../services/settingsRestore.js';
 import { runRestoreCommand } from '../cli/restoreSettings.js';
 
@@ -286,9 +286,50 @@ describe('backup on change', () => {
     expect((await settingsBackupStatus()).changeWithoutSnapshot).toBe(false);
   });
 
-  it('gives each change in a concurrent burst its own snapshot', async () => {
-    await Promise.all([['mail'], ['mail', 'teams'], ['mail', 'teams', 'planner']].map((v) => setEnabledServices(TENANT, v)));
-    expect((await listSnapshotRefs(store)).filter((r) => r.reason === 'change')).toHaveLength(3);
+  it('gives each change in a concurrent burst its own snapshot of the state it left', async () => {
+    await Promise.all([
+      setEnabledServices(TENANT, ['mail', 'teams']),
+      setReadOnlyServices(TENANT, ['mail']),
+      addGlobalDenyEntry(TENANT, 'mail', 'Finance', 'admin'),
+      setAllowedSites(TENANT, [{ id: 'site-1', name: 'Finance' }]),
+    ]);
+    const refs = (await listSnapshotRefs(store)).filter((r) => r.reason === 'change').reverse();
+    expect(refs).toHaveLength(4);
+    const snaps = await Promise.all(refs.map(async (r) => parseSnapshot(await store.get(r.name))));
+    // Oldest first: the first snapshot holds exactly one change, and each one
+    // after it exactly one more. Two writes landing between a write and its
+    // capture would show up as a step of two and a repeated state.
+    const empty = Object.fromEntries(SNAPSHOT_TABLES.map((t) => [t, []])) as unknown as SnapshotTables;
+    let prev = empty;
+    for (const snap of snaps) {
+      expect(diffSettings(prev, snap.tables)).toHaveLength(1);
+      prev = snap.tables;
+    }
+    expect(canonicalJson(prev)).toBe(canonicalJson(await settings()));
+  });
+
+  it('holds a write back while another replica\'s write holds the lease, then snapshots it on its own', async () => {
+    const other = await acquireWriteLock('another replica');
+    let done = false;
+    const pending = setReadOnlyServices(TENANT, ['mail']).then(() => { done = true; });
+    await new Promise((r) => setTimeout(r, 350));
+    expect(done).toBe(false);
+    expect(memoryTables.rows('serviceSettings')).toHaveLength(0);
+    await other.release();
+    await pending;
+    const latest = parseSnapshot(await store.get((await listSnapshotRefs(store))[0].name));
+    expect(latest.tables.serviceSettings.map((r) => r.properties.services)).toEqual([JSON.stringify(['mail'])]);
+  });
+
+  it('refuses a write that cannot get the lease from a writer that never lets go', async () => {
+    setWriteLockWaitAttemptsForTests(3);
+    await acquireWriteLock('stuck replica');
+    await expect(setReadOnlyServices(TENANT, ['mail'])).rejects.toThrow(SettingsLocked);
+    await expect(setReadOnlyServices(TENANT, ['mail'])).rejects.toThrow(/Another settings change is in progress/);
+    setWriteLockWaitAttemptsForTests();
+    // Once the stuck lease expires the next write takes it over.
+    setNow(T0 + WRITE_LOCK_TTL_MS + 1);
+    await expect(setReadOnlyServices(TENANT, ['mail'])).resolves.toBeUndefined();
   });
 });
 
@@ -427,6 +468,14 @@ describe('restore against concurrent writers', () => {
       .rejects.toThrow(/restore is in progress by other-admin/);
     await lease.release();
     await expect(setReadOnlyServices(TENANT, ['mail'])).resolves.toBeUndefined();
+  });
+
+  it('waits for a write in progress to finish before it starts', async () => {
+    const target = await snapshotThenChange();
+    const writer = await acquireWriteLock('another replica');
+    setTimeout(() => void writer.release(), 200);
+    await applyRestore(target.snapshot, { name: null, actor: ACTOR, store, acknowledgeLoosening: true });
+    expect(canonicalJson(await settings())).toBe(canonicalJson(target.snapshot.tables));
   });
 
   it('lets a dead restore\'s lease expire, and the next restore take it over', async () => {

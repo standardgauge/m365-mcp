@@ -19,8 +19,7 @@
 
 import { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
-import { noteSettingsChanged } from './settingsBackup.js';
-import { assertSettingsWritable } from './settingsWriteLock.js';
+import { withSettingsWrite } from './settingsBackup.js';
 
 const TABLE = 'UserServiceOverrides';
 function getTableClient(): TableClient {
@@ -63,29 +62,28 @@ export async function setUserServiceOverrides(
   userId: string,
   disabledServices: string[],
 ): Promise<void> {
-  await assertSettingsWritable();
-  await ensureTable();
-  const client = getTableClient();
+  return withSettingsWrite('UserServiceOverrides', async () => {
+    await ensureTable();
+    const client = getTableClient();
 
-  if (disabledServices.length === 0) {
-    // Clean up: delete the row when there are no overrides
-    try {
-      await client.deleteEntity(tenantId, userId);
-    } catch (err: unknown) {
-      const status = (err as { statusCode?: number }).statusCode;
-      if (status !== 404) throw err;
+    if (disabledServices.length === 0) {
+      // Clean up: delete the row when there are no overrides
+      try {
+        await client.deleteEntity(tenantId, userId);
+      } catch (err: unknown) {
+        const status = (err as { statusCode?: number }).statusCode;
+        if (status !== 404) throw err;
+      }
+      return;
     }
-    await noteSettingsChanged('UserServiceOverrides');
-    return;
-  }
 
-  const entity: TableEntity = {
-    partitionKey: tenantId,
-    rowKey: userId,
-    disabledServices: JSON.stringify(disabledServices),
-  };
-  await client.upsertEntity(entity, 'Replace');
-  await noteSettingsChanged('UserServiceOverrides');
+    const entity: TableEntity = {
+      partitionKey: tenantId,
+      rowKey: userId,
+      disabledServices: JSON.stringify(disabledServices),
+    };
+    await client.upsertEntity(entity, 'Replace');
+  });
 }
 
 /**

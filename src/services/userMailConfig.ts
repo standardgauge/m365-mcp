@@ -19,8 +19,7 @@
 
 import { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
-import { noteSettingsChanged } from './settingsBackup.js';
-import { assertSettingsWritable } from './settingsWriteLock.js';
+import { withSettingsWrite } from './settingsBackup.js';
 
 const TABLE = 'UserMailConfig';
 export interface UserMailConfig {
@@ -72,38 +71,38 @@ export async function setMailConfig(
   patch: Partial<UserMailConfig>,
   setBy: string,
 ): Promise<void> {
-  await assertSettingsWritable();
-  await ensureTable();
-  const client = getTableClient();
+  return withSettingsWrite('UserMailConfig', async () => {
+    await ensureTable();
+    const client = getTableClient();
 
-  // Read-modify-write so we don't overwrite unrelated fields.
-  let current: UserMailConfig;
-  try {
-    const entity = await client.getEntity<{ config: string }>(tenantId, userId);
-    current = JSON.parse(entity.config) as UserMailConfig;
-  } catch (err: unknown) {
-    const status = (err as { statusCode?: number }).statusCode;
-    if (status === 404) {
-      current = { disable_mail_indexing: false };
-    } else {
-      throw err;
+    // Read-modify-write so we don't overwrite unrelated fields.
+    let current: UserMailConfig;
+    try {
+      const entity = await client.getEntity<{ config: string }>(tenantId, userId);
+      current = JSON.parse(entity.config) as UserMailConfig;
+    } catch (err: unknown) {
+      const status = (err as { statusCode?: number }).statusCode;
+      if (status === 404) {
+        current = { disable_mail_indexing: false };
+      } else {
+        throw err;
+      }
     }
-  }
 
-  const updated: UserMailConfig = {
-    ...current,
-    ...patch,
-    updated_at: new Date().toISOString(),
-    updated_by: setBy,
-  };
+    const updated: UserMailConfig = {
+      ...current,
+      ...patch,
+      updated_at: new Date().toISOString(),
+      updated_by: setBy,
+    };
 
-  const entity: TableEntity = {
-    partitionKey: tenantId,
-    rowKey: userId,
-    config: JSON.stringify(updated),
-  };
-  await client.upsertEntity(entity, 'Replace');
-  await noteSettingsChanged('UserMailConfig');
+    const entity: TableEntity = {
+      partitionKey: tenantId,
+      rowKey: userId,
+      config: JSON.stringify(updated),
+    };
+    await client.upsertEntity(entity, 'Replace');
+  });
 }
 
 /**

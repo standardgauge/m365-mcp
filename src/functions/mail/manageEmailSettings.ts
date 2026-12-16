@@ -30,6 +30,7 @@ import { authenticateRequest, auditAdminRefusal, checkGlobalAdmin } from '../../
 import { withSecurity } from '../../services/securityHeaders.js';
 import { auditActor, auditSnapshot, logAccess } from '../../services/auditLog.js';
 import { SessionStoreUnavailableError, SESSION_STORE_RETRY_AFTER_S } from '../../services/sessionStoreError.js';
+import { settingsLockedResponse } from '../../services/settingsWriteLock.js';
 
 async function manageEmailSettingsHandler(
   request: HttpRequest,
@@ -131,6 +132,8 @@ async function manageEmailSettingsHandler(
       jsonBody: { ok: true, userId: targetUserId, emailOutputMode: body.emailOutputMode },
     };
   } catch (err: unknown) {
+    const locked = settingsLockedResponse(err);
+    if (locked) return locked;
     const message = err instanceof Error ? err.message : String(err);
     context.error('manageEmailSettings error:', message);
     if (err instanceof SessionStoreUnavailableError) {

@@ -1,7 +1,6 @@
 import { TableClient, TableEntity, odata } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
-import { noteSettingsChanged } from './settingsBackup.js';
-import { assertSettingsWritable } from './settingsWriteLock.js';
+import { withSettingsWrite } from './settingsBackup.js';
 import { currentAgentKeyId } from './clientAddress.js';
 
 const GLOBAL_TABLE = 'GlobalDenyList';
@@ -85,21 +84,21 @@ export async function addGlobalDenyEntry(
   description = '',
   addedByName?: string
 ): Promise<void> {
-  await assertSettingsWritable();
-  await ensureTable(GLOBAL_TABLE);
-  const client = getTableClient(GLOBAL_TABLE);
-  const pk = `${tenantId}:${type}`;
-  const entity: TableEntity<DenyListEntry> = {
-    partitionKey: pk,
-    rowKey: encodeRowKey(path),
-    path,
-    description,
-    addedBy,
-    addedByName: addedByName ?? '',
-    addedAt: new Date().toISOString(),
-  };
-  await client.upsertEntity(entity, 'Replace');
-  await noteSettingsChanged('GlobalDenyList');
+  return withSettingsWrite('GlobalDenyList', async () => {
+    await ensureTable(GLOBAL_TABLE);
+    const client = getTableClient(GLOBAL_TABLE);
+    const pk = `${tenantId}:${type}`;
+    const entity: TableEntity<DenyListEntry> = {
+      partitionKey: pk,
+      rowKey: encodeRowKey(path),
+      path,
+      description,
+      addedBy,
+      addedByName: addedByName ?? '',
+      addedAt: new Date().toISOString(),
+    };
+    await client.upsertEntity(entity, 'Replace');
+  });
 }
 
 export async function removeGlobalDenyEntry(
@@ -107,12 +106,12 @@ export async function removeGlobalDenyEntry(
   type: DenyListType,
   path: string
 ): Promise<void> {
-  await assertSettingsWritable();
-  await ensureTable(GLOBAL_TABLE);
-  const client = getTableClient(GLOBAL_TABLE);
-  const pk = `${tenantId}:${type}`;
-  await client.deleteEntity(pk, encodeRowKey(path));
-  await noteSettingsChanged('GlobalDenyList');
+  return withSettingsWrite('GlobalDenyList', async () => {
+    await ensureTable(GLOBAL_TABLE);
+    const client = getTableClient(GLOBAL_TABLE);
+    const pk = `${tenantId}:${type}`;
+    await client.deleteEntity(pk, encodeRowKey(path));
+  });
 }
 
 export async function listGlobalDenyEntries(
@@ -145,20 +144,20 @@ export async function addUserDenyEntry(
   path: string,
   addedByName?: string
 ): Promise<void> {
-  await assertSettingsWritable();
-  await ensureTable(USER_TABLE);
-  const client = getTableClient(USER_TABLE);
-  const entity: TableEntity<DenyListEntry> = {
-    partitionKey: userPk(userId, type),
-    rowKey: encodeRowKey(path),
-    path,
-    description: '',
-    addedBy: userId,
-    addedByName: addedByName ?? '',
-    addedAt: new Date().toISOString(),
-  };
-  await client.upsertEntity(entity, 'Replace');
-  await noteSettingsChanged('UserDenyList');
+  return withSettingsWrite('UserDenyList', async () => {
+    await ensureTable(USER_TABLE);
+    const client = getTableClient(USER_TABLE);
+    const entity: TableEntity<DenyListEntry> = {
+      partitionKey: userPk(userId, type),
+      rowKey: encodeRowKey(path),
+      path,
+      description: '',
+      addedBy: userId,
+      addedByName: addedByName ?? '',
+      addedAt: new Date().toISOString(),
+    };
+    await client.upsertEntity(entity, 'Replace');
+  });
 }
 
 export async function removeUserDenyEntry(
@@ -166,11 +165,11 @@ export async function removeUserDenyEntry(
   type: DenyListType,
   path: string
 ): Promise<void> {
-  await assertSettingsWritable();
-  await ensureTable(USER_TABLE);
-  const client = getTableClient(USER_TABLE);
-  await client.deleteEntity(userPk(userId, type), encodeRowKey(path));
-  await noteSettingsChanged('UserDenyList');
+  return withSettingsWrite('UserDenyList', async () => {
+    await ensureTable(USER_TABLE);
+    const client = getTableClient(USER_TABLE);
+    await client.deleteEntity(userPk(userId, type), encodeRowKey(path));
+  });
 }
 
 export async function listUserDenyEntries(
@@ -194,12 +193,12 @@ export async function clearUserDenyList(
   userId: string,
   type: DenyListType
 ): Promise<void> {
-  await assertSettingsWritable();
-  const entries = await listUserDenyEntries(userId, type);
-  if (entries.length === 0) return;
-  const client = getTableClient(USER_TABLE);
-  await Promise.all(entries.map((e) => client.deleteEntity(e.partitionKey, e.rowKey)));
-  await noteSettingsChanged('UserDenyList');
+  return withSettingsWrite('UserDenyList', async () => {
+    const entries = await listUserDenyEntries(userId, type);
+    if (entries.length === 0) return;
+    const client = getTableClient(USER_TABLE);
+    await Promise.all(entries.map((e) => client.deleteEntity(e.partitionKey, e.rowKey)));
+  });
 }
 
 // ── Per-key deny list ─────────────────────────────────────────────────────────

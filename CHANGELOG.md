@@ -44,9 +44,12 @@ forward on its image alone.
   and confirm. `node dist/cli/restoreSettings.js` does the same for a fresh
   install or when the console is down. Each restore snapshots the current
   state first, is audited, and is safe to run again if it stops part way.
-  A restore holds a lease that every settings write on every replica honours,
-  writes each row only if it is unchanged since it was read, and stops rather
-  than overwrite a change that lands while it runs.
+  Settings writes on every replica run one at a time under a shared lease
+  that is held until the change's snapshot is stored, so each snapshot is
+  exactly the state its change left. A restore holds the same lease, writes
+  each row only if it is unchanged since it was read, and stops rather than
+  overwrite a change that lands while it runs. A settings write refused
+  because a restore is running answers `409 Conflict` with a `Retry-After`.
 
 - A `minReplicas` parameter on `infra/main.bicep` and
   `infra/container-app.bicep`, default 1, so a deployment can keep a second

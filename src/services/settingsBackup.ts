@@ -4,14 +4,18 @@ import { captureSnapshot, canonicalJson } from './settingsSnapshot.js';
 import type { SettingsSnapshot, SnapshotReason } from './settingsSnapshot.js';
 import { configuredSnapshotStore, listSnapshotRefs, nextSnapshotSequence, snapshotName } from './settingsSnapshotStore.js';
 import type { SnapshotRef, SnapshotStore } from './settingsSnapshotStore.js';
+import { acquireWriteLock, assertSettingsWritable } from './settingsWriteLock.js';
 
 /**
  * Automatic settings backup. docs/settings-backup.md has the design; in short:
  *
- *  - After every settings change, the service that made it awaits
- *    noteSettingsChanged. That records the change time and writes a full
- *    snapshot before the request completes, one per change. It never throws,
- *    so a failed snapshot cannot block or undo the change it follows.
+ *  - Every settings write runs inside withSettingsWrite. That holds the
+ *    cross-replica settings lease (settingsWriteLock.ts) across the write and
+ *    noteSettingsChanged, which records the change time and writes a full
+ *    snapshot before the request completes. Writes on every replica run one
+ *    at a time, so each change gets its own snapshot of exactly the state it
+ *    left. noteSettingsChanged never throws, so a failed snapshot cannot block
+ *    or undo the change it follows.
  *  - maybeSnapshotSettings runs at startup and from every request, at most
  *    once per SNAPSHOT_INTERVAL_MS per process. It writes a snapshot when the
  *    newest one in the store is older than the interval (several replicas
@@ -140,6 +144,33 @@ export async function noteSettingsChanged(operation: string): Promise<void> {
     }
   } catch (err) {
     console.error(`${LOG} ${BACKUP_ALERT_MARKER}: after ${operation}:`, err instanceof Error ? err.message : err);
+  }
+}
+
+/**
+ * Run one settings write and its snapshot under the settings lease. Every
+ * settings setter goes through this. The lease is taken before `write` and let
+ * go after the snapshot, so no other write, on any replica, lands in between:
+ * the snapshot is exactly the state this change left. Throws SettingsLocked
+ * (409) while a restore holds the lease. Errors from `write` are rethrown and
+ * nothing is snapshotted for them; a failed snapshot is alerted on and never
+ * thrown (noteSettingsChanged).
+ *
+ * With backup not configured there is nothing to snapshot, so the write only
+ * checks that no restore is running.
+ */
+export async function withSettingsWrite<T>(operation: string, write: () => Promise<T>): Promise<T> {
+  if (!isSettingsBackupConfigured()) {
+    await assertSettingsWritable();
+    return write();
+  }
+  const lease = await acquireWriteLock(operation);
+  try {
+    const result = await write();
+    await noteSettingsChanged(operation);
+    return result;
+  } finally {
+    await lease.release();
   }
 }
 

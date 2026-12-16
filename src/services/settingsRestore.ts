@@ -28,9 +28,9 @@ import type { TenantAgentKeyPolicy } from './agentKeys.js';
  * are now: a key revoked or a session signed out after the snapshot stays
  * that way.
  *
- * A restore holds the cross-replica restore lease (settingsWriteLock.ts) while
- * it plans and writes, so settings writers on every replica, and any other
- * restore, wait it out. Under the lease it reads the settings again and checks
+ * A restore holds the cross-replica settings lease (settingsWriteLock.ts)
+ * while it plans and writes, so settings writes on every replica, and any
+ * other restore, are refused until it ends. Under the lease it reads the settings again and checks
  * them against the digest the preview showed, writes each row on the
  * condition that it is still as it read it, and reads everything back at the
  * end. A change that slips in anyway stops the restore with an error, never a

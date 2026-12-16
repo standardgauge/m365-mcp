@@ -1,8 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'crypto';
 import { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
-import { noteSettingsChanged } from './settingsBackup.js';
-import { assertSettingsWritable } from './settingsWriteLock.js';
+import { withSettingsWrite } from './settingsBackup.js';
 import { hashSessionToken } from './credentialCrypto.js';
 import { ALL_SERVICE_KEYS, getAllowedSites } from './serviceSettings.js';
 
@@ -316,16 +315,16 @@ export async function getTenantAgentKeyPolicy(tenantId: string): Promise<TenantA
 }
 
 export async function setTenantAgentKeyPolicy(tenantId: string, policy: TenantAgentKeyPolicy): Promise<void> {
-  await assertSettingsWritable();
-  const client = settingsClient();
-  await ensureTable(client);
-  const entity: TableEntity = {
-    partitionKey: tenantId,
-    rowKey: POLICY_ROW_KEY,
-    policy: JSON.stringify(normalizeTenantAgentKeyPolicy(policy)),
-  };
-  await client.upsertEntity(entity, 'Replace');
-  await noteSettingsChanged('serviceSettings.agentKeyPolicy');
+  return withSettingsWrite('serviceSettings.agentKeyPolicy', async () => {
+    const client = settingsClient();
+    await ensureTable(client);
+    const entity: TableEntity = {
+      partitionKey: tenantId,
+      rowKey: POLICY_ROW_KEY,
+      policy: JSON.stringify(normalizeTenantAgentKeyPolicy(policy)),
+    };
+    await client.upsertEntity(entity, 'Replace');
+  });
 }
 
 // ── Key rows ─────────────────────────────────────────────────────────────────

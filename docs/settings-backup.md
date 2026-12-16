@@ -45,7 +45,7 @@ sensitivity label ids. No tokens, keys or message content.
 
 | Reason | When |
 |---|---|
-| `change` | After every settings change, by the service that made it (`noteSettingsChanged`). A burst of changes arriving while one snapshot is being written shares the next one, which reads the tables after all of them. |
+| `change` | After every settings change, by the service that made it (`withSettingsWrite`), one per change. |
 | `startup` | Once per replica, a few seconds after it starts, or on its first request if that comes sooner. |
 | `periodic` | At most hourly. Every request, health probes included, runs a rate-limited check; if the newest snapshot in the store is an hour old, it writes one. Replicas read the same store, so between them they write about one an hour, not one each. This is what catches an edit made directly in storage. |
 | `catch-up` | At that same check, when the last recorded change is newer than every snapshot: a change snapshot failed and this one covers it. |
@@ -61,12 +61,22 @@ instance still snapshots hourly.
 A change snapshot runs after the change it follows has been written, and
 before the request that made the change completes. The server first records
 the change time in table `settingsBackupState`, then writes the snapshot, and
-waits for both. Every change gets a snapshot of its own, so a burst of changes
-leaves one restore point per change, and a replica recycled right after a
-request cannot lose the restore point for it. A failed snapshot still cannot
-block or undo a change: the setting is already written, the failure is logged
-with the alert marker and audited, and the recorded change time makes the next
-check write a `catch-up` snapshot.
+waits for both. A replica recycled right after a request therefore cannot lose
+the restore point for it. A failed snapshot still cannot block or undo a
+change: the setting is already written, the failure is logged with the alert
+marker and audited, and the recorded change time makes the next check write a
+`catch-up` snapshot.
+
+Every change gets a snapshot of exactly the state it left. Each settings write
+holds the settings lease (a row in `settingsBackupState`, the same one a
+restore holds) from before its write until its snapshot is stored, so writes
+run one at a time across every replica and no other change can land between a
+write and its capture. A write that finds another write holding the lease waits
+for it, up to 15 seconds; one that finds a restore holding it is refused at
+once. A write lease left by a replica that died expires after a minute. Either
+refusal reaches the console as `409 Conflict` with a `Retry-After`, never as a
+server error. With backup not configured there is nothing to snapshot, and a
+write only checks that no restore holds the lease.
 
 ## Where they are kept
 
@@ -194,19 +204,31 @@ refused unless `--force-tenant` is given.
   snapshot predates a change to the tenant agent key policy, the preview shows
   that change like any other and marks it if it loosens.
 
-- **Holds a lease while it runs.** A restore takes one lease row in
-  `settingsBackupState` before it reads the settings to write against, and
-  gives it up when it finishes. While the lease is live, every settings write,
-  on every replica, is refused with "A settings restore is in progress", and a
-  second restore is refused too. A lease left by a restore that died expires
-  after ten minutes; a restore stops itself before its own lease can expire.
+- **Holds a lease while it runs.** A restore takes the settings lease (the
+  row in `settingsBackupState` each settings write also holds) before it reads
+  the settings to write against, and gives it up when it finishes. It waits
+  for a write already holding the lease to finish first. While the restore
+  holds it, every settings write, on every replica, is refused with "A
+  settings restore is in progress" (`409` on the HTTP routes), and a second
+  restore is refused too. A lease left by a restore that died expires after
+  ten minutes; a restore stops itself before its own lease can expire.
+- **Restores the settings integrity rows with everything else.** The
+  sentinel and default rows the settings integrity check keeps
+  (`src/services/settingsIntegrity.ts`) are ordinary rows in these tables, so a
+  snapshot holds them and a restore puts them back. A snapshot taken before the
+  check first wrote them (on a new install, a startup snapshot can be) does not
+  hold them, and restoring it deletes them. Microsoft 365 calls are then
+  refused until an administrator confirms the settings in the console, which
+  writes the missing rows back with their defaults. That is the check working
+  as designed: fail closed, one confirmation to clear.
 - **Writes against what it read.** Under the lease the restore reads the
   settings again and checks them against the preview's digest. Each row is
   then written on the condition that it is still as read: an update or delete
   carries the row's ETag, an add requires that no row exists. When the writes
   are done it reads every table back and compares it with the snapshot. A
-  writer that checked the lease a moment before the restore took it can still
-  land during the restore; either check catches it, and the restore stops with
+  write that does not go through the lease (an edit made directly in storage,
+  or the settings integrity check writing a missing row) can still land
+  during the restore; either check catches it, and the restore stops with
   "changed while the restore was running" instead of overwriting the newer
   change or finishing as a mix of the two. It stops no looser than where it
   started, snapshots what it did write, and the console asks for a new

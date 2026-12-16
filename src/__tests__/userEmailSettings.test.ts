@@ -23,10 +23,11 @@ const mockCreateTable = jest.fn<(table: string) => Promise<void>>();
 
 // The mock routes by table name so the settings table and the policy table can
 // be scripted independently in one test.
-// The restore lease (settingsWriteLock.ts) reads a row these table stubs do
+// The settings lease (settingsWriteLock.ts) reads a row these table stubs do
 // not model; settingsBackupRestore.test.ts covers it against real tables.
 jest.mock('../services/settingsWriteLock.js', () => ({
   assertSettingsWritable: async () => undefined,
+  acquireWriteLock: async () => ({ release: async () => undefined }),
 }));
 
 jest.mock('@azure/data-tables', () => ({

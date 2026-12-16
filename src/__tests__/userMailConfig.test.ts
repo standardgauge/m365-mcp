@@ -15,10 +15,11 @@ const mockGetEntity = jest.fn<(partitionKey: string, rowKey: string) => Promise<
 const mockUpsertEntity = jest.fn<(entity: unknown, mode: string) => Promise<void>>();
 const mockCreateTable = jest.fn<() => Promise<void>>();
 
-// The restore lease (settingsWriteLock.ts) reads a row these table stubs do
+// The settings lease (settingsWriteLock.ts) reads a row these table stubs do
 // not model; settingsBackupRestore.test.ts covers it against real tables.
 jest.mock('../services/settingsWriteLock.js', () => ({
   assertSettingsWritable: async () => undefined,
+  acquireWriteLock: async () => ({ release: async () => undefined }),
 }));
 
 jest.mock('@azure/data-tables', () => ({
