@@ -62,8 +62,10 @@ forward on its image alone.
   replacement starts. An existing install sets it with `az containerapp update
   --min-replicas 2`; deploys leave it alone. Cost, and what two replicas do to
   the per-address rate limits, are in the operations runbook (Scaling). A local
-  check, `dev/two-replica-check.js`, runs sign-in, device-code sign-in, logout
-  and agent-key revocation across two replicas and kills one under load.
+  check, `dev/two-replica-check.js` (`npm run check:two-replica`), runs
+  sign-in, device-code sign-in, logout and agent-key revocation across two
+  replicas and kills one under load. CI runs it on every change against
+  Azurite, now a pinned devDependency.
 - A release process: `vX.Y.Z` tags, this changelog, and
   `scripts/release-check.sh`, which CI runs on every pull request and the
   release workflow runs against the tag before it builds anything
