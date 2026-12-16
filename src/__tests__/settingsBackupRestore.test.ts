@@ -675,6 +675,32 @@ describe('restore safety', () => {
     expect(memoryTables.rows('GlobalDenyList')).toHaveLength(0);
   });
 
+  it('calls out a restore that rewrites the path of a deny entry it keeps, and refuses it unacknowledged', async () => {
+    // Enforcement reads a deny row's path, not its row key. The snapshot holds
+    // the Finance row with its path rewritten to Archive (a direct storage edit
+    // that a later change captured); restoring it puts Archive back on that row
+    // and stops denying Finance, though the row itself stays.
+    await addGlobalDenyEntry(TENANT, 'mail', 'Finance', 'admin');
+    const [finance] = memoryTables.rows('GlobalDenyList');
+    const key = `${finance.partitionKey}\u0000${finance.rowKey}`;
+    memoryTables.table('GlobalDenyList').set(key, memoryTables.stamp({ ...finance, path: 'Archive' }));
+    await setReadOnlyServices(TENANT, ['calendar']);
+    await flushSettingsBackup();
+    const target = (await findSnapshotAt(store, new Date()))!;
+    setNow(T0 + 5 * MIN);
+    memoryTables.table('GlobalDenyList').set(key, memoryTables.stamp({ ...finance, path: 'Finance' }));
+    await setReadOnlyServices(TENANT, ['calendar', 'mail']);
+    await flushSettingsBackup();
+
+    const plan = await planRestore(target.snapshot, target.ref.name);
+    const deny = plan.changes.find((c) => c.table === 'GlobalDenyList')!;
+    expect(deny).toMatchObject({ kind: 'change', loosens: true });
+    expect(deny.summary).toMatch(/"Finance" is no longer denied/);
+    await expect(applyRestore(target.snapshot, { name: target.ref.name, actor: ACTOR, store, acknowledgeLoosening: false }))
+      .rejects.toThrow(RestoreRefused);
+    expect(memoryTables.rows('GlobalDenyList')[0].path).toBe('Finance');
+  });
+
   it('refuses when the settings changed after the preview', async () => {
     const target = await snapshotThenLoosenThenTighten();
     const plan = await planRestore(target.snapshot, target.ref.name);
@@ -938,6 +964,19 @@ describe('diffSettings', () => {
     ['tightens an outbound channel', 'OutboundPolicy', row(TENANT, '__tenant__', { teamsMessages: 'internal' }), row(TENANT, '__tenant__', { teamsMessages: 'block' }), false],
     ['loosens an outbound channel', 'OutboundPolicy', row(TENANT, '__tenant__', { teamsMessages: 'block' }), null, true],
     ['removes a key\'s deny entry', 'UserDenyList', row('key:abc:mail', 'x', { path: 'Payroll' }), null, true],
+    // Same row, rewritten path: enforcement reads the path, so the old value stops being denied.
+    ['rewrites a deny entry\'s path on the same row', 'UserDenyList', row(`${ALICE}:sharepoint`, 'k', { path: '/sites/hr/Private' }), row(`${ALICE}:sharepoint`, 'k', { path: '/sites/hr/Public' }), true],
+    ['rewrites a global deny entry\'s path on the same row', 'GlobalDenyList', row(`${TENANT}:mail`, 'k', { path: 'Finance' }), row(`${TENANT}:mail`, 'k', { path: 'Archive' }), true],
+    ['restores only a deny entry\'s description', 'GlobalDenyList', row(`${TENANT}:mail`, 'k', { path: 'Finance', description: 'now' }), row(`${TENANT}:mail`, 'k', { path: 'Finance', description: 'then' }), false],
+    ['rewrites a deny path to one enforced identically', 'GlobalDenyList', row(`${TENANT}:sharepoint`, 'k', { path: '/drives/d1/root:/Finance' }), row(`${TENANT}:sharepoint`, 'k', { path: 'finance' }), false],
+    ['swaps a blocked label for another', 'GlobalDenyList', row(`${TENANT}:label`, 'k', { path: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0' }), row(`${TENANT}:label`, 'k', { path: '1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0' }), true],
+    ['rewrites a blocked label\'s case', 'GlobalDenyList', row(`${TENANT}:label`, 'k', { path: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0' }), row(`${TENANT}:label`, 'k', { path: '0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0' }), false],
+    ['turns a blocked label into a value that is ignored', 'GlobalDenyList', row(`${TENANT}:label`, 'k', { path: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0' }), row(`${TENANT}:label`, 'k', { path: 'Confidential' }), true],
+    ['replaces an ignored label value with a label id', 'GlobalDenyList', row(`${TENANT}:label`, 'k', { path: 'Confidential' }), row(`${TENANT}:label`, 'k', { path: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0' }), false],
+    // A deny path that is not a string makes every check fail closed.
+    ['replaces a deny entry with no readable path', 'UserDenyList', row(`${ALICE}:mail`, 'k', { description: 'x' }), row(`${ALICE}:mail`, 'k', { path: 'Payroll' }), true],
+    ['replaces a deny entry whose path is not a string', 'GlobalDenyList', row(`${TENANT}:mail`, 'k', { path: true }), row(`${TENANT}:mail`, 'k', { path: 'Payroll' }), true],
+    ['writes back a deny entry whose path is not a string', 'GlobalDenyList', row(`${TENANT}:mail`, 'k', { path: 'Payroll' }), row(`${TENANT}:mail`, 'k', { path: true }), false],
     ['an unknown setting', 'serviceSettings', null, row(TENANT, 'somethingNew', { value: 'x' }), true],
     // A value the enforcing code cannot parse is enforced as restricted, so replacing it may loosen.
     ['replaces unreadable allowed sites with none', 'serviceSettings', row(TENANT, 'allowedSites', { sites: 'not json' }), null, true],

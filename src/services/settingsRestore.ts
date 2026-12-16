@@ -16,6 +16,7 @@ import { listSnapshotRefs } from './settingsSnapshotStore.js';
 import type { SnapshotRef, SnapshotStore } from './settingsSnapshotStore.js';
 import { noteSettingsChanged, writeSnapshot } from './settingsBackup.js';
 import { normalizeTenantAgentKeyPolicy } from './agentKeys.js';
+import { canonicalizePath, normalizeLabelId } from './denyList.js';
 import { acquireRestoreLock, SettingsLeaseLost, SettingsLocked } from './settingsWriteLock.js';
 import type { SettingsLease } from './settingsWriteLock.js';
 import type { TenantAgentKeyPolicy } from './agentKeys.js';
@@ -162,14 +163,34 @@ function agentKeyPolicy(row: SnapshotRow | null): Readable<TenantAgentKeyPolicy>
   return v === UNREADABLE ? UNREADABLE : normalizeTenantAgentKeyPolicy(v as Partial<TenantAgentKeyPolicy> | null);
 }
 
+// What a deny row denies, read the way loadDeniedPaths and its callers read
+// it: only `path` is enforced. A path that is not a string makes the matcher
+// throw, and every caller fails closed on the throw, so it is UNREADABLE.
+// Folder-style paths are matched canonicalised and case-insensitive; a label
+// entry is its normalised label id, and one that is not a label id is ignored
+// (labelPolicy.ts), so it denies nothing (null).
+function deniedValue(row: SnapshotRow, type: string): Readable<string | null> {
+  const path = prop(row, 'path');
+  if (typeof path !== 'string') return UNREADABLE;
+  return type === 'label' ? normalizeLabelId(path) : canonicalizePath(path).toLowerCase();
+}
+
 function denyEntry(scope: 'global' | 'user'): Classifier {
   return (before, after, _rowKey, partitionKey) => {
     const { subject, type } = subjectOf(partitionKey);
-    const path = String(prop(after ?? before, 'path') ?? '');
+    const shown = (row: SnapshotRow | null) => String(prop(row, 'path') ?? '');
+    const path = shown(after ?? before);
     const whose = scope === 'global' ? 'global' : `${describeSubject(subject)}'s`;
-    if (before && !after) return { loosens: true, summary: `Removes ${whose} ${type} deny entry "${path}"` };
+    if (before && !after) return { loosens: true, summary: `Removes ${whose} ${type} deny entry "${shown(before)}"` };
     if (!before && after) return { loosens: false, summary: `Adds ${whose} ${type} deny entry "${path}"` };
-    return { loosens: false, summary: `Restores the details of ${whose} ${type} deny entry "${path}"` };
+    // Same row, so the row key is unchanged, but enforcement reads `path`, not
+    // the row key: a restore that rewrites `path` stops denying the old value.
+    const now = deniedValue(before!, type);
+    const then = deniedValue(after!, type);
+    const label = `${whose[0].toUpperCase()}${whose.slice(1)} ${type} deny entry "${shown(before)}"`;
+    if (now === UNREADABLE || then === UNREADABLE) return unreadable(label, now);
+    if (now === then || now === null) return { loosens: false, summary: `Restores the details of ${whose} ${type} deny entry "${path}"` };
+    return { loosens: true, summary: `${label}: replaces the denied path with "${shown(after)}", so "${shown(before)}" is no longer denied by it` };
   };
 }
 
