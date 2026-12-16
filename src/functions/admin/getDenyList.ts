@@ -24,6 +24,7 @@ function entrySnapshot(entry: { path: string; description?: string } | undefined
   return auditSnapshot(entry ? { path: entry.path, description: entry.description ?? '' } : null);
 }
 import { withSecurity } from '../../services/securityHeaders.js';
+import { settingsLockedResponse } from '../../services/settingsWriteLock.js';
 
 async function denyListGlobal(
   request: HttpRequest,
@@ -75,6 +76,8 @@ async function denyListGlobal(
     });
     return { status: 200, jsonBody: { ok: true } };
   } catch (err: unknown) {
+    const locked = settingsLockedResponse(err);
+    if (locked) return locked;
     const message = err instanceof Error ? err.message : String(err);
     context.error('denyListGlobal error:', message);
     return { status: request.method === 'GET' ? 200 : 500, jsonBody: request.method === 'GET' ? { entries: [] } : { error: message } };
@@ -233,6 +236,8 @@ async function denyListUser(
     });
     return { status: 200, jsonBody: { ok: true } };
   } catch (err: unknown) {
+    const locked = settingsLockedResponse(err);
+    if (locked) return locked;
     const message = err instanceof Error ? err.message : String(err);
     context.error('denyListUser error:', message);
     return { status: request.method === 'GET' ? 200 : 500, jsonBody: request.method === 'GET' ? { entries: [] } : { error: message } };
@@ -280,6 +285,8 @@ async function denyListUserClear(
     });
     return { status: 200, jsonBody: { ok: true } };
   } catch (err: unknown) {
+    const locked = settingsLockedResponse(err);
+    if (locked) return locked;
     const message = err instanceof Error ? err.message : String(err);
     context.error('denyListUserClear error:', message);
     return { status: 500, jsonBody: { error: message } };

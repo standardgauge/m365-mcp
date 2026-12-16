@@ -6,6 +6,7 @@ import { getTenantIdFromSession } from '../../services/tokenCache.js';
 import { ALL_SERVICE_KEYS } from '../../services/serviceSettings.js';
 import { AGENT_KEY_MAX_LIFETIME_DAYS, getTenantAgentKeyPolicy, normalizeTenantAgentKeyPolicy, setTenantAgentKeyPolicy } from '../../services/agentKeys.js';
 import type { TenantAgentKeyPolicy } from '../../services/agentKeys.js';
+import { settingsLockedResponse } from '../../services/settingsWriteLock.js';
 
 /**
  * Tenant-wide policy for agent API keys (services/agentKeys.ts).
@@ -79,6 +80,8 @@ async function manageAgentKeyPolicy(request: HttpRequest, context: InvocationCon
     });
     return { status: 200, jsonBody: next };
   } catch (err: unknown) {
+    const locked = settingsLockedResponse(err);
+    if (locked) return locked;
     const message = err instanceof Error ? err.message : String(err);
     context.error('manageAgentKeyPolicy error:', message);
     return { status: 500, jsonBody: { error: 'Internal server error' } };

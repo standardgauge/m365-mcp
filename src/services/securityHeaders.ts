@@ -1,5 +1,6 @@
 import type { HttpHandler, HttpRequest, HttpResponseInit, InvocationContext } from '@azure/functions';
 import { runWithClientAddress } from './clientAddress.js';
+import { maybeSnapshotSettings } from './settingsBackup.js';
 
 // Default response headers applied to every wrapped Azure Functions handler.
 //
@@ -60,6 +61,8 @@ export const adminSpaHeaders = {
 // can opt into Cache-Control, Content-Type, etc. without being overridden).
 export function withSecurity(handler: HttpHandler): HttpHandler {
   return async (request: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> => {
+    // At most hourly per process: snapshot the settings if one is due.
+    maybeSnapshotSettings();
     // Audit rows written while handling this request record its client address.
     const result = (await runWithClientAddress(request, () => handler(request, context))) ?? {};
     return {

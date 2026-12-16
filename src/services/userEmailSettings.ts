@@ -37,6 +37,7 @@
 
 import { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
+import { withSettingsWrite } from './settingsBackup.js';
 
 const TABLE = 'UserEmailSettings';
 const POLICY_TABLE = 'EmailOutputModePolicy';
@@ -170,20 +171,23 @@ export async function setEmailOutputModePolicy(
   enforceDraft: boolean,
   setBy: string,
 ): Promise<EmailOutputModePolicy> {
-  await ensureTable(POLICY_TABLE);
-  const client = getTableClient(POLICY_TABLE);
-  const policy: EmailOutputModePolicy = {
-    enforceDraft,
-    updatedAt: new Date().toISOString(),
-    updatedBy: setBy,
-  };
-  const entity: TableEntity = {
-    partitionKey: tenantId,
-    rowKey: target.scope === 'tenant' ? TENANT_POLICY_ROW_KEY : target.userId,
-    ...policy,
-  };
-  await client.upsertEntity(entity, 'Replace');
-  return policy;
+  return withSettingsWrite('EmailOutputModePolicy', async (fence) => {
+    await ensureTable(POLICY_TABLE);
+    const client = getTableClient(POLICY_TABLE);
+    const policy: EmailOutputModePolicy = {
+      enforceDraft,
+      updatedAt: new Date().toISOString(),
+      updatedBy: setBy,
+    };
+    const entity: TableEntity = {
+      partitionKey: tenantId,
+      rowKey: target.scope === 'tenant' ? TENANT_POLICY_ROW_KEY : target.userId,
+      ...policy,
+    };
+    await fence();
+    await client.upsertEntity(entity, 'Replace');
+    return policy;
+  });
 }
 
 /**
@@ -230,12 +234,15 @@ export async function setUserEmailSettings(
   userId: string,
   settings: { emailOutputMode: EmailOutputMode },
 ): Promise<void> {
-  await ensureTable();
-  const client = getTableClient();
-  const entity: TableEntity = {
-    partitionKey: tenantId,
-    rowKey: userId,
-    emailOutputMode: settings.emailOutputMode,
-  };
-  await client.upsertEntity(entity, 'Replace');
+  return withSettingsWrite('UserEmailSettings', async (fence) => {
+    await ensureTable();
+    const client = getTableClient();
+    const entity: TableEntity = {
+      partitionKey: tenantId,
+      rowKey: userId,
+      emailOutputMode: settings.emailOutputMode,
+    };
+    await fence();
+    await client.upsertEntity(entity, 'Replace');
+  });
 }

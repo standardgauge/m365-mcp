@@ -1,7 +1,8 @@
 // main.bicep — Full-stack deployment for M365 MCP server.
-// Creates: Storage Account + Key Vault + Container Registry + Log Analytics
-// (with the audit table and its data collection rule) + Application Insights +
-// Container App + Custom Domain binding.
+// Creates: Storage Account + settings snapshot account (settings-backup.bicep)
+// + Key Vault + Container Registry + Log Analytics (with the audit table and its
+// data collection rule) + Application Insights + Container App + Custom Domain
+// binding.
 //
 // No storage key exists anywhere in the deployment: the account has shared-key
 // access disabled and the app reaches it with its runtime identity. The client
@@ -29,6 +30,22 @@ param customDomain string = ''
 @description('Key Vault name, globally unique. The default is derived from the resource group.')
 param keyVaultName string = 'kv-${uniqueString(resourceGroup().id)}'
 
+// ── Settings backup (infra/settings-backup.bicep, docs/settings-backup.md) ─────
+@description('Storage account for settings snapshots, globally unique. Separate from the settings tables.')
+param settingsBackupAccountName string = replace('st${appName}bak', '-', '')
+
+@description('Days each settings snapshot is kept and cannot be changed or deleted.')
+param settingsBackupRetentionDays int = 90
+
+@description('Retention policy state on the snapshot account. Deploy Unlocked, lock it at go-live (docs/customer-go-live.md), then pass Locked from then on.')
+@allowed([
+  'Unlocked'
+  'Locked'
+])
+param settingsBackupRetentionState string = 'Unlocked'
+
+@description('Action group for the "settings change without a snapshot" alert. Optional.')
+param settingsBackupAlertActionGroupId string = ''
 @description('Replicas kept running at all times. 1 is the default; 2 keeps a second replica up so one crash does not cut every user off while a replacement starts, at the cost of a second always-on replica (docs/operations-runbook.md, Scaling).')
 @minValue(1)
 @maxValue(3)
@@ -98,10 +115,14 @@ var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
 // accept an upload, and it is granted on the audit DCR alone.
 var monitoringMetricsPublisherRoleId = '3913510d-42f4-4e42-8a64-420c390055eb'
 
-// ── Storage Account (sessions, MSAL cache, deny lists) ────────────────────────
+// ── Storage Account (sessions, MSAL cache, policy and settings, audit copy) ───
+// Sessions and the MSAL cache are ephemeral: a user who loses them signs in
+// again. Policy and per-person settings are not, and Table Storage has no
+// backup or point-in-time restore of its own, so the server copies them to the
+// write-once snapshot account in settings-backup.bicep after every change.
 resource storageAccount 'Microsoft.Storage/storageAccounts@2023-01-01' = {
   // checkov:skip=CKV_AZURE_43: storage account name is derived from appName param; naming convention is compliant (lowercase alphanumeric, 3-24 chars) but Checkov cannot statically evaluate the var expression
-  // checkov:skip=CKV_AZURE_206: ZRS provides zone redundancy within the region; cross-region (GRS) replication is unnecessary for ephemeral MCP session and MSAL cache data that can be repopulated on re-auth
+  // checkov:skip=CKV_AZURE_206: ZRS provides zone redundancy within the region. Session and MSAL cache rows are repopulated by signing in again; the policy and settings rows that are not are copied to the separate snapshot account (settings-backup.bicep) after every change, so cross-region replication of this account would add no recovery point.
   // checkov:skip=CKV_AZURE_35: Container App on Consumption workload profile reaches storage over its public endpoint; Azure Container Apps is not on the Storage trusted-services bypass list, so defaultAction:Deny would break runtime table storage access. Every request needs an Entra token with a data role (shared-key access is off). Network restriction requires VNet injection with private endpoint — separate architectural enhancement.
   name: storageAccountName
   location: location
@@ -249,6 +270,24 @@ module auditIngestion 'audit-ingestion.bicep' = {
     location: location
     workspaceName: logAnalyticsWorkspace.name
     dataCollectionRuleName: auditDcrName
+  }
+}
+
+// ── Settings snapshots: separate account, Entra only, write-once ──────────────
+module settingsBackup 'settings-backup.bicep' = {
+  name: '${appName}-settings-backup'
+  // The alert queries the audit table, so it is created after it.
+  dependsOn: [
+    auditIngestion
+  ]
+  params: {
+    location: location
+    accountName: settingsBackupAccountName
+    runtimePrincipalId: runtimeIdentity.properties.principalId
+    retentionDays: settingsBackupRetentionDays
+    retentionPolicyState: settingsBackupRetentionState
+    logAnalyticsWorkspaceId: logAnalyticsWorkspace.id
+    alertActionGroupId: settingsBackupAlertActionGroupId
   }
 }
 
@@ -434,6 +473,11 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
             { name: 'AUDIT_LOGS_INGESTION_ENDPOINT',    value: auditIngestion.outputs.logsIngestionEndpoint }
             { name: 'AUDIT_DCR_IMMUTABLE_ID',           value: auditIngestion.outputs.dataCollectionRuleImmutableId }
             { name: 'AUDIT_DCR_STREAM_NAME',            value: auditIngestion.outputs.streamName }
+            // Settings snapshots (src/services/settingsBackup.ts). Not secrets: the
+            // endpoint only answers a caller holding a data role on the container.
+            { name: 'SETTINGS_BACKUP_BLOB_ENDPOINT',    value: settingsBackup.outputs.blobEndpoint }
+            { name: 'SETTINGS_BACKUP_CONTAINER',        value: settingsBackup.outputs.containerName }
+            { name: 'SETTINGS_BACKUP_RETENTION_DAYS',   value: string(settingsBackup.outputs.retentionDays) }
             { name: 'FUNCTIONS_EXTENSION_VERSION',      value: '~4' }
             { name: 'WEBSITE_NODE_DEFAULT_VERSION',     value: '~22' }
             //: server-side default deny list for sensitive Outlook
@@ -495,3 +539,4 @@ output logAnalyticsWorkspaceName string = logAnalyticsWorkspace.name
 output applicationInsightsName string = applicationInsights.name
 output auditTableName string = auditIngestion.outputs.tableName
 output auditDataCollectionRuleName string = auditIngestion.outputs.dataCollectionRuleName
+output settingsBackupAccountName string = settingsBackup.outputs.accountName

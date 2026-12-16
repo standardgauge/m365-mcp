@@ -32,6 +32,9 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
 - [Mail signatures](mail-signatures.md) — why drafts carry no Outlook
   signature, embedding a signature logo with `contentId`, and the proposal for
   a stored signature the mail tools add themselves
+- [Settings backup](settings-backup.md) — the write-once snapshot of every
+  policy and per-person setting taken on each change, what it holds and leaves
+  out, and point-in-time restore from the console or the command
 - [Agent API keys](agent-api-keys.md) — a narrower credential a user mints for
   an app or agent, bound to their own session; policy, lifecycle, routes
 - [SharePoint MCP server spec](sharepoint-mcp-server-spec.md) — the SharePoint

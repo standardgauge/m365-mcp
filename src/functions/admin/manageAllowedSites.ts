@@ -4,6 +4,7 @@ import { getTenantId } from '../../services/tokenCache.js';
 import { authenticateConsoleRequest, authorizeAdmin } from '../../services/authMiddleware.js';
 import { auditActor, auditSnapshot, logAccess } from '../../services/auditLog.js';
 import { withSecurity } from '../../services/securityHeaders.js';
+import { settingsLockedResponse } from '../../services/settingsWriteLock.js';
 
 async function manageAllowedSites(
   request: HttpRequest,
@@ -45,6 +46,8 @@ async function manageAllowedSites(
     });
     return { status: 200, jsonBody: { ok: true } };
   } catch (err: unknown) {
+    const locked = settingsLockedResponse(err);
+    if (locked) return locked;
     const message = err instanceof Error ? err.message : String(err);
     context.error('manageAllowedSites error:', message);
     return { status: 500, jsonBody: { error: message } };
