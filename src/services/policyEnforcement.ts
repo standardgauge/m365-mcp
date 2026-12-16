@@ -11,6 +11,7 @@ import { HttpRequest, HttpResponseInit, InvocationContext } from '@azure/functio
 import { getTenantId, getTenantIdFromSession } from './tokenCache.js';
 import type { UserSession } from './tokenCache.js';
 import { getEnabledServices, getReadOnlyServices } from './serviceSettings.js';
+import { enforceSettingsIntegrity, SettingsIntegrityError } from './settingsIntegrity.js';
 import { effectiveAllowedSites, keyAllowsService, keyIsReadOnly } from './agentKeys.js';
 import { isServiceDisabledForUser } from './userServiceOverrides.js';
 import { isPathDenied, type DenySubject } from './denyList.js';
@@ -226,6 +227,7 @@ export type PolicyHandler = (
  * Wraps an HTTP function handler with automatic authentication and policy
  * enforcement. The wrapper:
  *   1. Authenticates the request (401 if invalid)
+ *   1b. Refuses while the tenant's settings are missing (settingsIntegrity.ts)
  *   2. Checks enabledServices for the given service category (403 if blocked)
  *   3. For mail: checks disable_mail_indexing flag (403 + audit log if set)
  *   4. Optionally checks allowedSites when getSiteId returns a value
@@ -258,6 +260,27 @@ export function withPolicyEnforcement(
         if (isAdmin) {
           return handler(req, context, auth);
         }
+      }
+
+      // 2b. Settings integrity — refuse every data route while a configured
+      //     tenant's settings are missing (settingsIntegrity.ts). The admin
+      //     console's own routes do not pass through here and keep working.
+      try {
+        await enforceSettingsIntegrity(getTenantIdFromSession(auth.session));
+      } catch (integrityErr: unknown) {
+        if (!(integrityErr instanceof SettingsIntegrityError)) throw integrityErr;
+        logAccess({
+          tenantId: auth.session.tenantId,
+          userId: auth.userId,
+          userEmail: auth.session.email,
+          deviceLabel: auth.session.deviceLabel,
+          operation: `${service}.${req.method?.toLowerCase() ?? 'unknown'}`,
+          result: 'denied',
+          reason: integrityErr.message,
+          source: 'http',
+          ip: auditClientAddress(req),
+        });
+        return { status: integrityErr.status, jsonBody: { error: integrityErr.message } };
       }
 
       // 3. Service enabled? (session-scoped — no global userIndex lookup)

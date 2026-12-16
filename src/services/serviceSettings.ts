@@ -4,7 +4,8 @@ import { getTableClient as getStorageTableClient } from './storageClient.js';
 const TABLE = 'serviceSettings';
 const ROW_KEY = 'enabledServices';
 
-const DEFAULT_SERVICES = ['mail', 'sharepoint'];
+/** What a tenant gets when no enabledServices row exists. */
+export const DEFAULT_SERVICES: readonly string[] = ['mail', 'sharepoint'];
 
 // Full list of known service keys (for reference/validation)
 export const ALL_SERVICE_KEYS = ['mail', 'sharepoint', 'calendar', 'onedrive', 'onenote', 'contacts', 'teams', 'planner'];

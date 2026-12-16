@@ -587,6 +587,58 @@ az storage account show -n stm365mcp -g rg-m365-mcp --query "statusOfPrimary" -o
 
 A role assignment made a moment ago can take a few minutes to apply.
 
+### Issue: every call is refused with "This deployment's settings are missing from storage"
+
+A settings table was deleted, emptied or recreated, or a tenant-wide settings
+row was deleted, after the tenant had been set up. Every settings reader treats
+a missing row as "never configured", which would lift the deny lists, read-only
+services, allowed sites, outbound policy and enforced draft mode without a
+word, so the server refuses every Microsoft 365 call for the tenant instead
+([`settingsIntegrity.ts`](../src/services/settingsIntegrity.ts)). MCP tool calls
+return the message above; REST data routes answer 403 with it. A storage outage
+is a different case: the check could not read storage, and the answer is a 503
+saying so.
+
+How it knows. Each tenant has a marker in the `DeploymentMarker` table, outside
+the settings tables, and one row per settings table that is always there once
+the marker is: the tenant-wide row itself (`serviceSettings` `enabledServices`,
+`readOnlyServices`, `allowedSites`, `agentKeyPolicy`; `OutboundPolicy` and
+`EmailOutputModePolicy` `__tenant__`), or a `__settings_sentinel__` row in the
+tables that hold one row per entry or per user (`GlobalDenyList`,
+`UserDenyList`, `UserServiceOverrides`, `UserMailConfig`). Nothing in the server
+deletes them; clearing a list from the console writes an empty list. Do not
+delete them by hand.
+
+**Alert.** Each replica logs at most one line per tenant every five minutes while
+it is refusing calls:
+
+```
+ContainerAppConsoleLogs_CL
+| where Log_s startswith "[settings-integrity] ALERT"
+```
+
+The line names the missing rows as `table/row`.
+
+**Recovery.**
+
+  1. Open the admin console. A **Settings missing** card at the top of the
+     Admin view lists what is missing. The console works while the refusal is on.
+  2. Restore the settings: from a backup, or by entering them again in the
+     console.
+  3. Select **Confirm settings**. Anything still missing is written back at its
+     default, which for the deny lists and overrides is empty, and calls are
+     allowed again on the next request. The confirmation is in the audit log as
+     `policy.settings.confirm`, with the rows that were missing.
+
+Confirming without restoring is the way to accept that the lost settings stay
+empty. From a script, `POST /api/manage/settings-integrity` with
+`{"confirm": true}` does the same; `GET` on the same route returns the state.
+
+**What it cannot see.** If the `DeploymentMarker` table is lost along with the
+settings, for example a new storage account, the tenant reads as a new install.
+A single user's row lost from a per-user table, with the table's sentinel row
+still there, is not detected either.
+
 ### Issue: OAuth redirect URI mismatch (after domain change)
 ```
 # Update the secrets and create a new revision
