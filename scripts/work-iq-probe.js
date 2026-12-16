@@ -494,11 +494,13 @@ async function runProbe({ baseUrl, workiqUrl = WORKIQ_URL, workiqToken, agentKey
       out.retrieve.failed++;
       const code = safeCode(payload?.errorCode) ?? (r.status !== 200 ? `http_${r.status}` : r.msg?.error ? `rpc_${r.msg.error.code}` : 'error');
       bump(out.retrieve.errorCodes, code);
-      if (payload?.recoveryAction || payload?.retryAfterSeconds !== undefined) {
-        out.stoppedEarly = `Work IQ asked the caller to stop (${code})`;
-        break;
-      }
-      continue;
+      // Every failed call ends the run. A policy denial rarely carries
+      // recoveryAction or retryAfterSeconds, and the next call may be billed
+      // just the same, so nothing here is retried.
+      out.stoppedEarly = payload?.recoveryAction || payload?.retryAfterSeconds !== undefined
+        ? `Work IQ asked the caller to stop (${code})`
+        : `Work IQ returned an error (${code}); not retried`;
+      break;
     }
     out.retrieve.completed++;
     for (const [p, v] of costFields(payload)) out.cost.shown[p] = (out.cost.shown[p] ?? 0) + v;

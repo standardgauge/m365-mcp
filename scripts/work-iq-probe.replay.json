@@ -77,21 +77,6 @@
             }
           }
         }
-      },
-      {
-        "delayMs": 8,
-        "result": {
-          "content": [],
-          "isError": false,
-          "structuredContent": {
-            "application/vnd.ms-workiq.retrieval": {
-              "results": [],
-              "resultCount": 0,
-              "stoppedReason": "error",
-              "errorCode": "TransientFailure"
-            }
-          }
-        }
       }
     ]
   },

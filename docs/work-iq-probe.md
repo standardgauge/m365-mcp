@@ -38,8 +38,10 @@ before.
    internet message id, or a timestamp within a minute of the message's
    received or sent time. Then the message is dropped.
 5. **Stop** at the call limit, or at the first HTTP 401, 403 or 429 from Work
-   IQ, or when Work IQ returns a `recoveryAction` or `retryAfterSeconds`.
-   Policy denials aren't retried.
+   IQ, or at the first `retrieve` call that fails in any other way: an error
+   result (a policy denial among them, with or without a `recoveryAction` or
+   `retryAfterSeconds`), a tool error, or a non-200 response. Nothing is
+   retried.
 
 It prints counts, durations, field names, fixed error codes and the UTC window
 of the run. It never prints, logs or writes a query, a passage, a title, a
@@ -175,6 +177,7 @@ shared. The queries file can't.
 
 `src/__tests__/workIqProbe.test.ts`: nothing from the fixture reaches stdout,
 stderr or the report; the call limit holds and can't be raised past 100; the
-run stops at 401, 403, 429 and at a policy error; each preflight refusal makes
+run stops at 401, 403, 429 and at the first error result, a policy denial
+with no recovery metadata included; each preflight refusal makes
 no `retrieve` call; per-field mapping counts; base64url conversion; latency and
 cost sums; event-stream responses.

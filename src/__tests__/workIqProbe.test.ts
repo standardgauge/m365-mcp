@@ -7,8 +7,9 @@
  *
  *   1. It prints numbers only. Passages, subjects, bodies, queries and ids
  *      from the fixture never reach stdout, stderr or the report file.
- *   2. It stops: at the call limit, at a refusal or throttle, at a policy
- *      error, and before the first call when a preflight check fails.
+ *   2. It stops: at the call limit, at a refusal or throttle, at the first
+ *      error result of any kind, and before the first call when a preflight
+ *      check fails.
  *   3. Its mapping counts are right for each candidate field.
  */
 import { mkdtempSync, readFileSync } from 'fs';
@@ -128,7 +129,7 @@ describe('work-iq-probe: output is numbers only', () => {
       results: [], stoppedReason: 'error', errorCode: 'CANARY-ERR-1 mailbox of someone', error: 'CANARY-ERR-2 detail',
     } } } }];
     const { r } = await run(fx, { maxCalls: 2 });
-    expect(r.retrieve.errorCodes).toEqual({ error: 2 });
+    expect(r.retrieve.errorCodes).toEqual({ error: 1 });
     expect(probe.report(r)).not.toContain('CANARY');
   });
 });
@@ -164,6 +165,30 @@ describe('work-iq-probe: it stops', () => {
     const { r, seen } = await run(fx, { maxCalls: 50 });
     expect(seen.retrieve).toBe(1);
     expect(r.stoppedEarly).toMatch(/PolicyDenied/);
+  });
+
+  it.each([
+    ['a policy denial with no recovery metadata', { isError: true, payload: { stoppedReason: 'error', errorCode: 'PolicyDenied' } }],
+    ['an error result not flagged isError', { isError: false, payload: { stoppedReason: 'error', errorCode: 'TransientFailure' } }],
+    ['an MCP tool error with no payload', { isError: true, payload: null }],
+  ])('stops at the first error result: %s', async (_name, c) => {
+    const fx = fixture();
+    const sc = c.payload ? { 'application/vnd.ms-workiq.retrieval': { results: [], ...c.payload } } : undefined;
+    fx.workiq.calls = [fx.workiq.calls[0], { result: { isError: c.isError, content: [], structuredContent: sc } }, fx.workiq.calls[0]];
+    const { r, seen } = await run(fx, { maxCalls: 7 });
+    expect(seen.retrieve).toBe(2);
+    expect(r.retrieve.attempted).toBe(2);
+    expect(r.retrieve.failed).toBe(1);
+    expect(r.stoppedEarly).toMatch(/not retried/);
+  });
+
+  it('stops at the first JSON-RPC error or non-200 response', async () => {
+    const fx = fixture();
+    fx.workiq.calls = [{ httpStatus: 500 }, fx.workiq.calls[0]];
+    const { r, seen } = await run(fx, { maxCalls: 7 });
+    expect(seen.retrieve).toBe(1);
+    expect(r.retrieve.errorCodes).toEqual({ http_500: 1 });
+    expect(r.stoppedEarly).toMatch(/http_500/);
   });
 
   it('exits 1 when the run stopped early', async () => {
@@ -223,10 +248,10 @@ describe('work-iq-probe: it stops', () => {
 
 describe('work-iq-probe: mapping', () => {
   it('counts each candidate field against the replay fixture', async () => {
-    const { r } = await run(fixture(), { maxCalls: 3 });
+    const { r } = await run(fixture(), { maxCalls: 2 });
     // Call 1: one email (resourceId and webUrl), one file. Call 2: one email
-    // (resourceId and an internet message id), one Teams message. Call 3: error.
-    expect(r.retrieve).toMatchObject({ attempted: 3, completed: 2, failed: 1, emailResults: 2, otherResults: 2, examined: 2 });
+    // (resourceId and an internet message id), one Teams message.
+    expect(r.retrieve).toMatchObject({ attempted: 2, completed: 2, failed: 0, emailResults: 2, otherResults: 2, examined: 2 });
     expect(r.mapping['resourceId:raw']).toEqual({ present: 2, readOk: 2, match: 2, mismatch: 0, unchecked: 0, idRoundTrips: 2 });
     // The web link's ItemID is standard base64: the raw form is refused as an
     // id, the base64url form is the same message.
