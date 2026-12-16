@@ -104,27 +104,83 @@ A deployment without Copilot licensing simply leaves it off.
 ## 2. A change feed for an outside index
 
 An index has to learn what changed without re-reading the tenant. Graph delta
-queries do that for mail folders and drives. The proposal is a read-only tool,
-`list_changes`, that:
+queries do that for mail folders and drives, but they do not carry what this
+server's controls check. The folder deny-lists are path-based, and drive delta
+never returns `parentReference.path`. On OneDrive for Business a deleted item
+can come back with neither its name nor its path. A server that keeps no state
+cannot tell, from a deletion alone, whether the item lived under a denied
+folder. So the proposal splits the feed in two, and the server only ever says
+something about an item it can check live at that moment.
 
-- takes a source (a mail folder or a drive) and an opaque cursor, and returns
-  item ids, the change type and the next cursor. The change type is `upsert`
-  or `deleted`, nothing finer. Delta marks a removed item (the `deleted` facet
-  on a drive item, `@removed` on a message) and reports everything else only
-  as added or modified, so a stateless wrapper cannot tell created from
-  updated. The index tells them apart from its own state, if it cares;
-- returns ids only, never content or subjects. That is less, not nothing: an
-  id, the fact that an item exists, and when and how often it changes are
-  metadata, and a key that reads the feed learns them. The other controls
-  below and the agent-key service exist because the feed is not harmless;
-- reports no changes inside a folder deny-listed for the source's own
-  service (`sharepoint` for a site drive, `onedrive` for the caller's drive,
-  `mail` for a mail folder) or outside the allowed sites, so an index fed by
-  it never learns those items exist;
-- is its own service on agent keys, so a user can mint a key for an indexer
-  that can read the feed and read items and do nothing else.
+- `list_changes` reports items that exist now and pass every control now.
+- `reconcile` tells the index which of the ids it already holds have gone,
+  whatever the reason: deleted, moved under a denied folder, newly labelled,
+  access lost, or a deny entry added since.
 
-The indexer calls it with the user's own agent key. No application
+Delta's own removal signals (the `deleted` facet on a drive item, `@removed` on
+a message) are never passed through. A removal for an item the index never
+held would name an item it was never shown, and the server cannot prove the
+item was ever allowed.
+
+### What each control can check, and where
+
+Every row is a control the live path enforces today. The columns say where
+the field that control needs comes from at each step.
+
+| Control | Live list path | `list_changes`, item exists | `reconcile`, an id the index holds |
+|---|---|---|---|
+| Service on for tenant and agent key | Checked per call | Checked per call, against the source's own service and the `changes` service (below) | Same |
+| Site allow-list (SharePoint drives) | Site id on the call | The drive's site, checked before delta is called. A site outside the list is refused whole. | Same, from the site id the index passed |
+| SharePoint folder deny-list | `parentReference.path` on each item | Not in delta. One extra read per changed item (`GET /drives/{driveId}/items/{itemId}`, selecting `parentReference` and `name`), batched through `$batch`. An item that does not resolve, or resolves under a denied folder, is dropped. | The same read. Not found, or now under a denied folder: reported gone. |
+| OneDrive folder deny-list | Same, on `/me/drive` | Same extra read, against the `onedrive` deny-list. Only the caller's own drive is offered, as in section 1. | Same |
+| Mail folder deny-list | Folder name on the call | Delta runs per folder, so the folder is checked by name before delta is called, and a denied folder is refused whole. Messages carry their folder, so nothing per item is needed. | The message is read (`id`, `parentFolderId` only). Not found, or now in a denied folder: reported gone. |
+| Sensitivity-label block | `LabelGate` drops the item, name and all | `LabelGate` on each surviving item, fail-closed. A blocked or unreadable label drops it. | Same gate. Blocked or unreadable now: reported gone. |
+| Access the user has lost | Graph refuses the read | Graph does not return it | The read fails: reported gone |
+
+A changed item the server cannot check is dropped, never reported with less
+checking. The cost is one Graph read per changed drive item, twenty to a
+`$batch` request, on top of the delta page.
+
+### `list_changes`
+
+- takes a source (a mail folder, a SharePoint drive on an allowed site, or the
+  caller's own OneDrive) and an opaque cursor, and returns ids and the next
+  cursor. Every id it returns is an upsert: the item exists and passed every
+  row above when the call was made. Delta reports no difference between created
+  and updated, so neither does the feed; the index tells them apart from its
+  own state if it cares;
+- returns ids only, never names, paths, content or subjects. The path the
+  server read to check the deny-list is used and discarded. That is less, not
+  nothing: an id, the fact that an item exists, and when and how often it
+  changes are metadata, and a key that reads the feed learns them. That
+  exposure matches what the live list tools already give the same key, which
+  return names as well.
+
+### `reconcile`
+
+- takes a source and a batch of ids the index holds, and returns the ones that
+  are gone. It reads each one live under the caller's token, exactly as the
+  matching read tool would, and an id that read would refuse is gone;
+- tells the caller nothing about an id beyond "you may no longer keep this".
+  Gone and denied look the same, so a deny entry added later is not revealed
+  as a deny entry;
+- is how removals reach the index, so how fresh the index is about removals
+  depends on how often the indexer runs it. Between runs the index still holds
+  content for items that have been deleted or denied since. That copy is the
+  deployment's, outside this server. It never reaches an agent through this
+  server, because section 3 reads every hit back live first.
+
+### Both tools
+
+- are one service on agent keys, `changes`, so a user can mint a key for an
+  indexer that can read the feed, reconcile and read items, and do nothing
+  else. A key without `changes` gets neither. A key with `changes` still needs
+  the source's own service (`mail`, `sharepoint` or `onedrive`), so a key
+  narrowed to mail learns nothing about drives;
+- keep nothing between calls. The cursor is Graph's delta token, opaque, and
+  the index's own state is the index's.
+
+The indexer calls them with the user's own agent key. No application
 permissions, no service account. If the user's session lapses, the feed stops
 for that user, which is the correct failure.
 
@@ -149,8 +205,8 @@ moment it comes back.
 ## What does not change
 
 Nothing in [what an agent can never do](what-an-agent-can-never-do.md)
-changes. Both proposed tools are read-only, both run under the caller's
-delegated session and agent-key narrowing, and neither stores anything.
+changes. All three proposed tools are read-only, all run under the caller's delegated
+session and agent-key narrowing, and none stores anything.
 
 ## Open questions
 
