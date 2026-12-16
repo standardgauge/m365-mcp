@@ -46,17 +46,38 @@ The proposal is one tool, `retrieve`, that:
 
 - is off by default and switched on by an administrator per instance, like
   any other service in the admin console;
-- runs every result through the same post-filter `search_sharepoint` uses,
-  the site allow-list on the resolved site and the folder deny-list, plus the
-  caller's agent-key narrowing, so it can never return more than a search
-  would;
-- returns item ids, titles and the API's extracts, and leaves full content
-  to `read_file`, which applies label blocking on the read;
-- adds no scope to `GRAPH_SCOPES`. The API's documented delegated
-  permissions are `Files.Read.All` and `Sites.Read.All`, which the instance
-  already requests in their `ReadWrite` forms. Confirm that against the API's
-  permission table before building, because a new scope breaks every
-  deployment that has not consented to it (`AGENTS.md`).
+- queries SharePoint and OneDrive only (`dataSource` `sharePoint` and
+  `oneDriveBusiness`) and never `externalItem`. Copilot connector retrieval
+  needs `ExternalItem.Read.All`, a scope this instance does not request, and
+  connector items have no Graph drive identity for the controls below to act
+  on. Adding connectors is a separate proposal with its own consent path;
+- resolves every hit to a Graph identity before anything else. The API
+  returns a `webUrl`, not an item id, and `read_file` needs `siteId`, `itemId`
+  and, outside the default library, `driveId`. The tool resolves the URL
+  through the shares endpoint (`GET /shares/{encoded webUrl}/driveItem`,
+  selecting `id` and `parentReference`), under the caller's token, and drops a
+  hit that does not resolve to exactly one drive item. A hit with no Graph
+  identity cannot be checked against the allow-list or deny-list, so it never
+  comes back;
+- runs every resolved hit through the same post-filter `search_sharepoint`
+  uses, the site allow-list on the resolved site and the folder deny-list,
+  plus the caller's agent-key narrowing, so it can never return more than a
+  search would;
+- treats the API's extracts as content, as `search_sharepoint` treats its
+  summary. Each hit goes through the same `LabelGate` drive-item filter before
+  the tool returns it, and a hit whose label is blocked or unreadable is
+  dropped whole, title and extracts both. The `sensitivityLabel` the API
+  returns on a hit is not trusted in place of that check: the gate reads the
+  label from the item itself, fail-closed, exactly as the search path does
+  ([sensitivity labels](sensitivity-labels.md));
+- returns, for each hit that survives, the resolved `siteId`, `driveId` and
+  `itemId`, the title and the extracts, and leaves full content to
+  `read_file`;
+- adds no scope to `GRAPH_SCOPES`. For SharePoint and OneDrive the API's
+  documented delegated permissions are `Files.Read.All` and `Sites.Read.All`,
+  which the instance already requests in their `ReadWrite` forms. Confirm that
+  against the API's permission table before building, because a new scope
+  breaks every deployment that has not consented to it (`AGENTS.md`).
 
 A deployment without Copilot licensing simply leaves it off.
 
@@ -67,9 +88,15 @@ queries do that for mail folders and drives. The proposal is a read-only tool,
 `list_changes`, that:
 
 - takes a source (a mail folder or a drive) and an opaque cursor, and returns
-  item ids, the change type (created, updated, deleted) and the next cursor;
-- returns ids only, never content or subjects, so the feed itself carries
-  nothing sensitive;
+  item ids, the change type and the next cursor. The change type is `upsert`
+  or `deleted`, nothing finer. Delta marks a removed item (the `deleted` facet
+  on a drive item, `@removed` on a message) and reports everything else only
+  as added or modified, so a stateless wrapper cannot tell created from
+  updated. The index tells them apart from its own state, if it cares;
+- returns ids only, never content or subjects. That is less, not nothing: an
+  id, the fact that an item exists, and when and how often it changes are
+  metadata, and a key that reads the feed learns them. The other controls
+  below and the agent-key service exist because the feed is not harmless;
 - reports no changes inside a deny-listed folder or outside the allowed
   sites, so an index fed by it never learns those items exist;
 - is its own service on agent keys, so a user can mint a key for an indexer
@@ -83,7 +110,10 @@ for that user, which is the correct failure.
 
 Every search and list result already carries the Graph id that `read_message`
 and `read_file` accept. Keep that an invariant: any new tool that returns
-items returns ids the read tools take.
+items returns ids the read tools take. Where the upstream API does not return
+one, as the Retrieval API returns only a `webUrl`, the tool resolves it to the
+read tool's ids itself and drops whatever does not resolve (section 1). It
+never hands back a URL and leaves the caller to turn it into an id.
 
 That is what lets an outside index keep to one rule: it returns candidates,
 and nothing reaches the agent until the item has been read again through this
