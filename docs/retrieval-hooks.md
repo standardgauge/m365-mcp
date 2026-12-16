@@ -147,9 +147,9 @@ checking. The cost is one Graph read per changed drive item, twenty to a
 - takes a source (a mail folder, a SharePoint drive on an allowed site, or the
   caller's own OneDrive) and, after the first call, the cursor the previous
   call returned. It returns ids and the next cursor. Every id it returns is an
-  upsert: the item exists and passed every row above when the call was made. Delta reports no difference between created
-  and updated, so neither does the feed; the index tells them apart from its
-  own state if it cares;
+  upsert: the item exists and passed every row above when the call was made.
+  Delta reports no difference between created and updated, so neither does
+  the feed; the index tells them apart from its own state if it cares;
 - returns ids only, never names, paths, content or subjects. The path the
   server read to check the deny-list is used and discarded. That is less, not
   nothing: an id, the fact that an item exists, and when and how often it
