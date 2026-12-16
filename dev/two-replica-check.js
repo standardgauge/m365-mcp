@@ -11,9 +11,13 @@
  * shared fake (src/__tests__/fixtures/fakeEntra.ts behind a small HTTP
  * server), so MSAL itself runs unmodified in each replica.
  *
- *   npm run build
+ *   npm ci && npm run build
  *   npx azurite-table --inMemoryPersistence --silent &   # or Azurite on 127.0.0.1:10002
- *   node dev/two-replica-check.js
+ *   npm run check:two-replica                           # node dev/two-replica-check.js
+ *
+ * azurite is a pinned devDependency, so `npx azurite-table` runs the copy in
+ * node_modules. CI runs the same three steps (the two-replica job in
+ * .github/workflows/ci.yml).
  *
  * Prints a report and exits non-zero if a check fails. It is a check of the
  * design, not of Container Apps: the proxy stands in for the platform ingress,
@@ -23,6 +27,7 @@
 'use strict';
 
 const http = require('http');
+const net = require('net');
 const { spawn } = require('child_process');
 const { randomBytes } = require('crypto');
 const { readFileSync } = require('fs');
@@ -256,7 +261,24 @@ function startChild(mode, env, label) {
   });
 }
 
+// Every replica keeps its state in Table Storage, so with no emulator they all
+// fail to start and the report says nothing useful. Say what is missing.
+function requireAzurite() {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect({ host: '127.0.0.1', port: 10002 });
+    sock.setTimeout(2000);
+    sock.once('connect', () => { sock.end(); resolve(); });
+    const fail = () => {
+      sock.destroy();
+      reject(new Error('no Table Storage on 127.0.0.1:10002; start Azurite first: npx azurite-table --inMemoryPersistence --silent &'));
+    };
+    sock.once('error', fail);
+    sock.once('timeout', fail);
+  });
+}
+
 async function run() {
+  await requireAzurite();
   const fx = loadFakeEntra();
   const base = 47100 + Math.floor(Math.random() * 500);
   const ports = { entra: base, A: base + 1, B: base + 2, proxy: base + 3 };
