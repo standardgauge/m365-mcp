@@ -63,6 +63,25 @@ export function getTableServiceClient(): TableServiceClient {
   return TableServiceClient.fromConnectionString(conn, { allowInsecureConnection: insecureAllowed(conn) });
 }
 
+/**
+ * The credential storage requests carry when the endpoint is set. The settings
+ * snapshot store (settingsSnapshotStore.ts) reuses it for Blob Storage: one
+ * token audience, https://storage.azure.com, covers tables and blobs.
+ */
+export function getStorageCredential(): TokenCredential {
+  return storageCredential();
+}
+
+/**
+ * Replace the credential, for the restore command run from a workstation where
+ * no managed identity exists. The command passes a token the operator obtained
+ * with `az account get-access-token --resource https://storage.azure.com/`.
+ * The server never calls this.
+ */
+export function setStorageCredential(next: TokenCredential): void {
+  credential = next;
+}
+
 /** Test seam: forget the cached credential so env changes take effect. */
 export function __resetStorageClientForTests(): void {
   credential = null;

@@ -14,8 +14,49 @@ forward on its image alone.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- Settings backup needs its own storage account, which a deployment does not
+  create, since deploys update the image and never apply Bicep. Until it
+  exists the server runs as before with backup off, and the admin console says
+  so. Deploy `infra/settings-backup.bicep` and set
+  `SETTINGS_BACKUP_BLOB_ENDPOINT`, `SETTINGS_BACKUP_CONTAINER` and
+  `SETTINGS_BACKUP_RETENTION_DAYS` on the Container App, then lock the
+  retention policy ([runbook: settings
+  backup](docs/operations-runbook.md#settings-backup)). New installs from
+  `infra/main.bicep` or `infra/container-app.bicep` get it by default.
+
 ### Added
 
+- Automatic settings backup with point-in-time restore
+  ([docs/settings-backup.md](docs/settings-backup.md)). After every settings
+  change, at startup and hourly, the server writes a full JSON snapshot of the
+  deny lists, `serviceSettings`, per-user service overrides, mail settings,
+  the draft-mode policy and the outbound policy, with a schema version and a
+  checksum, to a separate Entra-only storage account that is versioned, under
+  a retention policy (90 days by default) and delete-locked. Sessions, the
+  MSAL cache, install nonces and agent keys are never included, so a restore
+  cannot bring back a revoked key or a signed-out session. A failed snapshot
+  never blocks the change; it raises an alert and is retried. Each change's
+  snapshot is written before the request that made it completes. Global
+  Administrators see the last snapshot's age in the admin console, pick a
+  time, preview the changes with anything that loosens access called out,
+  and confirm. `node dist/cli/restoreSettings.js` does the same for a fresh
+  install or when the console is down. Each restore snapshots the current
+  state first, is audited, and finishes when run again if it stops part way;
+  one stopped after some of its acknowledged loosening changes says how many
+  landed, and counts a write that failed without a definite answer from
+  storage as one that may have landed. Settings writes on every replica run one at a time under a shared
+  lease that is held until the change's snapshot is stored, so each snapshot
+  is exactly the state its change left. Startup, periodic, catch-up and
+  manual snapshots hold the same lease while they read. Every holder renews
+  it and checks it still holds it before acting on it, a settings write
+  immediately before each change it makes, and each capture reads
+  the settings twice and keeps only a read that did not change under it. A
+  restore holds the same lease, writes
+  each row only if it is unchanged since it was read, and stops rather than
+  overwrite a change that lands while it runs. A settings write refused
+  because a restore is running answers `409 Conflict` with a `Retry-After`.
 - A `zoneRedundant` parameter on `infra/main.bicep` and
   `infra/container-app.bicep`, default off. On, it creates the Container Apps
   environment zone-redundant inside a new virtual network, with a `/23`

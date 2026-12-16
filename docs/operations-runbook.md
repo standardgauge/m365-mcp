@@ -22,6 +22,7 @@ Admin UI| https://your-mcp-host.example.com/ (site root — see Reserved paths) 
 Container App| m365-mcp (rg-m365-mcp, Azure East US) \
 ACR| somamcpacr.azurecr.io \
 Storage Account| stm365mcp \
+Settings snapshots| stm365mcpbak, container settings-snapshots ([settings backup](#settings-backup)) \
 Entra app| your M365 MCP app registration (app ID from the Entra portal) \
 Repo (deploy fork)| your-org/your-deploy-fork \
 CI/CD| GitHub Actions — the deploy workflow (push to main) \
@@ -504,6 +505,122 @@ az containerapp revision list \
   --query "[].{name:name,image:properties.template.containers[0].image,active:properties.active,created:properties.createdTime}" \
   --output table
 ```
+
+* * *
+
+## Settings backup
+
+The server snapshots every policy and per-person setting to a write-once Blob
+container in its own storage account, and an administrator can restore any
+snapshot from the console or with a command. Design, contents and the restore
+procedure: [settings backup](settings-backup.md).
+
+### Is it working?
+
+```bash
+# Configured? Expect the endpoint, the container and the retention.
+az containerapp show -n m365-mcp -g rg-m365-mcp \
+  --query "properties.template.containers[0].env[?starts_with(name,'SETTINGS_BACKUP_')].{name:name,value:value}" -o table
+
+# Snapshots are being written. Expect at least one an hour, and one per settings change.
+az storage blob list --auth-mode login --account-name stm365mcpbak -c settings-snapshots \
+  --prefix snapshots/ --query "sort_by([], &name)[-5:].name" -o tsv
+
+# Nothing has gone unsnapshotted. Expect no rows.
+#   M365McpAudit_CL | where Operation == "settings.backup" and Result == "denied"
+```
+
+The admin console's Settings Backup section shows the same thing: the age of
+the last snapshot, and **Attention** when backup is off, the newest snapshot is
+over two hours old, or a change has none.
+
+### Turning it on for an existing install
+
+Deployments update the image and never apply Bicep, so an install that
+predates this feature has no snapshot account and runs with backup off. It
+keeps working; the console says backup is not configured. To turn it on:
+
+```bash
+RG=rg-m365-mcp
+APP=m365-mcp
+ACCOUNT=stm365mcpbak            # globally unique, 3-24 lowercase letters and digits
+RUNTIME_PRINCIPAL=$(az identity show -g "$RG" -n "$APP-runtime" --query principalId -o tsv)
+WORKSPACE_ID=$(az monitor log-analytics workspace show -g "$RG" -n "$APP-logs" --query id -o tsv)
+
+# 1. The account, container, retention policy (Unlocked), delete lock,
+#    lifecycle rule, the runtime identity's role on the container, and the alert.
+az deployment group create -g "$RG" --template-file infra/settings-backup.bicep \
+  --parameters accountName="$ACCOUNT" runtimePrincipalId="$RUNTIME_PRINCIPAL" \
+               logAnalyticsWorkspaceId="$WORKSPACE_ID" retentionDays=90
+
+# 2. Point the app at it. This creates a new revision.
+az containerapp update -n "$APP" -g "$RG" --set-env-vars \
+  SETTINGS_BACKUP_BLOB_ENDPOINT="https://$ACCOUNT.blob.core.windows.net/" \
+  SETTINGS_BACKUP_CONTAINER=settings-snapshots \
+  SETTINGS_BACKUP_RETENTION_DAYS=90
+```
+
+An instance whose app has no `$APP-runtime` identity (one that predates the
+user-assigned runtime identity) reaches storage some other way; give that
+identity's principal id to `runtimePrincipalId` instead. A role assignment can
+take a few minutes to apply, so the first snapshots may fail with `HTTP 403`
+and raise the alert; the hourly check catches up once it has.
+
+3. Wait for the new revision to serve `/health`, then open Settings Backup in
+   the console. Expect a `startup` snapshot within a minute. Change any setting
+   and expect a `change` snapshot right after it.
+4. Lock the retention policy, as in [go-live item
+   8.11](customer-go-live.md#8-policy-set-before-any-agent-gets-access):
+
+   ```bash
+   az storage account update -g "$RG" -n "$ACCOUNT" --immutability-state Locked
+   ```
+
+   From then on, a template deployment must pass
+   `settingsBackupRetentionState=Locked` (or `retentionPolicyState=Locked` to
+   the module on its own). Passing `Unlocked` against a locked account fails the
+   deployment rather than unlocking anything.
+
+### Changing the retention
+
+Raise it with `az storage account update -g "$RG" -n "$ACCOUNT"
+--immutability-period <days>`, then update the lifecycle rule and
+`SETTINGS_BACKUP_RETENTION_DAYS` to match, most simply by redeploying the
+module with the new `retentionDays`. A locked policy can only be lengthened.
+Before the lock it can be shortened the same way.
+
+### When the alert fires
+
+The audit row's `Reason` carries the error. The usual causes:
+
+- `HTTP 403` from the snapshot store: the runtime identity's role on the
+  container is missing or still propagating.
+  `az role assignment list --assignee "$RUNTIME_PRINCIPAL" --all -o table` should
+  list Storage Blob Data Contributor on `.../containers/settings-snapshots`.
+- `HTTP 409`: a blob with that name exists. Names carry a random part, so this
+  points at something other than the app writing to the container.
+- A storage outage. Nothing to do: the next hourly check writes a `catch-up`
+  snapshot, and the console's warning clears when it does.
+
+Take a snapshot from the console once the cause is fixed, rather than wait.
+
+### Restoring
+
+From the console (Settings Backup, pick a time, Preview, confirm) or, when the
+console is down or the install is new, with `node dist/cli/restoreSettings.js`
+in the running app or from a workstation. Both are described step by step in
+[settings backup](settings-backup.md#restoring). A restore never touches
+sessions or agent keys, so it cannot bring back a revoked key or a signed-out
+session; to undo a restore, restore the `pre-restore` snapshot it wrote.
+
+### Decommissioning
+
+The account cannot be deleted until its delete lock is removed and every
+snapshot is past retention. That is the point of both. Remove the lock
+(`az lock delete --name "$ACCOUNT-no-delete" -g "$RG" --resource "$ACCOUNT"
+--resource-type Microsoft.Storage/storageAccounts`) only when the instance is
+being retired, and expect the account to refuse deletion until the last
+snapshot is `retentionDays` old.
 
 * * *
 

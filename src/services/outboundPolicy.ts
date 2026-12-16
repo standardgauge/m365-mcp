@@ -44,6 +44,7 @@
 
 import type { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
+import { withSettingsWrite } from './settingsBackup.js';
 import type { Client } from '@microsoft/microsoft-graph-client';
 import { ToolCallError } from './toolCallError.js';
 
@@ -181,18 +182,21 @@ export async function setOutboundPolicy(
   modes: Partial<OutboundModes>,
   setBy: string,
 ): Promise<OutboundPolicy> {
-  await ensureTable();
-  const current = await readRow(tenantId, rowKeyFor(target));
-  const policy: OutboundPolicy = {
-    calendarInvites: modes.calendarInvites ?? current.calendarInvites,
-    eventResponses: modes.eventResponses ?? current.eventResponses,
-    teamsMessages: modes.teamsMessages ?? current.teamsMessages,
-    updatedAt: new Date().toISOString(),
-    updatedBy: setBy,
-  };
-  const entity: TableEntity = { partitionKey: tenantId, rowKey: rowKeyFor(target), ...policy };
-  await getTableClient().upsertEntity(entity, 'Replace');
-  return policy;
+  return withSettingsWrite('OutboundPolicy', async (fence) => {
+    await ensureTable();
+    const current = await readRow(tenantId, rowKeyFor(target));
+    const policy: OutboundPolicy = {
+      calendarInvites: modes.calendarInvites ?? current.calendarInvites,
+      eventResponses: modes.eventResponses ?? current.eventResponses,
+      teamsMessages: modes.teamsMessages ?? current.teamsMessages,
+      updatedAt: new Date().toISOString(),
+      updatedBy: setBy,
+    };
+    const entity: TableEntity = { partitionKey: tenantId, rowKey: rowKeyFor(target), ...policy };
+    await fence();
+    await getTableClient().upsertEntity(entity, 'Replace');
+    return policy;
+  });
 }
 
 /** The tenant row, the user's row, and the stricter of the two per channel. */

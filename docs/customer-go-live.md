@@ -751,6 +751,33 @@ checks the whole item.
       on that page before allowing keys, since a key is evaluated by CA at its
       owner's sign-in and not at each use. Audited as
       `policy.agent_key_policy.set`, so 8.9 picks it up.
+- [ ] **8.11 Settings backup holds this policy, and its retention is locked.**
+      Policy lives in Table Storage, which has no backup of its own; the
+      server keeps a write-once snapshot of every setting in a separate
+      account ([settings backup](settings-backup.md)). Open **Admin →
+      Settings Backup**. Expect **OK**, a last snapshot from the changes
+      above, and no change without a snapshot. Then confirm the account and
+      lock its retention policy:
+
+      ```bash
+      BACKUP=$(az containerapp show -n "$APP" -g "$RG" \
+        --query "properties.template.containers[0].env[?name=='SETTINGS_BACKUP_BLOB_ENDPOINT'].value | [0]" -o tsv \
+        | sed -E 's#https://([^.]+)\..*#\1#')
+      az storage account show -g "$RG" -n "$BACKUP" \
+        --query "{sharedKey:allowSharedKeyAccess,immutability:immutableStorageWithVersioning}" -o json
+      az lock list -g "$RG" --resource "$BACKUP" --resource-type Microsoft.Storage/storageAccounts -o table
+      az storage account update -g "$RG" -n "$BACKUP" --immutability-state Locked
+      ```
+
+      Expected: `sharedKey` false, `immutability.enabled` true with the
+      retention the tenant chose (90 days by default), one `CanNotDelete`
+      lock, and then the policy state `Locked`. Locking cannot be undone: the
+      retention can only grow, and the account cannot be deleted until its
+      last snapshot is that old. From now on pass
+      `settingsBackupRetentionState=Locked` to every template deployment.
+      Finally, preview a restore to a time before item 8 started: the
+      preview should list item 8's changes, the ones that would undo a
+      restriction marked **Loosens access**. Do not confirm it.
 
 ---
 
@@ -923,6 +950,7 @@ it in as you go. A blank cell is an item not done.
 | 7.4 | Workspace retention; audit table retention; `AUDIT_LOG_RETENTION_DAYS` | | | |
 | 7.5 | Who owns the two audit alerts; SIEM, if any | | | |
 | 8 | Each policy value as set; the CSV export from 8.9 attached | | | |
+| 8.11 | Snapshot account name; retention days; retention policy `Locked`; delete lock present; who owns the "settings change without a snapshot" alert | | | |
 | 9 | Served origin check result; extension version; distribution channel | | | |
 | 10 | Pilot user; the allowed and denied rows from 10.2 and 10.3; `AUTO_UPDATE` state | | | |
 | 10.5 | Smoke key id, owner and expiry date; `SMOKE_EXPECT_SERVICES`; the first green smoke run | | | |

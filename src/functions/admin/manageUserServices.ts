@@ -5,6 +5,7 @@ import { getTenantId } from '../../services/tokenCache.js';
 import { authenticateConsoleRequest, auditAdminRefusal, checkGlobalAdmin } from '../../services/authMiddleware.js';
 import { auditActor, auditSnapshot, logAccess } from '../../services/auditLog.js';
 import { withSecurity } from '../../services/securityHeaders.js';
+import { settingsLockedResponse } from '../../services/settingsWriteLock.js';
 
 /**
  * Endpoint for managing per-user service overrides.
@@ -82,6 +83,8 @@ async function manageUserServices(
     });
     return { status: 200, jsonBody: { ok: true, userId: body.userId, disabledServices: body.disabledServices } };
   } catch (err: unknown) {
+    const locked = settingsLockedResponse(err);
+    if (locked) return locked;
     const message = err instanceof Error ? err.message : String(err);
     context.error('manageUserServices error:', message);
     return { status: 500, jsonBody: { error: message } };

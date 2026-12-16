@@ -16,7 +16,8 @@
     "src/functions/**/*",
     "src/services/**/*",
     "src/mcp/**/*",
-    "src/startup/**/*"
+    "src/startup/**/*",
+    "src/cli/**/*"
   ],
   "exclude": [
     "node_modules",
