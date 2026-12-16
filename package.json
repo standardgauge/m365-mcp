@@ -16,7 +16,8 @@
     "clean": "rimraf dist",
     "test": "jest",
     "test:watch": "jest --watch",
-    "test:admin": "vitest run --config vitest.config.ts"
+    "test:admin": "vitest run --config vitest.config.ts",
+    "check:two-replica": "node dev/two-replica-check.js"
   },
   "dependencies": {
     "@azure/data-tables": "^13.2.0",
@@ -44,6 +45,7 @@
     "@typescript-eslint/eslint-plugin": "^8.58.2",
     "@typescript-eslint/parser": "^8.58.2",
     "@vitejs/plugin-react": "^4.3.4",
+    "azurite": "3.38.0",
     "concurrently": "^9.1.2",
     "eslint": "^10.2.0",
     "eslint-plugin-react-hooks": "^7.1.1",

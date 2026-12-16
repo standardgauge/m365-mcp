@@ -200,6 +200,45 @@ jobs:
       - name: Admin UI tests
         run: npm run test:admin
 
+  # ── Two replicas ─────────────────────────────────────────────────────────────
+  # dev/two-replica-check.js runs two copies of the compiled server that share
+  # nothing but Table Storage, behind a proxy that alternates between them, and
+  # kills one mid-run. It is the acceptance check for running more than one
+  # replica (docs/operations-runbook.md), so it runs here or it rots. Azurite
+  # is the pinned devDependency, the same command the script's header gives.
+  two-replica:
+    name: Two-Replica Check
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Start Azurite (Table Storage, in memory)
+        run: |
+          npx azurite-table --inMemoryPersistence --silent > azurite.log 2>&1 &
+          for i in $(seq 1 60); do
+            (echo > /dev/tcp/127.0.0.1/10002) 2>/dev/null && { echo "Azurite up after ~${i}s"; exit 0; }
+            sleep 1
+          done
+          cat azurite.log
+          echo "::error::Azurite did not listen on 127.0.0.1:10002 within 60s"
+          exit 1
+
+      - name: Two-replica check
+        run: timeout 600 npm run check:two-replica
+
   # ── Container boot (pull requests) ───────────────────────────────────────────
   # container-scan below builds the image only after merge, so nothing proved a
   # PR's image boots before it shipped. That gap is what held the non-root

@@ -20,7 +20,10 @@ Run all of them before opening a pull request. The admin UI's component
 tests live in `src/admin/__tests__/` and run in jsdom; the server's Jest suite
 in `src/__tests__/` does not see them. CI runs the same set plus a
 dependency audit, a secrets scan, CodeQL, a DCO sign-off check on every commit
-in a pull request (`CONTRIBUTING.md`), and a container boot test that fails if
+in a pull request (`CONTRIBUTING.md`), the two-replica check
+(`dev/two-replica-check.js` against Azurite; run it locally with `npx
+azurite-table --inMemoryPersistence --silent &` then `npm run build && npm run
+check:two-replica` when you touch sessions, sign-in or Table Storage), and a container boot test that fails if
 the image runs anything as root or if its installer surface fails its release
 gates (`docs/installer-release-gates.md`).
 

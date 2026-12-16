@@ -723,7 +723,8 @@ pricing page for yours.
 
 These were checked against two replicas sharing one store, with one of them
 killed while requests were running: `dev/two-replica-check.js` runs the same
-checks locally.
+checks, locally with `npm run check:two-replica` once Azurite is up (`npx
+azurite-table --inMemoryPersistence --silent`), and in CI on every change.
 
 **New install.** Pass the parameter to the template, `infra/main.bicep` or
 `infra/container-app.bicep`:
