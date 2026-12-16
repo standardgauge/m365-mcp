@@ -67,6 +67,14 @@ change: the setting is already written, the failure is logged with the alert
 marker and audited, and the recorded change time makes the next check write a
 `catch-up` snapshot.
 
+The same happens when the write itself fails after it started changing
+storage. A storage call can commit and then fail because its response was lost
+or timed out, and a change that touches several rows can fail after some of
+them landed. Either way the server records the change time and snapshots
+whatever is in the tables before it reports the failure, so a change that may
+have landed is never left without a restore point. A write that fails before
+it changes anything records nothing.
+
 Every change gets a snapshot of exactly the state it left. Each settings write
 holds the settings lease (a row in `settingsBackupState`, the same one a
 restore holds) from before its write until its snapshot is stored, so writes

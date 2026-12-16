@@ -25,7 +25,7 @@ process.env.MCP_SESSION_HMAC_KEY = randomBytes(32).toString('hex');
 process.env.MCP_DATA_ENCRYPTION_KEY = randomBytes(32).toString('hex');
 
 import { memoryTables } from './fixtures/memoryTables';
-import { addGlobalDenyEntry, addUserDenyEntry, agentKeyDenySubject, listGlobalDenyEntries, removeGlobalDenyEntry } from '../services/denyList.js';
+import { addGlobalDenyEntry, addUserDenyEntry, agentKeyDenySubject, clearUserDenyList, listGlobalDenyEntries, removeGlobalDenyEntry } from '../services/denyList.js';
 import { getEnabledServices, setAllowedSites, setEnabledServices, setReadOnlyServices } from '../services/serviceSettings.js';
 import { setUserServiceOverrides } from '../services/userServiceOverrides.js';
 import { setMailConfig } from '../services/userMailConfig.js';
@@ -322,6 +322,55 @@ describe('backup on change', () => {
       prev = snap.tables;
     }
     expect(canonicalJson(prev)).toBe(canonicalJson(await settings()));
+  });
+
+  it('snapshots a change whose write committed but whose response was lost, then reports the failure', async () => {
+    let fired = false;
+    // The row is stored, then the connection drops before the answer arrives.
+    memoryTables.afterWrite = (table) => {
+      if (table !== 'serviceSettings' || fired) return;
+      fired = true;
+      throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    };
+    await expect(setEnabledServices(TENANT, ['mail', 'teams'])).rejects.toThrow('socket hang up');
+    memoryTables.afterWrite = null;
+    expect(await getEnabledServices(TENANT)).toEqual(['mail', 'teams']);
+    // No flush: the restore point is there by the time the setter rejects.
+    const latest = parseSnapshot(await store.get((await listSnapshotRefs(store))[0].name));
+    expect(latest.reason).toBe('change');
+    expect(canonicalJson(latest.tables)).toBe(canonicalJson(await settings()));
+    expect((await settingsBackupStatus()).changeWithoutSnapshot).toBe(false);
+  });
+
+  it('snapshots what landed when a multi-row clear fails part way', async () => {
+    await addUserDenyEntry(ALICE, 'sharepoint', '/sites/hr/Private', 'Alice');
+    await addUserDenyEntry(ALICE, 'sharepoint', '/sites/legal', 'Alice');
+    await addUserDenyEntry(ALICE, 'sharepoint', '/sites/board', 'Alice');
+    const before = (await listSnapshotRefs(store)).length;
+    let deletes = 0;
+    memoryTables.afterWrite = (table, op) => {
+      if (table !== 'UserDenyList' || op !== 'delete') return;
+      deletes += 1;
+      if (deletes === 2) throw new Error('request timed out');
+    };
+    await expect(clearUserDenyList(ALICE, 'sharepoint')).rejects.toThrow('request timed out');
+    memoryTables.afterWrite = null;
+    const refs = await listSnapshotRefs(store);
+    expect(refs).toHaveLength(before + 1);
+    const latest = parseSnapshot(await store.get(refs[0].name));
+    expect(latest.reason).toBe('change');
+    expect(canonicalJson(latest.tables)).toBe(canonicalJson(await settings()));
+    expect((await settingsBackupStatus()).changeWithoutSnapshot).toBe(false);
+  });
+
+  it('records nothing for a write that failed before it changed anything', async () => {
+    memoryTables.beforeGet = async (table) => {
+      if (table === 'OutboundPolicy') throw new Error('storage down');
+    };
+    await expect(setOutboundPolicy(TENANT, { scope: 'tenant' }, { teamsMessages: 'block' }, 'admin')).rejects.toThrow('storage down');
+    memoryTables.beforeGet = null;
+    expect(await listSnapshotRefs(store)).toHaveLength(0);
+    expect((await settingsBackupStatus()).lastChange).toBeNull();
   });
 
   it('holds a write back while another replica\'s write holds the lease, then snapshots it on its own', async () => {

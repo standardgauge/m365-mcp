@@ -178,9 +178,12 @@ export type SettingsFence = () => Promise<void>;
  * settings setter goes through this. The lease is taken before `write` and let
  * go after the snapshot, so no other write, on any replica, lands in between:
  * the snapshot is exactly the state this change left. Throws SettingsLocked
- * (409) while a restore holds the lease. Errors from `write` are rethrown and
- * nothing is snapshotted for them; a failed snapshot is alerted on and never
- * thrown (noteSettingsChanged).
+ * (409) while a restore holds the lease. Errors from `write` are rethrown.
+ * When `write` fails after the fence let a mutation through, the change is
+ * recorded and snapshotted before the error is rethrown, because a write whose
+ * response was lost may still have landed; a failure before any mutation
+ * records nothing. A failed snapshot is alerted on and never thrown
+ * (noteSettingsChanged).
  *
  * `write` gets the fence, and awaits it immediately before each mutation. The
  * fence renews the lease on the condition that nobody has taken it over
@@ -200,8 +203,25 @@ export async function withSettingsWrite<T>(operation: string, write: (fence: Set
     return write(() => assertSettingsWritable());
   }
   const lease = await acquireWriteLock(operation);
+  // Set once the fence has let a mutation through. From then on a rejected
+  // `write` may still have changed settings: a storage call can commit and
+  // then reject because its response was lost, and a setter making several
+  // calls can fail after some of them landed.
+  let mayHaveWritten = false;
+  const fence: SettingsFence = async () => {
+    await lease.assertHeld();
+    mayHaveWritten = true;
+  };
+  let result: T;
   try {
-    const result = await write(() => lease.assertHeld());
+    try {
+      result = await write(fence);
+    } catch (err) {
+      // Back up whatever landed, the same as a write that succeeded, then
+      // report the original failure. noteSettingsChanged never throws.
+      if (mayHaveWritten) await noteSettingsChanged(operation, lease);
+      throw err;
+    }
     await noteSettingsChanged(operation, lease);
     return result;
   } finally {
