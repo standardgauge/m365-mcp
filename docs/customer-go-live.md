@@ -147,6 +147,9 @@ does not pass this item.
 
   To keep a second replica running from the start, add `minReplicas=2`; the
   default is one ([what two cost](operations-runbook.md#keeping-a-second-replica-running)).
+  To spread replicas across availability zones, add `zoneRedundant=true` as
+  well. It can only be chosen now: Azure fixes it when the environment is
+  created ([zone redundancy](zone-redundancy.md)).
 
   Keep the outputs: `keyVaultName`, `runtimeIdentityId`, `acrLoginServer`,
   `containerAppFqdn`, `logAnalyticsWorkspaceName`,
