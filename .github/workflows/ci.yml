@@ -285,6 +285,17 @@ jobs:
           echo "::error::/health did not answer within 120s"
           exit 1
 
+      # format: "text" parses untrusted files in a child process run under the
+      # Node permission model, reading pdf.js from the image's own
+      # node_modules. Run the compiled extractor over synthetic files inside
+      # the image as built, as the image's user, so the permission flags, the
+      # pdf.js path and the memory watchdog are proven where they run. The
+      # same builders feed src/__tests__/textExtraction.test.ts.
+      - name: Text extraction on the booted image
+        run: |
+          docker cp scripts/text-extraction-fixtures.js "$CONTAINER":/tmp/text-extraction-fixtures.js
+          docker exec "$CONTAINER" node /tmp/text-extraction-fixtures.js /home/site/wwwroot/dist
+
       # A hosted deployment keeps the host's keys in blob storage, and the host
       # pairs that with a local sentinel directory, /azure-functions-host/Secrets,
       # which it creates on the first request that carries a function key. A

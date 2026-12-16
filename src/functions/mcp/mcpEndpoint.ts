@@ -69,6 +69,7 @@ import {
 } from '../../services/sharepointSearch.js';
 import { collectPage } from '../../services/graphPaging.js';
 import { readMailAttachment } from '../../services/mailAttachmentContent.js';
+import { extractText, textFormatOf, unsupportedFormatError } from '../../services/textExtraction.js';
 import { LabelGate } from '../../services/sensitivityLabels.js';
 import {
   ONENOTE_PAGE_LIMIT, ONENOTE_UPDATE_ACTIONS, ONENOTE_UPDATE_POSITIONS, PAGE_PARENT_EXPAND, PAGE_SELECT,
@@ -115,6 +116,59 @@ type ToolHandler = (args: Record<string, any>, session: UserSession) => Promise<
 const TEXT_MIME_PREFIXES = ['text/', 'application/json', 'application/xml', 'application/javascript', 'application/csv', 'application/vnd.ms-excel'];
 function isTextMime(mimeType: string): boolean {
   return TEXT_MIME_PREFIXES.some((prefix) => mimeType.startsWith(prefix));
+}
+
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * A drive file's bytes for the response: UTF-8 when the type is text and the
+ * bytes decode, base64 otherwise. `application/vnd.ms-excel` is on the text list
+ * because Windows labels CSV files with it; a real legacy .xls carries the same
+ * type and is binary, and decoding it leniently replaced its bytes with U+FFFD,
+ * so the decode is strict and a failure falls back to base64.
+ */
+function encodeDriveContent(buf: Buffer, mime: string): { content: string; encoding: 'utf-8' | 'base64' } {
+  if (isTextMime(mime)) {
+    try {
+      return { content: strictUtf8.decode(buf), encoding: 'utf-8' };
+    } catch {
+      // not UTF-8 after all; return the bytes
+    }
+  }
+  return { content: buf.toString('base64'), encoding: 'base64' };
+}
+
+const FORMAT_DESCRIPTION =
+  '"raw" (default): the file as it is, UTF-8 for text types and base64 for everything else. ' +
+  '"text": readable text extracted from a Word (.docx), PowerPoint (.pptx), Excel (.xlsx) or PDF file, ' +
+  'returned with encoding "text"; slides, sheets and pages are marked with "--- Slide N ---" style lines, ' +
+  'and cells are separated by tabs. Long output is cut at the server\'s cap and marked truncated. ' +
+  'Other text types come back as UTF-8 as with "raw"; any other type is refused. ' +
+  'The sensitivity label check runs first either way. Use "raw" for the exact bytes.';
+
+const FORMAT_PROP = prop('string', FORMAT_DESCRIPTION, { enum: ['raw', 'text'] });
+
+/** Validate a `format` argument: undefined and "raw" mean raw. */
+function wantsText(format: unknown): boolean {
+  if (format === undefined || format === null || format === 'raw') return false;
+  if (format === 'text') return true;
+  throw new ToolCallError('format must be "raw" or "text"');
+}
+
+/**
+ * The `format: "text"` response body for a drive file the label gate has
+ * already released: extracted text for the four supported formats, the file as
+ * UTF-8 for a text type, a refusal for anything else.
+ */
+async function driveFileAsText(buf: Buffer, name: string | undefined, mime: string): Promise<Record<string, unknown>> {
+  const format = textFormatOf(name, mime);
+  if (format) {
+    const extracted = await extractText(buf, format, name);
+    return { content: extracted.text, encoding: 'text', textFormat: extracted.format, truncated: extracted.truncated, units: extracted.units };
+  }
+  const encoded = encodeDriveContent(buf, mime);
+  if (encoded.encoding === 'utf-8') return encoded;
+  throw unsupportedFormatError(name, mime);
 }
 
 // ── Tool definitions ──
@@ -651,17 +705,19 @@ const tools: ToolDef[] = [
   },
   {
     name: 'read_file',
-    description: 'Fetch content of a SharePoint file (text as UTF-8, binary as base64). Files over the server\'s readable-size cap (default 150 MB) are refused before download.',
+    description: 'Fetch content of a SharePoint file (text as UTF-8, binary as base64). Set format to "text" for readable text from a Word, PowerPoint, Excel or PDF file instead of base64. Files over the server\'s readable-size cap (default 150 MB) are refused before download.',
     inputSchema: {
       type: 'object',
       properties: {
         siteId: prop('string', 'SharePoint site ID'),
         itemId: prop('string', 'File item ID'),
         driveId: prop('string', 'Drive ID'),
+        format: FORMAT_PROP,
       },
       required: ['siteId', 'itemId'],
     },
     handler: async (args, session) => {
+      const asText = wantsText(args.format);
       const token = await getValidAccessTokenForSession(session);
       const graph = createGraphClient(token);
       const dp = args.driveId ? `/sites/${args.siteId}/drives/${args.driveId}` : `/sites/${args.siteId}/drive`;
@@ -671,10 +727,12 @@ const tools: ToolDef[] = [
       const tenantId = getTenantIdFromSession(session);
       if (await isPathDenied(tenantId, session.userId, 'sharepoint', filePath)) throw new ToolCallError('Access restricted by deny list');
       if (!metadata.file) throw new ToolCallError('Item is not a file');
+      // The label gate reads and checks the file; nothing below sees bytes it refused.
       const buf = await labelGate(session, 'read_file').readDriveFile(graph, `${dp}/items/${args.itemId}`, metadata);
       const mime = metadata.file.mimeType ?? 'application/octet-stream';
-      const isText = isTextMime(mime);
-      return { id: metadata.id, name: metadata.name, mimeType: mime, size: metadata.size, content: isText ? buf.toString('utf-8') : buf.toString('base64'), encoding: isText ? 'utf-8' : 'base64' };
+      const meta = { id: metadata.id, name: metadata.name, mimeType: mime, size: metadata.size };
+      if (asText) return { ...meta, ...(await driveFileAsText(buf, metadata.name, mime)) };
+      return { ...meta, ...encodeDriveContent(buf, mime) };
     },
   },
   {
@@ -1143,13 +1201,15 @@ const tools: ToolDef[] = [
   },
   {
     name: 'get_attachments',
-    description: "List attachments on an email, or download a specific attachment's content. A file attachment returns its bytes; an attached email (a forwarded message, contentType message/rfc822) returns its raw MIME, including the headers, body and any nested attachments.",
+    description: "List attachments on an email, or download a specific attachment's content. A file attachment returns its bytes; an attached email (a forwarded message, contentType message/rfc822) returns its raw MIME, including the headers, body and any nested attachments. With attachmentId, set format to \"text\" for readable text from a Word, PowerPoint, Excel or PDF attachment instead of base64.",
     inputSchema: {
       type: 'object',
-      properties: { messageId: prop('string', 'Message ID'), attachmentId: prop('string', 'Attachment ID to download (omit to list)'), mailboxId: prop('string', 'Mailbox (default: me)') },
+      properties: { messageId: prop('string', 'Message ID'), attachmentId: prop('string', 'Attachment ID to download (omit to list)'), mailboxId: prop('string', 'Mailbox (default: me)'), format: FORMAT_PROP },
       required: ['messageId'],
     },
     handler: async (args, session) => {
+      const asText = wantsText(args.format);
+      if (asText && !args.attachmentId) throw new ToolCallError('format applies only when downloading one attachment (attachmentId)');
       const token = await getValidAccessTokenForSession(session);
       const graph = createGraphClient(token);
       const base = args.mailboxId && args.mailboxId !== 'me' ? `/users/${args.mailboxId}` : '/me';
@@ -1167,7 +1227,7 @@ const tools: ToolDef[] = [
       await gate.assertOutlookItem(graph, `${base}/messages/${args.messageId}`);
       if (args.attachmentId) {
         const attachmentPath = `${base}/messages/${args.messageId}/attachments/${args.attachmentId}`;
-        return readMailAttachment(graph, attachmentPath, (att, bytes) => gate.assertAttachment(attachmentPath, att, bytes));
+        return readMailAttachment(graph, attachmentPath, (att, bytes) => gate.assertAttachment(attachmentPath, att, bytes), { asText });
       }
       const result = await graph.api(`${base}/messages/${args.messageId}/attachments`).select('id,name,contentType,size').get();
       // An attachment whose own label is blocked or unreadable is dropped from the list.
@@ -1579,9 +1639,10 @@ const tools: ToolDef[] = [
   },
   {
     name: 'read_onedrive_file',
-    description: 'Fetch content of a file from personal OneDrive (text as UTF-8, binary as base64). Files over the server\'s readable-size cap (default 150 MB) are refused before download.',
-    inputSchema: { type: 'object', properties: { itemId: prop('string', 'File item ID') }, required: ['itemId'] },
+    description: 'Fetch content of a file from personal OneDrive (text as UTF-8, binary as base64). Set format to "text" for readable text from a Word, PowerPoint, Excel or PDF file instead of base64. Files over the server\'s readable-size cap (default 150 MB) are refused before download.',
+    inputSchema: { type: 'object', properties: { itemId: prop('string', 'File item ID'), format: FORMAT_PROP }, required: ['itemId'] },
     handler: async (args, session) => {
+      const asText = wantsText(args.format);
       const token = await getValidAccessTokenForSession(session);
       const graph = createGraphClient(token);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1590,10 +1651,12 @@ const tools: ToolDef[] = [
       const tenantId = getTenantIdFromSession(session);
       if (await isPathDenied(tenantId, session.userId, 'onedrive', filePath)) throw new ToolCallError('Access restricted by deny list');
       if (!metadata.file) throw new ToolCallError('Item is not a file');
+      // The label gate reads and checks the file; nothing below sees bytes it refused.
       const buf = await labelGate(session, 'read_onedrive_file').readDriveFile(graph, `/me/drive/items/${args.itemId}`, metadata);
       const mime = metadata.file.mimeType ?? 'application/octet-stream';
-      const isText = isTextMime(mime);
-      return { id: metadata.id, name: metadata.name, mimeType: mime, size: metadata.size, content: isText ? buf.toString('utf-8') : buf.toString('base64'), encoding: isText ? 'utf-8' : 'base64' };
+      const meta = { id: metadata.id, name: metadata.name, mimeType: mime, size: metadata.size };
+      if (asText) return { ...meta, ...(await driveFileAsText(buf, metadata.name, mime)) };
+      return { ...meta, ...encodeDriveContent(buf, mime) };
     },
   },
   {

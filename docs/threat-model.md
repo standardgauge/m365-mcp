@@ -46,6 +46,7 @@ defence in depth, accuracy of a documented claim, or bounded nuisance.
 - [9. Prompt and tool abuse, confused-deputy paths](#9-prompt-and-tool-abuse-confused-deputy-paths)
 - [10. Availability](#10-availability)
 - [11. Supply chain and deployment](#11-supply-chain-and-deployment)
+- [12. Text extraction from untrusted files](#12-text-extraction-from-untrusted-files)
 - [Gap register](#gap-register)
 - [Penetration test scope](#penetration-test-scope)
 - [Keeping this document current](#keeping-this-document-current)
@@ -421,6 +422,112 @@ and, through the extension's auto-update (4.3), every user's desktop.
 
 ---
 
+## 12. Text extraction from untrusted files
+
+`read_file`, `read_onedrive_file` and `get_attachments` (with `attachmentId`)
+take `format: "text"`, which returns readable text from a Word (.docx),
+PowerPoint (.pptx), Excel (.xlsx) or PDF file instead of its bytes as base64
+([`textExtraction.ts`](../src/services/textExtraction.ts)). Without it the
+tools behave as they always have. Every such file is untrusted input: anyone who
+can email a user or share a document with them chooses its bytes. Parsing it
+inside a process that holds every signed-in user's refresh token (A1) and the
+application's keys (A4, A5) is the surface this section covers.
+
+**Order.** The deny list, then the sensitivity label gate (9.11), then
+extraction. The parser only ever sees bytes the gate has released: for a drive
+file the gate reads the label from Graph before the download and from the bytes
+after it; for an attachment, the parent message's label and then the label
+inside the attachment. A refused file never reaches a parser
+(`textExtractionTools.test.ts`).
+
+**Parsers.**
+
+- *PDF: Mozilla's pdf.js* (`pdfjs-dist` 6.x, legacy Node build). PDF is too
+  large a format to read correctly by hand: fonts, CMaps, encodings, object
+  streams and broken cross-reference tables all decide what text a page holds,
+  and a hand-written reader turns every new real-world file into a new finding.
+  pdf.js is the PDF reader in Firefox, so it is the most exercised JavaScript
+  implementation against hostile PDFs, it is pure JavaScript on the path used
+  here, and it is patched upstream. The 6.x line contains no `eval` or
+  `new Function` (the code-generation path behind CVE-2024-4367 is gone), and
+  the child also runs with `--disallow-code-generation-from-strings`. Font
+  faces, system fonts, XFA, WebAssembly decoders, worker fetch and scripting are
+  all off ([`pdf.ts`](../src/services/textExtraction/pdf.ts)).
+- *Open XML: a bounded zip reader and a linear XML scanner written here*
+  ([`zip.ts`](../src/services/textExtraction/zip.ts),
+  [`xml.ts`](../src/services/textExtraction/xml.ts),
+  [`office.ts`](../src/services/textExtraction/office.ts)). The text sits in a
+  few known parts (the document body, the slides, the shared strings and
+  worksheets), so the reader needed is small. The part that has to be safe
+  against hostile input is the zip layer, and owning it puts every size check
+  before inflation instead of relying on a library's defaults. The XML scanner
+  yields start tags, end tags and text; it refuses any DTD, so there is no
+  entity table to expand and no external entity to resolve.
+
+**Isolation.** No parser runs in the request process. Each extraction spawns
+a short-lived `node` child ([`child.ts`](../src/services/textExtraction/child.ts)):
+
+- An **empty environment**. The server's secrets (client secret, HMAC key,
+  data encryption key, storage and managed-identity settings) reach it through
+  environment variables, so the child holds none of them. Without
+  `IDENTITY_ENDPOINT` and `IDENTITY_HEADER` it cannot ask the Container Apps
+  identity endpoint for a token either. It holds no session, no Graph token
+  and no reference to any other request.
+- The file on stdin and **one JSON line out**. The parent parses that line as
+  data and caps its size. Errors come back as a fixed code and an error class
+  name, never as text the parser read.
+- The **Node permission model** (`--permission`): read access to the child's own
+  compiled directory and three pdf.js directories (`legacy/build`, `cmaps`,
+  `standard_fonts`) and nothing else, including the server's
+  `/proc/<pid>/environ`; no filesystem writes, child processes, worker threads
+  or native addons. This is why the optional native `@napi-rs/canvas` addon
+  that npm installs beside pdf.js is never loaded: pdf.js tries, and the
+  permission model refuses it. `textExtraction.test.ts` runs a probe child with
+  the same flags and checks each of these.
+
+A process, not a worker thread, because a worker shares the server's address
+space and, by default, its environment; and because a worker's memory outside
+the V8 heap can't be bounded from the parent, while a process can be measured
+and killed. Measured: a 1 MiB synthetic PDF whose content stream inflates to
+1 GiB drove pdf.js to 2.2 GB resident before it finished.
+
+**Bounds.** Defaults; each `TEXT_EXTRACT_*` setting is in the README.
+
+| What | Bound |
+|---|---|
+| Input | 20 MiB (`TEXT_EXTRACT_MAX_INPUT_BYTES`), checked before a child starts, on top of `MAX_READ_FILE_BYTES`. The bytes must also look like the format: a zip for Open XML (an encrypted Office file is an OLE file and fails here), `%PDF-` in the first kilobyte for PDF. |
+| Zip | At most 10,000 entries. Each entry's declared size at most 32 MiB and all entries read at most 128 MiB, both checked before inflating. Inflation is capped at the declared size (`maxOutputLength`), so an entry that lies about its size fails at the size it declared. Zip64, encryption, duplicate names and methods other than stored and deflate are refused. |
+| XML | DTDs refused; unterminated constructs and elements that don't nest refused; every step moves forward, so the scan is linear in the part's length. |
+| Memory | The parent reads the child's resident set from `/proc/<pid>/status` every 25 ms and kills it past 320 MiB (`TEXT_EXTRACT_MAX_MEMORY_MB`). The V8 heap is capped at three quarters of that. The child's `oom_score_adj` is set to 1000, so under memory pressure the kernel kills it before the server. Without `/proc` the watchdog can't run and extraction is refused. |
+| Time | SIGKILL at 20 s wall clock (`TEXT_EXTRACT_TIMEOUT_MS`). |
+| Output | 1,000,000 characters (`TEXT_EXTRACT_MAX_CHARS`), cut in the child and marked `truncated`; the parent kills a child that writes more than that allows. |
+| Concurrency | One extraction per replica (`TEXT_EXTRACT_CONCURRENCY`), four waiting per slot; beyond that a call is refused as busy at once, and a waiter that waits past the time limit is refused too. |
+
+**External references.** In Open XML, a relationship whose `TargetMode` is
+`External` (an attached template, a linked image, an external data connection,
+a linked OLE object) is dropped when the relationships are read, and an
+internal target that climbs out of the package root is ignored; only named
+parts inside the zip are read. pdf.js is given the file's bytes, never a URL;
+its text API doesn't act on link annotations or `GoToR`, `Launch` or `URI`
+actions; CMaps and standard font metrics are read from pdf.js's own package
+directory. `textExtraction.test.ts` points a docx template and PDF link and
+`GoToR` actions at a live local server and checks it gets no request.
+
+| # | STRIDE | Threat | Current mitigation | Gap |
+|---|---|---|---|---|
+| 12.1 | I, E | A parser bug in pdf.js or the Open XML reader lets a crafted file run code, and that code reaches the tokens and keys the server holds. | The parser runs in a separate process with an empty environment and no session, token or key in it; JavaScript in it can't read outside its code and pdf.js, write, spawn or load an addon (permission model), or generate code from strings. Its output is one size-capped JSON line parsed as data. | Node documents the permission model as protection against trusted code doing something unintended, not as a boundary against malicious code. The child runs as the server's user, so code that escapes V8 (a V8 or Node bug, not a pdf.js logic bug) could read the server's `/proc/<pid>/environ` and memory. Removing that needs a separate user, container or service for extraction, which a non-root single-container image can't do. Tracked separately. The permission model also does not restrict the network on Node 22, so such code could send the file it was given, or reach what the replica can reach without credentials; an operator with egress control bounds that. |
+| 12.2 | D | A zip bomb or a lying zip header exhausts memory. | Entry count, per-entry and total caps on declared sizes before inflation; inflation capped at the declared size; the memory watchdog behind both. | None. |
+| 12.3 | D | A decompression bomb inside a PDF (a flate stream that inflates to gigabytes) exhausts the replica's memory. | The resident-memory watchdog kills the child past the cap; measured stopping a 512 MiB bomb at a 200 MiB cap in under a second. Raised OOM score as the backstop. | The watchdog samples, so a child can pass the cap by what it allocates in 25 ms before it is killed. Inflating runs at a few hundred MB/s, so the overshoot is tens of MiB. Accepted. |
+| 12.4 | D | A crafted file makes the parser loop or crawl and holds a replica's CPU. | SIGKILL at the time limit; one extraction at a time per replica, a short queue, refusal beyond it. | A caller can keep one replica's extraction slot busy for the time limit per call, so other users' extractions on that replica wait or are refused as busy. The per-address and edge rate limits (10.1) bound how often; the rest of the server is unaffected. Accepted. |
+| 12.5 | I | XML external entities or entity expansion (XXE, billion laughs) in an Open XML part. | Any DTD is refused, so no entity is declared, expanded or fetched. Only the five predefined entities and character references are decoded. | None. |
+| 12.6 | I | A file makes the server fetch a URL (SSRF) or read a local file through an external reference. | External relationships are dropped; internal targets stay inside the package; pdf.js gets bytes only, with no fetch, no system fonts and assets from its own directory; the permission model refuses any other read. Tested against a live server. | None found. |
+| 12.7 | I | Extraction becomes a way around the sensitivity label gate. | Extraction runs only on bytes the gate released, on every tool that offers it; a blocked label, or a label that can't be read, refuses the call before a child starts. | Same as 9.11: only labels are checked, not content. |
+| 12.8 | I | Extraction errors or logs leak file content. | The child reports a fixed code and an error class name; the agent gets a fixed message per code; the log line carries the format, the code, the class name and the duration, never the file name or content. | None. |
+| 12.9 | T | Extracted text carries instructions for the model. | Same boundary as any file content (TB8, section 9): text extraction makes file text easier for the model to read, not more trusted. | As section 9. |
+| 12.10 | T, E | The new dependency is compromised. | `pdfjs-dist` is covered by the same `npm audit` gate, Dependabot and SBOM as every dependency (11.2), and is only loaded inside the child, never by the server process. | A compromised `pdfjs-dist` runs with the child's limits, and 12.1's gap applies to it. |
+
+---
+
 ## Gap register
 
 Gaps found by this review. Each has a tracker item that links back to its row
@@ -430,6 +537,7 @@ separately" in the tables and are not repeated here.
 | Row | Gap | Tracker |
 |---|---|---|
 | 3.8 | Conditional Access is evaluated at the key owner's sign-in and not when an agent key is used, so a key copied to a non-compliant device keeps working until revoked or expired. | Tracked separately |
+| 12.1 | The text extraction child runs as the server's user, so code that escapes V8 inside it could read the server's environment and memory through `/proc`; and Node 22's permission model does not restrict its network. | Tracked separately |
 
 When a gap closes, change its row in the relevant table to describe the new
 mitigation and delete it from this register in the same pull request.
@@ -468,6 +576,13 @@ line names the rows it exercises.
    start-up cost, request body cap, and whether the edge limit can be walked
    around through the Container Apps hostname, including from a Front Door
    profile other than the deployment's own (10.1, 10.2, 10.5, 1.4).
+9. **Text extraction.** `format: "text"` on Word, PowerPoint, Excel and PDF
+   files built to hurt a parser: zip and PDF decompression bombs, lying zip
+   headers, DTDs and external entities, external relationships and PDF actions
+   pointing at a listener, malformed structure, and files that make pdf.js
+   slow. Check that a blocked label still refuses, that the replica stays up
+   and other users' calls are served, and whether anything inside the child
+   can reach the server's environment, files or network (12.1 to 12.8).
 
 Out of scope: Microsoft Graph and Entra ID themselves, and any instance the
 tester's client does not own (see [SECURITY.md](../SECURITY.md)).
@@ -478,6 +593,7 @@ tester's client does not own (see [SECURITY.md](../SECURITY.md)).
 
 Update this document in the same pull request as any change that adds an
 endpoint, a table, a stored credential, a tool that sends anything outside the
-tenant, or a new way to authenticate, and whenever a gap above closes. Move the
+tenant, a new way to authenticate, or a new parser of tenant content, and
+whenever a gap above closes. Move the
 baseline commit forward when the whole document is re-reviewed, not on every
 edit.

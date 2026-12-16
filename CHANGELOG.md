@@ -60,6 +60,26 @@ forward on its image alone.
   `reply_to_message` or `forward_message`. The stdio shim (1.2.0) resolves
   local `path` attachments on `update_message` too.
 
+- `read_file`, `read_onedrive_file` and `get_attachments` (with
+  `attachmentId`) take `format: "text"`, which returns readable text from a
+  Word (.docx), PowerPoint (.pptx), Excel (.xlsx) or PDF file instead of its
+  bytes as base64. It runs only after the sensitivity label check has released
+  the file. The parser runs in a short-lived child process with no environment,
+  read access only to its own code and pdf.js, and size, time, memory and
+  output limits (`TEXT_EXTRACT_*`, see the README); a file it can't read, or
+  one past a limit, is refused with a message saying how to get the raw bytes.
+  Without `format`, or with `format: "raw"`, the tools return what they did
+  before. [docs/threat-model.md](docs/threat-model.md) section 12 covers the
+  new surface. Adds the `pdfjs-dist` dependency.
+
+### Fixed
+
+- `read_file` and `read_onedrive_file` decoded every file typed
+  `application/vnd.ms-excel` as UTF-8, because Windows uses that type for CSV
+  files. A real legacy `.xls` carries the same type and is binary, so its bytes
+  came back replaced with U+FFFD. A text-typed file that is not valid UTF-8 now
+  comes back as base64, as mail attachments already did.
+
 ### Security
 
 - Sensitivity label blocking no longer decides by file extension alone. A

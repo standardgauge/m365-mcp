@@ -75,13 +75,13 @@ anything. With none blocked, the check makes no Graph calls at all.
 
 | Surface | MCP tools | REST routes | How the label is read |
 |---|---|---|---|
-| OneDrive and SharePoint file content | `read_onedrive_file`, `read_file` | `GET /api/onedrive/files/{id}`, `GET /api/sharepoint/files/{id}` | Graph `extractSensitivityLabels` before the download, then the label written inside the file once the bytes are in hand |
+| OneDrive and SharePoint file content | `read_onedrive_file`, `read_file` (raw or `format: "text"`) | `GET /api/onedrive/files/{id}`, `GET /api/sharepoint/files/{id}` | Graph `extractSensitivityLabels` before the download, then the label written inside the file once the bytes are in hand. Text extraction runs only on bytes this check has released |
 | A drive file attached to mail | `send_mail`, `create_draft` (`driveItemId` or `siteId`/`itemId`) | the same on the REST send and draft routes | As above |
 | SharePoint search hits | `search_sharepoint` | `GET /api/sharepoint/search` (which returns a content summary) | `extractSensitivityLabels` per returned hit |
 | Message body | `read_message` | `GET /api/mail/messages/{id}` | The message's `msip_labels` property |
 | Message previews | `list_messages`, `search_mail` | `GET /api/mail/search` | `msip_labels` per returned message; a blocked one is dropped from the results |
 | Replies and forwards | `reply_to_message`, `reply_all_to_message`, `forward_message` | | `msip_labels` on the source message, because the draft quotes it |
-| Attachment content | `get_attachments` with `attachmentId` | `GET /api/mail/messages/{id}/attachments?attachmentId=` | The parent message's `msip_labels`, then the label inside the attachment: Office and PDF metadata for a file, the `msip_labels` header for an attached email |
+| Attachment content | `get_attachments` with `attachmentId` (raw or `format: "text"`) | `GET /api/mail/messages/{id}/attachments?attachmentId=` | The parent message's `msip_labels`, then the label inside the attachment: Office and PDF metadata for a file, the `msip_labels` header for an attached email |
 | Event body | `get_event` | `GET /api/calendar/events/{id}` | The event's `msip_labels` property |
 | Event moves | `move_event` | | `msip_labels` on the source event. Graph has no native event move, so the tool copies the event and deletes the original, and the copy carries no label: a blocked or unreadable source is refused before anything is written |
 | Folder listings | `list_onedrive`, `list_folders` (with `includeFiles`) | `GET /api/onedrive/folders` | `extractSensitivityLabels` per listed file; a blocked file is dropped, name and all. Folders carry no file label and are listed. The REST SharePoint folder route lists folders only. |
