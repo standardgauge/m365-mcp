@@ -279,33 +279,55 @@ this deployment.
 
 ### 4. Switch the hostname
 
-The certificate for `$HOST` is a managed certificate, issued to an app only
-once the CNAME points at it. So there are a few minutes after the CNAME change
-in which a client that resolves the new target gets a certificate error. Pick a
-quiet hour. A deployment that runs an edge (Front Door, Application Gateway) in
-front of the app changes the edge's origin to `$NEW_FQDN` instead and has no
-such gap: the certificate lives on the edge.
+A custom domain is bound to one app at a time
+([Microsoft's domain binding rules](https://learn.microsoft.com/en-us/azure/container-apps/rule-based-routing-custom-domain)),
+so the hostname cannot sit on both apps at once. It comes off the old app
+first, then goes on the new one. The certificate for `$HOST` is a managed
+certificate, which Azure issues only once the hostname's CNAME points at the
+app it is bound to. Between taking the hostname off the old app and the new
+app's certificate being issued, requests to `$HOST` fail: expect a few minutes
+of outage. Pick a quiet hour and tell users.
 
-1. **Add the domain verification record** for the new app. Its value may
-   differ from the old app's; if it does, add it as a second value on
-   `asuid.$HOST` rather than replacing the first, so the old app's binding
-   still verifies for the way back.
+A deployment that runs an edge (Front Door, Application Gateway) in front of
+the app has no outage: the hostname and its certificate live on the edge, so it
+changes the edge's origin to `$NEW_FQDN` and skips steps 1 to 4 below.
+
+1. **Add the domain verification record** for the new app, before the window.
+   Its value may differ from the old app's; if it does, add it as a second
+   value on `asuid.$HOST` rather than replacing the first, so the old app can
+   bind the hostname again on the way back.
 
    ```bash
    az containerapp show -n "$NEW_APP" -g "$RG" --query properties.customDomainVerificationId -o tsv
    ```
 
-2. **Point the CNAME** for `$HOST` at `$NEW_FQDN`.
-3. **Bind the hostname** on the new app:
+2. **Take the hostname off the old app**, and delete the old environment's
+   managed certificate for it. The outage starts here. The certificate would
+   stop renewing once the CNAME moves anyway, and the way back issues a fresh
+   one.
+
+   ```bash
+   az containerapp hostname delete -n "$OLD_APP" -g "$RG" --hostname "$HOST" --yes
+   OLD_CERT=$(az containerapp env certificate list -n "$OLD_ENV" -g "$RG" \
+     --managed-certificates-only --query "[?properties.subjectName=='$HOST'].name" -o tsv)
+   az containerapp env certificate delete -n "$OLD_ENV" -g "$RG" --certificate "$OLD_CERT" --yes
+   ```
+
+3. **Point the CNAME** for `$HOST` at `$NEW_FQDN`.
+4. **Bind the hostname** on the new app. The bind issues the managed
+   certificate, which needs the CNAME from 3 to be visible:
 
    ```bash
    az containerapp hostname add  -n "$NEW_APP" -g "$RG" --hostname "$HOST"
    az containerapp hostname bind -n "$NEW_APP" -g "$RG" --hostname "$HOST" \
      --environment "$NEW_ENV" --validation-method CNAME
+   az containerapp hostname list -n "$NEW_APP" -g "$RG" -o table
    ```
 
-   Leave the hostname and certificate on the old app. They are the way back.
-4. **Point the deploy workflow at the new app**: set the fork's
+   The outage ends when `$HOST` shows `SniEnabled`. If the add or the bind
+   fails and a retry does not clear it, take [the way back](#the-way-back)
+   rather than leave the hostname unbound.
+5. **Point the deploy workflow at the new app**: set the fork's
    `CONTAINER_APP_NAME` repository variable to `$NEW_APP`. The image
    repository follows it.
 
@@ -336,14 +358,12 @@ no edit. The same holds for the logout URL.
 ### 6. Retire the old app
 
 Keep the old app and environment running for a soak period, a week is
-reasonable, so the way back stays a DNS change. Both apps share storage and
-keys, so a user can land on either one at any time without noticing.
-
-The old app's managed certificate for `$HOST` stops renewing once the CNAME no
-longer points at it, so retire it well inside the certificate's lifetime. Then:
+reasonable, so the way back stays a rebind rather than a rebuild. Both apps
+share storage and keys, so a user who lands on either one does not notice.
+The old app no longer holds the hostname, so it serves nothing on `$HOST`
+during the soak; it is reachable only on its own generated FQDN. Then:
 
 ```bash
-az containerapp hostname delete -n "$OLD_APP" -g "$RG" --hostname "$HOST" --yes
 az containerapp delete -n "$OLD_APP" -g "$RG" --yes
 az containerapp env delete -n "$OLD_ENV" -g "$RG" --yes
 ```
@@ -365,14 +385,35 @@ az containerapp env delete -n "$NEW_ENV" -g "$RG" --yes
 az network vnet delete -n m365-mcp-vnet -g "$RG"
 ```
 
-After step 4, until step 6:
+After step 4, until step 6, the hostname moves back the same way it came, with
+the same few minutes of outage. A deployment with an edge points the edge's
+origin back at the old app's FQDN instead and skips 1 to 3.
 
-1. Point the CNAME for `$HOST` back at the old app's FQDN
-   (`jq -r .properties.configuration.ingress.fqdn old-app.json`). The old app
-   still holds the hostname and its certificate, so there is no certificate
-   gap this direction.
-2. Set `CONTAINER_APP_NAME` back to `$OLD_APP`.
-3. The old app is on the image it had at step 1. If a deploy reached the new
+1. **Take the hostname off the new app** and delete the new environment's
+   managed certificate for it:
+
+   ```bash
+   az containerapp hostname delete -n "$NEW_APP" -g "$RG" --hostname "$HOST" --yes
+   NEW_CERT=$(az containerapp env certificate list -n "$NEW_ENV" -g "$RG" \
+     --managed-certificates-only --query "[?properties.subjectName=='$HOST'].name" -o tsv)
+   az containerapp env certificate delete -n "$NEW_ENV" -g "$RG" --certificate "$NEW_CERT" --yes
+   ```
+
+2. **Point the CNAME** for `$HOST` back at the old app's FQDN
+   (`jq -r .properties.configuration.ingress.fqdn old-app.json`).
+3. **Bind the hostname on the old app** again. This issues a new managed
+   certificate in the old environment; the outage ends when it shows
+   `SniEnabled`:
+
+   ```bash
+   az containerapp hostname add  -n "$OLD_APP" -g "$RG" --hostname "$HOST"
+   az containerapp hostname bind -n "$OLD_APP" -g "$RG" --hostname "$HOST" \
+     --environment "$OLD_ENV" --validation-method CNAME
+   az containerapp hostname list -n "$OLD_APP" -g "$RG" -o table
+   ```
+
+4. Set `CONTAINER_APP_NAME` back to `$OLD_APP`.
+5. The old app is on the image it had at step 1. If a deploy reached the new
    app since, deploy the same tag to the old one.
 
 Nobody signs in again either way: sessions created on the new app are rows in
