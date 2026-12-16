@@ -49,6 +49,8 @@ const { WRITE_TOOLS } = require('./post-deploy-smoke.js');
 
 const WORKIQ_URL = 'https://workiq.svc.cloud.microsoft/mcp';
 const WORKIQ_SCOPE = 'WorkIQAgent.Ask';
+/** Work IQ requires MCP-Protocol-Version: 2025-06-18 on every request. */
+const WORKIQ_PROTOCOL_VERSION = '2025-06-18';
 const RETRIEVAL_KEY = 'application/vnd.ms-workiq.retrieval';
 const MAX_CALLS = 100;
 const MAX_RESULTS_PER_CALL = 25;
@@ -151,9 +153,10 @@ function parseRpcBody(text, id) {
 
 /**
  * A minimal streamable-HTTP MCP client. Returns { status, headers, msg, ms }
- * for each request; never throws on an HTTP or JSON-RPC error.
+ * for each request; never throws on an HTTP or JSON-RPC error. Given a
+ * protocolVersion, it sends MCP-Protocol-Version on every request.
  */
-function mcpClient({ url, bearer, fetchImpl, clock }) {
+function mcpClient({ url, bearer, fetchImpl, clock, protocolVersion = null }) {
   let sessionId = null;
   let nextId = 0;
   async function send(method, params, notification = false) {
@@ -163,6 +166,7 @@ function mcpClient({ url, bearer, fetchImpl, clock }) {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
     };
+    if (protocolVersion) headers['mcp-protocol-version'] = protocolVersion;
     if (sessionId) headers['mcp-session-id'] = sessionId;
     const body = JSON.stringify({ jsonrpc: '2.0', ...(notification ? {} : { id }), method, ...(params ? { params } : {}) });
     const t0 = clock();
@@ -425,12 +429,18 @@ async function runProbe({ baseUrl, workiqUrl = WORKIQ_URL, workiqToken, agentKey
   }
   pass('agent key is read-only and can call read_message');
 
-  const wiq = mcpClient({ url: workiqUrl, bearer: workiqToken, fetchImpl, clock });
+  const wiq = mcpClient({ url: workiqUrl, bearer: workiqToken, fetchImpl, clock, protocolVersion: WORKIQ_PROTOCOL_VERSION });
   const init = await wiq.request('initialize', {
-    protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'm365-mcp-work-iq-probe', version: '1' },
+    protocolVersion: WORKIQ_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'm365-mcp-work-iq-probe', version: '1' },
   });
   if (init.status !== 200 || !init.msg?.result) {
     fail(`Work IQ initialize failed (HTTP ${init.status})`);
+    return finish();
+  }
+  // The header the client sends is pinned, so the version Work IQ negotiates
+  // has to be that one; anything else and every later request would be wrong.
+  if (init.msg.result.protocolVersion !== WORKIQ_PROTOCOL_VERSION) {
+    fail(`Work IQ negotiated a protocol version other than ${WORKIQ_PROTOCOL_VERSION}`);
     return finish();
   }
   await wiq.notify('notifications/initialized');
@@ -637,7 +647,9 @@ function replayFetch(fx, { workiqUrl = WORKIQ_URL, baseUrl } = {}) {
   return async (url, init = {}) => {
     const body = init.body ? JSON.parse(init.body) : null;
     if (url === workiqUrl) {
-      if (body.method === 'initialize') return json(200, { jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-06-18', capabilities: {} } }, { 'mcp-session-id': 'replay' });
+      // Like the live endpoint, refuse any request without the version header.
+      if (init.headers?.['mcp-protocol-version'] !== WORKIQ_PROTOCOL_VERSION) return json(400, { error: 'MCP-Protocol-Version missing or unsupported' });
+      if (body.method === 'initialize') return json(200, { jsonrpc: '2.0', id: body.id, result: { protocolVersion: fx.workiq.protocolVersion ?? WORKIQ_PROTOCOL_VERSION, capabilities: {} } }, { 'mcp-session-id': 'replay' });
       if (body.method === 'notifications/initialized') return json(202, {});
       if (body.method === 'tools/list') return json(200, { jsonrpc: '2.0', id: body.id, result: { tools: (fx.workiq.tools ?? ['retrieve']).map((name) => ({ name })) } });
       const rec = fx.workiq.calls[call++ % fx.workiq.calls.length];
@@ -751,5 +763,6 @@ module.exports = {
   report,
   replayFetch,
   fakeJwt,
+  WORKIQ_PROTOCOL_VERSION,
   main,
 };

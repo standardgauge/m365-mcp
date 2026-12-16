@@ -18,7 +18,7 @@ import { join } from 'path';
 
 type Fixture = {
   queries: string[];
-  workiq: { claims: Record<string, unknown>; tools?: string[]; calls: Array<Record<string, unknown>> };
+  workiq: { claims: Record<string, unknown>; tools?: string[]; protocolVersion?: string; calls: Array<Record<string, unknown>> };
   server: { userId: string; tools?: string[]; messages: Record<string, Record<string, unknown>> };
 };
 type MapRow = { present: number; readOk: number; match: number; mismatch: number; unchecked: number; idRoundTrips: number };
@@ -37,6 +37,7 @@ type Run = {
 type FetchLike = (url: string, init?: { body?: string; headers?: Record<string, string> }) => Promise<unknown>;
 type Probe = {
   WORKIQ_URL: string;
+  WORKIQ_PROTOCOL_VERSION: string;
   MAX_CALLS: number;
   parseArgs: (argv: string[]) => { maxCalls: number; resultsPerCall: number };
   parseQueries: (t: string) => string[];
@@ -364,5 +365,37 @@ describe('work-iq-probe: transport and usage', () => {
 
   it('calls the documented Work IQ endpoint by default', () => {
     expect(probe.WORKIQ_URL).toBe('https://workiq.svc.cloud.microsoft/mcp');
+  });
+
+  it('sends MCP-Protocol-Version 2025-06-18 on every Work IQ request', async () => {
+    const fx = fixture();
+    const inner = probe.replayFetch(fx, { baseUrl: BASE });
+    const sent: Array<string | undefined> = [];
+    const fetchImpl: FetchLike = async (url, init) => {
+      if (url === probe.WORKIQ_URL) sent.push(init?.headers?.['mcp-protocol-version']);
+      return inner(url, init);
+    };
+    const claims = { exp: Math.floor(Date.now() / 1000) + 3600, ...fx.workiq.claims };
+    const r = await probe.runProbe({ baseUrl: BASE, workiqToken: probe.fakeJwt(claims), agentKey: 'm365k_test', queries: fx.queries, fetchImpl, maxCalls: 3 });
+    expect(r.preflightFailed).toBe(false);
+    expect(r.retrieve.attempted).toBe(3);
+    // initialize, notifications/initialized, tools/list, then three retrieve calls.
+    expect(sent).toEqual(Array(6).fill('2025-06-18'));
+    expect(probe.WORKIQ_PROTOCOL_VERSION).toBe('2025-06-18');
+  });
+
+  it('the replay refuses a Work IQ request without the version header, as the live endpoint may', async () => {
+    const fetchImpl = probe.replayFetch(fixture(), { baseUrl: BASE });
+    const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    const res = await fetchImpl(probe.WORKIQ_URL, { body, headers: {} }) as { status: number };
+    expect(res.status).toBe(400);
+  });
+
+  it('refuses before any retrieve call when Work IQ negotiates another protocol version', async () => {
+    const fx = fixture();
+    fx.workiq.protocolVersion = '2025-03-26';
+    const { r, seen } = await run(fx);
+    expect(r.preflightFailed).toBe(true);
+    expect(seen.retrieve).toBe(0);
   });
 });

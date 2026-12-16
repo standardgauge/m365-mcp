@@ -21,8 +21,10 @@ before.
 1. **Preflight, before any billable call.** It reads the Work IQ token's claims
    (`oid`, `scp`, `exp`) and asks the server who the agent key belongs to
    (`GET /api/auth/me`). It refuses to go on unless they are the same person,
-   the key is read-only with `read_message` available, and Work IQ lists
-   `retrieve`.
+   the key is read-only with `read_message` available, Work IQ negotiates MCP
+   protocol version `2025-06-18`, and Work IQ lists `retrieve`. Every request
+   to Work IQ carries `MCP-Protocol-Version: 2025-06-18`, which Microsoft's
+   connection contract requires.
 2. **Retrieve.** It calls `retrieve` with `strategy: "grounding"` and the
    `Email` capability, one query per call, cycling through the queries file,
    until it has made `--max-calls` calls (default 100, and 100 is the most it
