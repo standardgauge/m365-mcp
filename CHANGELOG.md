@@ -16,6 +16,14 @@ forward on its image alone.
 
 ### Added
 
+- A `minReplicas` parameter on `infra/main.bicep` and
+  `infra/container-app.bicep`, default 1, so a deployment can keep a second
+  replica running and a crash no longer cuts every user off until a
+  replacement starts. An existing install sets it with `az containerapp update
+  --min-replicas 2`; deploys leave it alone. Cost, and what two replicas do to
+  the per-address rate limits, are in the operations runbook (Scaling). A local
+  check, `dev/two-replica-check.js`, runs sign-in, device-code sign-in, logout
+  and agent-key revocation across two replicas and kills one under load.
 - A release process: `vX.Y.Z` tags, this changelog, and
   `scripts/release-check.sh`, which CI runs on every pull request and the
   release workflow runs against the tag before it builds anything

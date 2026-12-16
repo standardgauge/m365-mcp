@@ -29,6 +29,11 @@ param customDomain string = ''
 @description('Key Vault name, globally unique. The default is derived from the resource group.')
 param keyVaultName string = 'kv-${uniqueString(resourceGroup().id)}'
 
+@description('Replicas kept running at all times. 1 is the default; 2 keeps a second replica up so one crash does not cut every user off while a replacement starts, at the cost of a second always-on replica (docs/operations-runbook.md, Scaling).')
+@minValue(1)
+@maxValue(3)
+param minReplicas int = 1
+
 // ── Secrets (passed in at deploy time — never hard-code) ──────────────────────
 @secure()
 param azureClientId string
@@ -374,7 +379,7 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
         }
       ]
       scale: {
-        minReplicas: 1
+        minReplicas: minReplicas
         maxReplicas: 3
         rules: [
           {

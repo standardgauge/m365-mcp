@@ -145,6 +145,9 @@ does not pass this item.
   unset HMAC DEK
   ```
 
+  To keep a second replica running from the start, add `minReplicas=2`; the
+  default is one ([what two cost](operations-runbook.md#keeping-a-second-replica-running)).
+
   Keep the outputs: `keyVaultName`, `runtimeIdentityId`, `acrLoginServer`,
   `containerAppFqdn`, `logAnalyticsWorkspaceName`,
   `auditDataCollectionRuleName`.
