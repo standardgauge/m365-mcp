@@ -871,6 +871,12 @@ unless you pass it. If you re-run the template on an instance that keeps two
 replicas, pass `minReplicas=2` again, then read the value back with the
 command above.
 
+**Two replicas in one data center.** A second replica survives a crash, not a
+zone outage: without zone redundancy both can run in the same zone. The
+templates' `zoneRedundant` option spreads them, and has to be chosen when the
+environment is created; an existing install moves to a new environment. Both
+are in [zone redundancy](zone-redundancy.md).
+
 
 
 ### Adjusting scale limits

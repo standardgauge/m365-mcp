@@ -37,9 +37,14 @@ describe('minReplicas invariant', () => {
   it.each(bicep)('%s takes minReplicas as a parameter defaulting to 1', (file) => {
     const src = read(file);
     expect(src).toMatch(/^param minReplicas int = 1$/m);
+    // The scale block reads the parameter, raised to 2 only when the
+    // deployment asks for a zone-redundant environment (docs/zone-redundancy.md).
+    expect(src).toMatch(
+      /^var effectiveMinReplicas = zoneRedundant \? max\(minReplicas, 2\) : minReplicas$/m,
+    );
     const uses = [...src.matchAll(/^\s*minReplicas:\s*(\S+)/gm)].map((m) => m[1]);
     expect(uses.length).toBeGreaterThan(0);
-    for (const u of uses) expect(u).toBe('minReplicas');
+    for (const u of uses) expect(u).toBe('effectiveMinReplicas');
   });
 
   it.each(bicep)('%s cannot ask for more replicas than maxReplicas allows', (file) => {

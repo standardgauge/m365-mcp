@@ -34,6 +34,21 @@ param settingsBackupAlertActionGroupId string = ''
 @maxValue(3)
 param minReplicas int = 1
 
+@description('Create the Container Apps environment zone-redundant, inside a virtual network this template creates, so replicas are spread across the region\'s availability zones. Off by default. Azure fixes this when the environment is created: an existing install moves to a new environment instead (docs/zone-redundancy.md). When on, at least two replicas run whatever minReplicas says.')
+param zoneRedundant bool = false
+
+@description('Container Apps environment name. Change it only to create a second environment beside an existing one, as the move in docs/zone-redundancy.md does.')
+param environmentName string = '${appName}-env'
+
+@description('Container App name, also the image repository and the container name. Change it only together with environmentName, for the move in docs/zone-redundancy.md: an app cannot change environments.')
+param containerAppName string = appName
+
+@description('Address space of the virtual network created when zoneRedundant is true. The environment takes the first /23; the rest stays free for other subnets, such as a private database subnet (docs/zone-redundancy.md, Network layout).')
+param vnetAddressPrefix string = '10.40.0.0/16'
+
+@description('Infrastructure subnet for the environment, inside vnetAddressPrefix. A Consumption-only environment needs a /23 or larger.')
+param infrastructureSubnetPrefix string = '10.40.0.0/23'
+
 // ── Secrets (passed in at deploy time — never hard-code) ──────────────────────
 @secure()
 param azureClientId string
@@ -59,10 +74,15 @@ param mcpDataEncryptionKey string
 
 // ── Derived names ──────────────────────────────────────────────────────────────
 var acrName = replace('${appName}acr', '-', '')          // ACR names: alphanumeric only
-var environmentName = '${appName}-env'
-var containerAppName = appName
 
 var auditDcrName = '${appName}-audit-dcr'
+
+// A zone-redundant environment spreads replicas across zones only when there
+// are at least two of them, so the option raises a lower minReplicas to 2.
+var effectiveMinReplicas = zoneRedundant ? max(minReplicas, 2) : minReplicas
+
+var vnetName = '${appName}-vnet'
+var infrastructureSubnetName = 'container-apps'
 
 // Startup, readiness and liveness probes against GET /health on the container
 // port. Kept in probes.json rather than inline because the deploy workflow
@@ -211,20 +231,67 @@ resource applicationInsights 'Microsoft.Insights/components@2020-02-02' = {
   }
 }
 
+// ── Virtual network (zone-redundant option only) ──────────────────────────────
+// Created only when zoneRedundant is true: Azure allows a zone-redundant
+// environment only inside a virtual network. The environment takes one /23
+// (Consumption-only environments need that much). Nothing else is placed in
+// the address space; the next /24 is left for a private database subnet a
+// companion service may add (docs/zone-redundancy.md, Network layout). Declare
+// any such subnet here, not beside the template: a re-run of this template
+// sends the network's whole subnet list and would try to remove one it does
+// not know about.
+resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = if (zoneRedundant) {
+  name: vnetName
+  location: location
+  properties: {
+    addressSpace: {
+      addressPrefixes: [
+        vnetAddressPrefix
+      ]
+    }
+    subnets: [
+      {
+        // Not delegated: a Consumption-only environment takes an undelegated
+        // subnet. Workload profiles environments are the ones that delegate.
+        name: infrastructureSubnetName
+        properties: {
+          addressPrefix: infrastructureSubnetPrefix
+        }
+      }
+    ]
+  }
+}
+
 // ── Container Apps Environment (Consumption) ───────────────────────────────────
+// With zoneRedundant false the properties are exactly what they were before
+// the option existed, so a default deployment is unchanged. Neither setting
+// can be changed on an existing environment.
+var caeBaseProperties = {
+  zoneRedundant: zoneRedundant
+      appLogsConfiguration: {
+        destination: 'log-analytics'
+        logAnalyticsConfiguration: {
+          customerId: logAnalyticsWorkspace.properties.customerId
+          sharedKey: logAnalyticsWorkspace.listKeys().primarySharedKey
+        }
+      }
+}
+
+var caeNetworkProperties = zoneRedundant ? {
+  vnetConfiguration: {
+    infrastructureSubnetId: resourceId('Microsoft.Network/virtualNetworks/subnets', vnetName, infrastructureSubnetName)
+    // Ingress stays public, as without the option.
+    internal: false
+  }
+} : {}
+
 resource cae 'Microsoft.App/managedEnvironments@2023-05-01' = {
   name: environmentName
   location: location
-  properties: {
-    zoneRedundant: false
-    appLogsConfiguration: {
-      destination: 'log-analytics'
-      logAnalyticsConfiguration: {
-        customerId: logAnalyticsWorkspace.properties.customerId
-        sharedKey: logAnalyticsWorkspace.listKeys().primarySharedKey
-      }
-    }
-  }
+  dependsOn: [
+    vnet
+  ]
+  properties: union(caeBaseProperties, caeNetworkProperties)
 }
 
 // ── Container App ──────────────────────────────────────────────────────────────
@@ -341,7 +408,7 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
         }
       ]
       scale: {
-        minReplicas: minReplicas
+        minReplicas: effectiveMinReplicas
         maxReplicas: 3
         rules: [
           {
