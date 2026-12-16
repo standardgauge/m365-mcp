@@ -87,6 +87,20 @@ forward on its image alone.
 
 ### Security
 
+- Lost settings no longer lift every restriction. A settings table that is
+  deleted, emptied or recreated read exactly like a new install: empty deny
+  lists, no read-only services, outbound policy `allow`, draft mode not
+  enforced. Each tenant now has a marker in its own table (`DeploymentMarker`)
+  and a row in each settings table that is always there once the marker is. If
+  the marker is there and a row is not, every Microsoft 365 call for the tenant
+  is refused with the reason, a `[settings-integrity] ALERT` line is logged,
+  and the admin console lists what is missing. The console keeps working, so an
+  administrator restores the settings and then confirms them
+  (`POST /api/manage/settings-integrity`), which writes back anything still
+  missing at its default. A new install and an existing install upgrading get
+  their marker on first use with nothing to do, and clearing a list from the
+  console is not affected
+  ([operations runbook](docs/operations-runbook.md#issue-every-call-is-refused-with-this-deployments-settings-are-missing-from-storage)).
 - Sensitivity label blocking no longer decides by file extension alone. A
   labelled document renamed to an extension that carries no label (for example
   `move_onedrive_item` with `newName: "report.zip"`), or attached to mail as
