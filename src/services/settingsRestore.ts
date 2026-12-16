@@ -16,7 +16,8 @@ import { listSnapshotRefs } from './settingsSnapshotStore.js';
 import type { SnapshotRef, SnapshotStore } from './settingsSnapshotStore.js';
 import { noteSettingsChanged, writeSnapshot } from './settingsBackup.js';
 import { normalizeTenantAgentKeyPolicy } from './agentKeys.js';
-import { acquireRestoreLock, RESTORE_LOCK_TTL_MS, SettingsLocked } from './settingsWriteLock.js';
+import { acquireRestoreLock, SettingsLeaseLost, SettingsLocked } from './settingsWriteLock.js';
+import type { SettingsLease } from './settingsWriteLock.js';
 import type { TenantAgentKeyPolicy } from './agentKeys.js';
 
 /**
@@ -36,12 +37,19 @@ import type { TenantAgentKeyPolicy } from './agentKeys.js';
  * end. A change that slips in anyway stops the restore with an error, never a
  * silent mix of the snapshot and the newer change.
  *
+ * The restore renews the lease as it goes and confirms it still holds it
+ * before every write (assertHeld); a restore whose lease was lost stops.
+ *
  * Before writing, a restore snapshots the current state ('pre-restore') and
  * refuses to start if it cannot, so every restore can itself be undone. It
  * writes the changes that tighten access first and those that loosen it last,
  * one row at a time, each an idempotent upsert or delete. A restore stopped
- * part way leaves the instance no looser than before it started, and running
- * it again recomputes the remaining difference and finishes the job.
+ * before its first loosening change is no looser than where it started. One
+ * stopped after that has applied some of the loosening changes the person
+ * acknowledged and not the rest, so it can be looser than where it started;
+ * RestoreStopped says how many, and the console and the command say so.
+ * Either way, running it again recomputes the remaining difference and
+ * finishes the job, and the pre-restore snapshot undoes it.
  */
 
 export type ChangeKind = 'add' | 'remove' | 'change';
@@ -373,6 +381,34 @@ async function ensureTable(table: SnapshotTable): Promise<void> {
   }
 }
 
+/** How far a restore got before it stopped. */
+export interface RestoreProgress {
+  applied: number;
+  total: number;
+  /** Loosening changes written before it stopped. */
+  looseningApplied: number;
+  /** Loosening changes in the whole restore. */
+  looseningTotal: number;
+}
+
+/**
+ * What a restore that stopped part way has left, in words for a person: when
+ * any loosening change landed, that settings may be looser than before it
+ * started. The console and the restore command both show it.
+ */
+export function describeStoppedRestore(progress: RestoreProgress | undefined): string {
+  if (!progress) return 'The restore may be partly applied.';
+  const { applied, total, looseningApplied, looseningTotal } = progress;
+  const head = `The restore stopped after ${applied} of ${total} change(s)`;
+  if (looseningApplied === 0) return `${head}, before any change that loosens access, so settings are no looser than before it started.`;
+  return `${head}, including ${looseningApplied} of the ${looseningTotal} acknowledged change(s) that loosen access, so settings may now be looser than before it started.`;
+}
+
+/** The restore progress an error thrown by applyRestore carries, once it has started writing. */
+export function restoreProgressOf(err: unknown): RestoreProgress | undefined {
+  return (err as { restoreProgress?: RestoreProgress } | null)?.restoreProgress;
+}
+
 /** A row changed under a running restore; the restore stopped rather than overwrite it. */
 export class RestoreInterrupted extends Error {
   constructor(message: string) {
@@ -427,8 +463,9 @@ function audit(actor: RestoreActor, result: 'allowed' | 'denied', resource: stri
 
 /**
  * Restore `snapshot`. Throws RestoreRefused when a precondition fails, before
- * anything is written. Any other error leaves a partly applied restore, which
- * is safe as it stands and is finished by running the same restore again.
+ * anything is written. Any other error leaves a partly applied restore: the
+ * error carries its RestoreProgress (restoreProgressOf), which says whether
+ * any loosening change landed. Running the same restore again finishes it.
  */
 export async function applyRestore(snapshot: SettingsSnapshot, opts: RestoreOptions): Promise<RestoreResult> {
   const resource = opts.name ?? `snapshot taken ${snapshot.takenAt}`;
@@ -448,30 +485,26 @@ export async function applyRestore(snapshot: SettingsSnapshot, opts: RestoreOpti
     refuse(`Snapshot was taken for tenant ${snapshot.tenantId}, not this instance's tenant ${tenant}`);
   }
 
-  const leaseStartedMs = Date.now();
-  let lease;
+  let lease: SettingsLease;
   try {
-    lease = await acquireRestoreLock(opts.actor.userEmail || opts.actor.userId, leaseStartedMs);
+    lease = await acquireRestoreLock(opts.actor.userEmail || opts.actor.userId);
   } catch (err) {
     if (err instanceof SettingsLocked) return refuse(err.message);
     throw err;
   }
   try {
-    return await applyUnderLease(snapshot, opts, resource, refuse, leaseStartedMs);
+    return await applyUnderLease(snapshot, opts, resource, refuse, lease);
   } finally {
     await lease.release();
   }
 }
-
-// Stop before the lease can expire under us: past it, writers are let back in.
-const LEASE_MARGIN_MS = 60 * 1000;
 
 async function applyUnderLease(
   snapshot: SettingsSnapshot,
   opts: RestoreOptions,
   resource: string,
   refuse: (message: string) => never,
-  leaseStartedMs: number,
+  lease: SettingsLease,
 ): Promise<RestoreResult> {
   // Read under the lease: this is the state the writes are conditioned on.
   const etags = new Map<string, string>();
@@ -485,25 +518,28 @@ async function applyUnderLease(
 
   let pre: string;
   try {
-    pre = (await writeSnapshot(opts.store, 'pre-restore')).name;
+    pre = (await writeSnapshot(opts.store, 'pre-restore', { lease })).name;
   } catch (err) {
     return refuse(`Could not snapshot the current settings first: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   audit(opts.actor, 'allowed', resource, `restore started: ${plan.changes.length} change(s), ${plan.loosening} loosening`, pre, snapshot.checksum);
 
-  // Tighten first, loosen last: a restore cut short is never looser than where it started.
+  // Tighten first, loosen last: a restore cut short before its first
+  // loosening change is no looser than where it started.
   const ordered = [...plan.changes.filter((c) => !c.loosens), ...plan.changes.filter((c) => c.loosens)];
   let applied = 0;
+  let looseningApplied = 0;
   try {
     for (const table of SNAPSHOT_TABLES) await ensureTable(table);
     for (const change of ordered) {
-      if (Date.now() - leaseStartedMs > RESTORE_LOCK_TTL_MS - LEASE_MARGIN_MS) {
-        throw new RestoreInterrupted('The restore lease is about to expire');
-      }
+      // Renewed before every write: past a lost lease, writers are let back in.
+      await lease.assertHeld();
       await applyChange(change, etags);
       applied++;
+      if (change.loosens) looseningApplied++;
     }
+    await lease.assertHeld();
     // A writer that passed its lease check just before the lease was taken can
     // land on a row the restore did not touch. Read back and compare.
     const left = diffSettings(await readSettingsTables(), snapshot.tables);
@@ -511,21 +547,25 @@ async function applyUnderLease(
       throw new RestoreInterrupted(`${left.length} setting(s) changed while the restore was running (${left.slice(0, 3).map((c) => `${c.table} ${c.partitionKey}/${c.rowKey}`).join(', ')}${left.length > 3 ? ', ...' : ''})`);
     }
   } catch (err) {
+    const progress: RestoreProgress = { applied, total: ordered.length, looseningApplied, looseningTotal: plan.loosening };
     const message = err instanceof Error ? err.message : String(err);
-    const next = err instanceof RestoreInterrupted ? 'Preview the restore again and confirm the new diff.' : 'Run the same restore again to finish it.';
-    audit(opts.actor, 'denied', resource, `restore stopped after ${applied} of ${ordered.length} change(s): ${message}. ${next}`, pre, snapshot.checksum);
+    const stoppedEarly = err instanceof RestoreInterrupted || err instanceof SettingsLeaseLost;
+    const next = stoppedEarly ? 'Preview the restore again and confirm the new diff.' : 'Run the same restore again to finish it.';
+    audit(opts.actor, 'denied', resource, `restore stopped: ${message}. ${describeStoppedRestore(progress)} ${next}`, pre, snapshot.checksum);
     // Whatever was written is a settings change like any other: snapshot it.
-    if (applied > 0) await noteSettingsChanged('policy.settings.restore');
+    // With the lease lost, the marker alone is recorded and the next check catches up.
+    if (applied > 0) await noteSettingsChanged('policy.settings.restore', lease);
+    if (err && typeof err === 'object') Object.assign(err, { restoreProgress: progress });
     throw err;
   }
 
   let post: string | null = null;
   try {
-    post = (await writeSnapshot(opts.store, 'restore', { operation: 'policy.settings.restore' })).name;
+    post = (await writeSnapshot(opts.store, 'restore', { operation: 'policy.settings.restore', lease })).name;
   } catch (err) {
     console.error('[settingsRestore] Post-restore snapshot failed:', err instanceof Error ? err.message : err);
     // Record the restore as a change, so it is retried and alerted on like any other.
-    await noteSettingsChanged('policy.settings.restore');
+    await noteSettingsChanged('policy.settings.restore', lease);
   }
   audit(opts.actor, 'allowed', resource, `restore completed: ${applied} change(s), ${plan.loosening} loosening`, pre, post ?? snapshot.checksum);
   return { preRestoreSnapshot: pre, postRestoreSnapshot: post, applied, loosening: plan.loosening };

@@ -43,10 +43,15 @@ forward on its image alone.
   time, preview the changes with anything that loosens access called out,
   and confirm. `node dist/cli/restoreSettings.js` does the same for a fresh
   install or when the console is down. Each restore snapshots the current
-  state first, is audited, and is safe to run again if it stops part way.
-  Settings writes on every replica run one at a time under a shared lease
-  that is held until the change's snapshot is stored, so each snapshot is
-  exactly the state its change left. A restore holds the same lease, writes
+  state first, is audited, and finishes when run again if it stops part way;
+  one stopped after some of its acknowledged loosening changes says how many
+  landed. Settings writes on every replica run one at a time under a shared
+  lease that is held until the change's snapshot is stored, so each snapshot
+  is exactly the state its change left. Startup, periodic, catch-up and
+  manual snapshots hold the same lease while they read. Every holder renews
+  it and checks it still holds it before acting on it, and each capture reads
+  the settings twice and keeps only a read that did not change under it. A
+  restore holds the same lease, writes
   each row only if it is unchanged since it was read, and stops rather than
   overwrite a change that lands while it runs. A settings write refused
   because a restore is running answers `409 Conflict` with a `Retry-After`.

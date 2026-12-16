@@ -4,7 +4,8 @@ import { captureSnapshot, canonicalJson } from './settingsSnapshot.js';
 import type { SettingsSnapshot, SnapshotReason } from './settingsSnapshot.js';
 import { configuredSnapshotStore, listSnapshotRefs, nextSnapshotSequence, snapshotName } from './settingsSnapshotStore.js';
 import type { SnapshotRef, SnapshotStore } from './settingsSnapshotStore.js';
-import { acquireWriteLock, assertSettingsWritable } from './settingsWriteLock.js';
+import { acquireCaptureLock, acquireWriteLock, assertSettingsWritable, SettingsLeaseLost } from './settingsWriteLock.js';
+import type { SettingsLease } from './settingsWriteLock.js';
 
 /**
  * Automatic settings backup. docs/settings-backup.md has the design; in short:
@@ -16,6 +17,13 @@ import { acquireWriteLock, assertSettingsWritable } from './settingsWriteLock.js
  *    at a time, so each change gets its own snapshot of exactly the state it
  *    left. noteSettingsChanged never throws, so a failed snapshot cannot block
  *    or undo the change it follows.
+ *  - Every other snapshot (startup, periodic, catch-up, manual) is taken
+ *    inside withSettingsCapture, under the same lease, so no write lands
+ *    while it reads. Whoever holds the lease renews it, and checks it still
+ *    holds it before storing what it read (assertHeld): a holder whose lease
+ *    expired and was taken over stores nothing. captureSnapshot reads the
+ *    settings twice and compares ETags, so a snapshot is a real state of the
+ *    settings at its takenAt even if something writes without the lease.
  *  - maybeSnapshotSettings runs at startup and from every request, at most
  *    once per SNAPSHOT_INTERVAL_MS per process. It writes a snapshot when the
  *    newest one in the store is older than the interval (several replicas
@@ -84,14 +92,22 @@ export async function readLastChange(): Promise<LastChange | null> {
 
 // ── Writing snapshots ────────────────────────────────────────────────────────
 
-/** Capture the settings and write them to `store`. Throws on any failure. */
+/**
+ * Capture the settings and write them to `store`. Throws on any failure.
+ * Pass the settings lease the caller holds: the snapshot is stored only if
+ * the lease was held, without a break, from before the capture until after
+ * it, and SettingsLeaseLost is thrown otherwise. Every caller in the server
+ * holds one; only the restore command against a fresh install has no other
+ * replica to fence against.
+ */
 export async function writeSnapshot(
   store: SnapshotStore,
   reason: SnapshotReason,
-  opts: { operation?: string; now?: () => Date } = {},
+  opts: { operation?: string; now?: () => Date; lease?: SettingsLease } = {},
 ): Promise<{ name: string; snapshot: SettingsSnapshot }> {
   const seq = nextSnapshotSequence();
   const snapshot = await captureSnapshot(reason, opts);
+  await opts.lease?.assertHeld();
   const name = snapshotName(snapshot.takenAt, reason, seq);
   await store.put(name, canonicalJson(snapshot));
   console.log(`${LOG} Wrote ${reason} snapshot ${name} to ${store.location} (${snapshot.checksum})`);
@@ -122,7 +138,7 @@ function alertNoSnapshot(operation: string, err: unknown): void {
  * on instead, and the marker (when it was written) makes the next check catch
  * up.
  */
-export async function noteSettingsChanged(operation: string): Promise<void> {
+export async function noteSettingsChanged(operation: string, lease?: SettingsLease): Promise<void> {
   try {
     if (!isSettingsBackupConfigured()) return;
     const store = configuredSnapshotStore();
@@ -137,8 +153,11 @@ export async function noteSettingsChanged(operation: string): Promise<void> {
       console.error(`${LOG} Could not record the change marker:`, err instanceof Error ? err.message : err);
     }
     try {
-      await writeSnapshot(store, 'change', { operation });
+      await writeSnapshot(store, 'change', { operation, lease });
     } catch (err) {
+      // A lost lease means another holder may have written between this
+      // change and its capture, so the snapshot was not stored: the marker
+      // makes the next check take one.
       const why = markerError ? `${err instanceof Error ? err.message : String(err)}; the change marker was not recorded either` : err;
       alertNoSnapshot(operation, why);
     }
@@ -167,8 +186,24 @@ export async function withSettingsWrite<T>(operation: string, write: () => Promi
   const lease = await acquireWriteLock(operation);
   try {
     const result = await write();
-    await noteSettingsChanged(operation);
+    await noteSettingsChanged(operation, lease);
     return result;
+  } finally {
+    await lease.release();
+  }
+}
+
+/**
+ * Run a snapshot capture under the settings lease: no settings write, on any
+ * replica, lands while it runs. `capture` gets the lease to pass on to
+ * writeSnapshot. Waits while a write or another capture holds the lease;
+ * throws SettingsLocked while a restore holds it, and SettingsLeaseLost when
+ * the lease was lost part way.
+ */
+export async function withSettingsCapture<T>(reason: string, capture: (lease: SettingsLease) => Promise<T>): Promise<T> {
+  const lease = await acquireCaptureLock(reason);
+  try {
+    return await capture(lease);
   } finally {
     await lease.release();
   }
@@ -184,6 +219,12 @@ let checkInFlight: Promise<void> | null = null;
  * and the console; maybeSnapshotSettings is the rate-limited entry point.
  */
 export async function runSnapshotCheck(store: SnapshotStore, reason: 'startup' | 'periodic', nowMs: number = Date.now()): Promise<string | null> {
+  // Decide under the lease too: replicas checking at once then see each
+  // other's snapshot and write one between them, not one each.
+  return withSettingsCapture(reason, (lease) => snapshotCheckUnderLease(store, reason, nowMs, lease));
+}
+
+async function snapshotCheckUnderLease(store: SnapshotStore, reason: 'startup' | 'periodic', nowMs: number, lease: SettingsLease): Promise<string | null> {
   const [refs, change] = await Promise.all([listSnapshotRefs(store), readLastChange()]);
   const latest = refs[0];
   const latestMs = latest ? Date.parse(latest.takenAt) : 0;
@@ -194,10 +235,11 @@ export async function runSnapshotCheck(store: SnapshotStore, reason: 'startup' |
   else if (nowMs - latestMs >= SNAPSHOT_INTERVAL_MS) why = 'periodic';
   if (!why) return null;
   try {
-    const { name } = await writeSnapshot(store, why, { operation: uncovered ? change?.operation : undefined });
+    const { name } = await writeSnapshot(store, why, { operation: uncovered ? change?.operation : undefined, lease });
     return name;
   } catch (err) {
-    if (uncovered) alertNoSnapshot(change?.operation ?? '', err);
+    // A lost lease is not an outage: whoever took it over is writing, and snapshots after.
+    if (uncovered && !(err instanceof SettingsLeaseLost)) alertNoSnapshot(change?.operation ?? '', err);
     throw err;
   }
 }

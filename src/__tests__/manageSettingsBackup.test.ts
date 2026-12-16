@@ -26,6 +26,7 @@ import { memoryTables } from './fixtures/memoryTables';
 import { MemorySnapshotStore, setSnapshotStoreForTests } from '../services/settingsSnapshotStore.js';
 import { flushSettingsBackup, resetSettingsBackupStateForTests } from '../services/settingsBackup.js';
 import { getEmailOutputModePolicy, setEmailOutputModePolicy } from '../services/userEmailSettings.js';
+import { acquireRestoreLock } from '../services/settingsWriteLock.js';
 
 type Handler = (req: HttpRequest, ctx: InvocationContext) => Promise<{ status: number; jsonBody?: Record<string, unknown> }>;
 const routes = new Map<string, Handler>(
@@ -113,6 +114,18 @@ describe('preview and restore', () => {
     expect((await call('/restore', { snapshot: plan.snapshot.name, currentDigest: 'sha256:stale', acknowledgeLoosening: true })).status).toBe(409);
     expect((await call('/restore', { snapshot: plan.snapshot.name, currentDigest: plan.currentDigest, acknowledgeLoosening: true })).status).toBe(200);
     expect((await getEmailOutputModePolicy('tenant-a', { scope: 'tenant' })).enforceDraft).toBe(false);
+  });
+
+  it('takes a manual snapshot under the settings lease, and answers 409 while a restore holds it', async () => {
+    const lease = await acquireRestoreLock('other-admin@fabrikam.com');
+    const refused = (await call('/snapshot')) as { status: number; headers?: Record<string, string>; jsonBody?: Record<string, unknown> };
+    expect(refused.status).toBe(409);
+    expect(refused.headers).toMatchObject({ 'Retry-After': '30' });
+    expect(String(refused.jsonBody?.error)).toMatch(/restore is in progress/);
+    await lease.release();
+    const taken = await call('/snapshot');
+    expect(taken.status).toBe(200);
+    expect(String(taken.jsonBody?.name)).toMatch(/_manual_/);
   });
 
   it('rejects a preview time that is not a time, and one before every snapshot', async () => {

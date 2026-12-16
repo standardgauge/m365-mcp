@@ -3,9 +3,19 @@ import { authenticateConsoleRequest, authorizeAdmin } from '../../services/authM
 import type { ConsoleAuthResult } from '../../services/authMiddleware.js';
 import { auditActor, logAccess } from '../../services/auditLog.js';
 import { withSecurity } from '../../services/securityHeaders.js';
-import { settingsBackupStatus, writeSnapshot } from '../../services/settingsBackup.js';
+import { settingsBackupStatus, withSettingsCapture, writeSnapshot } from '../../services/settingsBackup.js';
+import { SettingsLeaseLost, settingsLockedResponse } from '../../services/settingsWriteLock.js';
 import { configuredSnapshotStore, listSnapshotRefs } from '../../services/settingsSnapshotStore.js';
-import { applyRestore, findSnapshotAt, loadSnapshot, planRestore, RestoreInterrupted, RestoreRefused } from '../../services/settingsRestore.js';
+import {
+  applyRestore,
+  describeStoppedRestore,
+  findSnapshotAt,
+  loadSnapshot,
+  planRestore,
+  restoreProgressOf,
+  RestoreInterrupted,
+  RestoreRefused,
+} from '../../services/settingsRestore.js';
 
 /**
  * Settings backup and point-in-time restore (docs/settings-backup.md).
@@ -59,11 +69,14 @@ async function snapshotNow(request: HttpRequest, context: InvocationContext): Pr
   const store = configuredSnapshotStore();
   if (!store) return NOT_CONFIGURED;
   try {
-    const { name, snapshot } = await writeSnapshot(store, 'manual');
+    // Under the settings lease, like every other capture: no write lands while it reads.
+    const { name, snapshot } = await withSettingsCapture('manual', (lease) => writeSnapshot(store, 'manual', { lease }));
     logAccess({ ...auditActor(a.auth.session), operation: 'policy.settings.backup.snapshot', resource: name, result: 'allowed', source: 'http', after: snapshot.checksum });
     return { status: 200, jsonBody: { name, takenAt: snapshot.takenAt, checksum: snapshot.checksum } };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const locked = settingsLockedResponse(err);
+    if (locked) return locked;
     context.error('settings snapshot error:', message);
     return { status: 502, jsonBody: { error: `Snapshot failed: ${message}` } };
   }
@@ -121,11 +134,12 @@ async function restore(request: HttpRequest, context: InvocationContext): Promis
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (err instanceof RestoreRefused) return { status: 409, jsonBody: { error: message } };
-    if (err instanceof RestoreInterrupted) {
-      return { status: 409, jsonBody: { error: `${message}. The restore stopped part way, no looser than before it started. Preview it again and confirm the new diff.` } };
+    const stopped = describeStoppedRestore(restoreProgressOf(err));
+    if (err instanceof RestoreInterrupted || err instanceof SettingsLeaseLost) {
+      return { status: 409, jsonBody: { error: `${message}. ${stopped} Preview it again and confirm the new diff.` } };
     }
     context.error('settings restore error:', message);
-    return { status: 500, jsonBody: { error: `${message}. The restore may be partly applied; it is safe to run the same restore again.` } };
+    return { status: 500, jsonBody: { error: `${message}. ${stopped} Run the same restore again to finish it, or restore the pre-restore snapshot to undo it.` } };
   }
 }
 

@@ -50,9 +50,20 @@ import {
   runSnapshotCheck,
   settingsBackupStatus,
   SNAPSHOT_INTERVAL_MS,
+  withSettingsCapture,
+  writeSnapshot,
 } from '../services/settingsBackup.js';
-import { applyRestore, diffSettings, findSnapshotAt, planRestore, RestoreInterrupted, RestoreRefused } from '../services/settingsRestore.js';
-import { acquireRestoreLock, acquireWriteLock, RESTORE_LOCK_TTL_MS, SettingsLocked, setWriteLockWaitAttemptsForTests, WRITE_LOCK_TTL_MS } from '../services/settingsWriteLock.js';
+import { applyRestore, describeStoppedRestore, diffSettings, findSnapshotAt, planRestore, restoreProgressOf, RestoreInterrupted, RestoreRefused } from '../services/settingsRestore.js';
+import {
+  acquireRestoreLock,
+  acquireWriteLock,
+  RESTORE_LOCK_TTL_MS,
+  SettingsLeaseLost,
+  SettingsLocked,
+  setLeaseHeartbeatMsForTests,
+  setWriteLockWaitAttemptsForTests,
+  WRITE_LOCK_TTL_MS,
+} from '../services/settingsWriteLock.js';
 import type { RestoreActor } from '../services/settingsRestore.js';
 import { runRestoreCommand } from '../cli/restoreSettings.js';
 
@@ -84,6 +95,7 @@ afterAll(() => {
 beforeEach(() => {
   memoryTables.clear();
   memoryTables.beforeWrite = null;
+  memoryTables.beforeList = null;
   store = new MemorySnapshotStore();
   setSnapshotStoreForTests(store);
   resetSettingsBackupStateForTests();
@@ -92,6 +104,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setLeaseHeartbeatMsForTests();
+  setWriteLockWaitAttemptsForTests();
   jest.restoreAllMocks();
   setSnapshotStoreForTests(undefined);
 });
@@ -323,6 +337,7 @@ describe('backup on change', () => {
 
   it('refuses a write that cannot get the lease from a writer that never lets go', async () => {
     setWriteLockWaitAttemptsForTests(3);
+    setLeaseHeartbeatMsForTests(null);
     await acquireWriteLock('stuck replica');
     await expect(setReadOnlyServices(TENANT, ['mail'])).rejects.toThrow(SettingsLocked);
     await expect(setReadOnlyServices(TENANT, ['mail'])).rejects.toThrow(/Another settings change is in progress/);
@@ -367,6 +382,152 @@ describe('startup and hourly snapshots', () => {
     await runSnapshotCheck(store, 'periodic');
     const latest = parseSnapshot(await store.get((await listSnapshotRefs(store))[0].name));
     expect(latest.tables.serviceSettings[0].properties.services).toBe(JSON.stringify(['mail', 'teams']));
+  });
+});
+
+describe('every capture under one fenced lease', () => {
+  /** The lease row, as another replica that took it over would leave it. */
+  function takeOverLeaseFromAnotherReplica(kind: string): void {
+    const t = memoryTables.table('settingsBackupState');
+    t.set('state\u0000settingsLock', memoryTables.stamp({
+      partitionKey: 'state', rowKey: 'settingsLock', holder: 'another-replica', kind, actor: 'another replica',
+      expiresAt: new Date(Date.now() + WRITE_LOCK_TTL_MS).toISOString(),
+    }));
+  }
+
+  function setRow(table: string, partitionKey: string, rowKey: string, properties: Record<string, unknown>): void {
+    if (!memoryTables.tables.has(table)) memoryTables.tables.set(table, new Map());
+    memoryTables.table(table).set(`${partitionKey}\u0000${rowKey}`, memoryTables.stamp({ partitionKey, rowKey, ...properties }));
+  }
+
+  async function newest(reason: string) {
+    const ref = (await listSnapshotRefs(store)).find((r) => r.reason === reason);
+    return ref ? parseSnapshot(await store.get(ref.name)) : null;
+  }
+
+  it('holds a write back while a periodic capture reads, so the capture is the state before it', async () => {
+    await setEnabledServices(TENANT, ['mail']);
+    setNow(T0 + SNAPSHOT_INTERVAL_MS);
+    let pending: Promise<void> | null = null;
+    memoryTables.beforeList = (table) => {
+      if (table !== 'serviceSettings' || pending) return;
+      // Another replica's write arrives while the capture is part way through its reads.
+      pending = setReadOnlyServices(TENANT, ['mail']);
+    };
+    const name = await runSnapshotCheck(store, 'periodic');
+    expect(name).toMatch(/_periodic_/);
+    await pending;
+    const periodic = parseSnapshot(await store.get(name!));
+    expect(periodic.tables.serviceSettings.map((r) => r.rowKey)).toEqual(['enabledServices']);
+    // The write ran after the capture let go, and has its own snapshot.
+    const change = await newest('change');
+    expect(change!.tables.serviceSettings.map((r) => r.rowKey).sort()).toEqual(['enabledServices', 'readOnlyServices']);
+  });
+
+  it('holds a manual capture back while a write holds the lease', async () => {
+    const writer = await acquireWriteLock('another replica');
+    let done = false;
+    const pending = withSettingsCapture('manual', (lease) => writeSnapshot(store, 'manual', { lease })).then(() => { done = true; });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(done).toBe(false);
+    await writer.release();
+    await pending;
+    expect(await newest('manual')).not.toBeNull();
+  });
+
+  it('never stores a mix when a write that bypasses the lease lands part way through a capture', async () => {
+    await addGlobalDenyEntry(TENANT, 'mail', 'Finance', 'admin');
+    setNow(T0 + SNAPSHOT_INTERVAL_MS);
+    const writtenAt = T0 + SNAPSHOT_INTERVAL_MS + 1000;
+    let fired = false;
+    memoryTables.beforeList = (table) => {
+      if (table !== 'serviceSettings' || fired) return;
+      fired = true;
+      // A request from a holder that lost its lease, or an edit in storage:
+      // it changes a table the capture has read (GlobalDenyList, first) and
+      // one it has not (OutboundPolicy, last).
+      setNow(writtenAt);
+      memoryTables.table('GlobalDenyList').clear();
+      setRow('OutboundPolicy', TENANT, '__tenant__', { teamsMessages: 'block' });
+    };
+    const name = await runSnapshotCheck(store, 'periodic');
+    const snap = parseSnapshot(await store.get(name!));
+    // Without the second read this would hold the Finance entry and the new
+    // outbound row together, a state the settings were never in.
+    expect(snap.tables.GlobalDenyList).toEqual([]);
+    expect(snap.tables.OutboundPolicy.map((r) => r.properties.teamsMessages)).toEqual(['block']);
+    expect(Date.parse(snap.takenAt)).toBeGreaterThanOrEqual(writtenAt);
+  });
+
+  it('gives up rather than store a snapshot of settings that keep changing under it', async () => {
+    await setEnabledServices(TENANT, ['mail']);
+    let n = 0;
+    memoryTables.beforeList = (table) => {
+      if (table === 'GlobalDenyList') setRow('OutboundPolicy', TENANT, '__tenant__', { teamsMessages: n++ % 2 ? 'block' : 'allow' });
+    };
+    setNow(T0 + SNAPSHOT_INTERVAL_MS);
+    await expect(runSnapshotCheck(store, 'periodic')).rejects.toThrow(/kept changing/);
+    expect(await newest('periodic')).toBeNull();
+  });
+
+  it('stores nothing when its lease expired part way and another replica took it over', async () => {
+    await setEnabledServices(TENANT, ['mail']);
+    setLeaseHeartbeatMsForTests(null); // a capture stalled long enough to miss its renewals
+    setNow(T0 + SNAPSHOT_INTERVAL_MS);
+    let taken: Promise<void> | null = null;
+    memoryTables.beforeList = async (table) => {
+      if (table !== 'serviceSettings' || taken) return;
+      setNow(T0 + SNAPSHOT_INTERVAL_MS + WRITE_LOCK_TTL_MS + 1);
+      // Another replica's write takes the expired lease over, writes, snapshots and lets go.
+      taken = setReadOnlyServices(TENANT, ['mail']);
+      await taken;
+    };
+    await expect(runSnapshotCheck(store, 'periodic')).rejects.toThrow(SettingsLeaseLost);
+    expect(await newest('periodic')).toBeNull();
+    expect((await newest('change'))!.tables.serviceSettings).toHaveLength(2);
+  });
+
+  it('a write whose lease is taken over before its snapshot stores none, alerts, and is caught up', async () => {
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    let fired = false;
+    memoryTables.beforeWrite = (table) => {
+      if (table !== 'serviceSettings' || fired) return;
+      fired = true;
+      takeOverLeaseFromAnotherReplica('capture');
+    };
+    await expect(setReadOnlyServices(TENANT, ['mail'])).resolves.toBeUndefined();
+    memoryTables.beforeWrite = null;
+    expect(memoryTables.rows('serviceSettings')).toHaveLength(1);
+    expect(await newest('change')).toBeNull();
+    expect(errors.mock.calls.some((c) => String(c[0]).includes(BACKUP_ALERT_MARKER))).toBe(true);
+    expect((await settingsBackupStatus()).changeWithoutSnapshot).toBe(true);
+    // Letting go did not delete the lease the other replica now holds.
+    expect(memoryTables.rows('settingsBackupState').find((r) => r.rowKey === 'settingsLock')?.holder).toBe('another-replica');
+
+    setNow(T0 + WRITE_LOCK_TTL_MS + 1);
+    expect(await runSnapshotCheck(store, 'periodic')).toMatch(/_catch-up_/);
+    expect((await settingsBackupStatus()).changeWithoutSnapshot).toBe(false);
+  });
+
+  it('keeps a live holder\'s lease past its length by renewing it', async () => {
+    setLeaseHeartbeatMsForTests(20);
+    setWriteLockWaitAttemptsForTests(1);
+    const lease = await acquireWriteLock('slow replica');
+    setNow(T0 + 10 * WRITE_LOCK_TTL_MS);
+    await new Promise((r) => setTimeout(r, 100));
+    // The heartbeat renewed it from the new time: it is not taken over.
+    await expect(setReadOnlyServices(TENANT, ['mail'])).rejects.toThrow(/Another settings change is in progress/);
+    await expect(lease.assertHeld()).resolves.toBeUndefined();
+    await lease.release();
+    await expect(setReadOnlyServices(TENANT, ['mail'])).resolves.toBeUndefined();
+  });
+
+  it('refuses every capture while a restore holds the lease', async () => {
+    setNow(T0 + SNAPSHOT_INTERVAL_MS);
+    const restore = await acquireRestoreLock('other-admin@fabrikam.com');
+    await expect(runSnapshotCheck(store, 'periodic')).rejects.toThrow(/restore is in progress/);
+    await restore.release();
+    expect(await runSnapshotCheck(store, 'periodic')).not.toBeNull();
   });
 });
 
@@ -441,6 +602,42 @@ describe('restore safety', () => {
     await applyRestore(target.snapshot, { name: target.ref.name, actor: ACTOR, store, acknowledgeLoosening: true });
     expect(canonicalJson(await settings())).toBe(canonicalJson(target.snapshot.tables));
   });
+
+  it('says so when a restore stops after the first of several acknowledged loosening changes', async () => {
+    const target = await snapshotThenLoosenThenTighten();
+    // A second loosening change: the snapshot has no outbound policy, so restoring it deletes this block.
+    setNow(T0 + 6 * MIN);
+    await setOutboundPolicy(TENANT, { scope: 'tenant' }, { teamsMessages: 'block' }, 'admin');
+    const plan = await planRestore(target.snapshot, target.ref.name);
+    expect(plan.loosening).toBe(2);
+    const looseningTables = new Set(plan.changes.filter((c) => c.loosens).map((c) => c.table as string));
+    let loosened = 0;
+    memoryTables.beforeWrite = (table) => {
+      if (!looseningTables.has(table)) return;
+      if (++loosened === 2) throw new Error('injected failure');
+    };
+    const err = await applyRestore(target.snapshot, { name: target.ref.name, actor: ACTOR, store, acknowledgeLoosening: true }).catch((e: unknown) => e);
+    memoryTables.beforeWrite = null;
+    expect(String(err)).toMatch('injected failure');
+    expect(restoreProgressOf(err)).toEqual({ applied: 2, total: 3, looseningApplied: 1, looseningTotal: 2 });
+    // The tightening change and exactly one loosening change landed.
+    expect(memoryTables.rows('GlobalDenyList')).toHaveLength(1);
+    const outboundGone = memoryTables.rows('OutboundPolicy').length === 0;
+    const draftOff = memoryTables.rows('EmailOutputModePolicy')[0]?.enforceDraft === false;
+    expect([outboundGone, draftOff].filter(Boolean)).toHaveLength(1);
+    const words = describeStoppedRestore(restoreProgressOf(err));
+    expect(words).toMatch(/1 of the 2 acknowledged change\(s\) that loosen access, so settings may now be looser than before it started/);
+    await new Promise((r) => setImmediate(r));
+    expect(memoryTables.rows('auditLog').some((r) => r.operation === 'policy.settings.restore' && r.result === 'denied' && String(r.reason).includes('may now be looser'))).toBe(true);
+
+    // Running it again finishes the job.
+    await applyRestore(target.snapshot, { name: target.ref.name, actor: ACTOR, store, acknowledgeLoosening: true });
+    expect(canonicalJson(await settings())).toBe(canonicalJson(target.snapshot.tables));
+  });
+
+  it('says it is no looser when it stops before any loosening change', async () => {
+    expect(describeStoppedRestore({ applied: 1, total: 2, looseningApplied: 0, looseningTotal: 1 })).toMatch(/before any change that loosens access, so settings are no looser/);
+  });
 });
 
 describe('restore against concurrent writers', () => {
@@ -480,12 +677,45 @@ describe('restore against concurrent writers', () => {
 
   it('lets a dead restore\'s lease expire, and the next restore take it over', async () => {
     const target = await snapshotThenChange();
+    setLeaseHeartbeatMsForTests(null);
     await acquireRestoreLock('crashed-restore');
+    setLeaseHeartbeatMsForTests();
     setNow(T0 + 5 * MIN + RESTORE_LOCK_TTL_MS + 1);
     await applyRestore(target.snapshot, { name: null, actor: ACTOR, store, acknowledgeLoosening: true });
     expect(canonicalJson(await settings())).toBe(canonicalJson(target.snapshot.tables));
     // The lease is released after the restore.
     await expect(setReadOnlyServices(TENANT, ['mail'])).resolves.toBeUndefined();
+  });
+
+  it('keeps going past its lease length by renewing before every write', async () => {
+    const target = await snapshotThenChange();
+    memoryTables.beforeWrite = (table) => {
+      // Each restore write lands a whole lease length later.
+      if (table === 'GlobalDenyList' || table === 'EmailOutputModePolicy') setNow(Date.now() + RESTORE_LOCK_TTL_MS + 1);
+    };
+    await applyRestore(target.snapshot, { name: null, actor: ACTOR, store, acknowledgeLoosening: true });
+    memoryTables.beforeWrite = null;
+    expect(canonicalJson(await settings())).toBe(canonicalJson(target.snapshot.tables));
+  });
+
+  it('stops before its next write once its lease has been taken over', async () => {
+    const target = await snapshotThenChange();
+    let fired = false;
+    memoryTables.beforeWrite = (table) => {
+      if (table !== 'GlobalDenyList' || fired) return;
+      fired = true;
+      memoryTables.table('settingsBackupState').set('state\u0000settingsLock', memoryTables.stamp({
+        partitionKey: 'state', rowKey: 'settingsLock', holder: 'another-replica', kind: 'write', actor: 'another replica',
+        expiresAt: new Date(Date.now() + WRITE_LOCK_TTL_MS).toISOString(),
+      }));
+    };
+    const err = await applyRestore(target.snapshot, { name: null, actor: ACTOR, store, acknowledgeLoosening: true }).catch((e: unknown) => e);
+    memoryTables.beforeWrite = null;
+    expect(err).toBeInstanceOf(SettingsLeaseLost);
+    // The tightening write landed; the loosening one after the lost lease did not.
+    expect(memoryTables.rows('GlobalDenyList')).toHaveLength(1);
+    expect(memoryTables.rows('EmailOutputModePolicy')[0].enforceDraft).toBe(true);
+    expect(restoreProgressOf(err)).toMatchObject({ applied: 1, looseningApplied: 0 });
   });
 
   it('stops rather than overwrite a newer write to a row it is restoring', async () => {

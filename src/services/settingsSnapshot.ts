@@ -191,18 +191,50 @@ export function instanceTenantId(): string {
   return process.env.AZURE_TENANT_ID?.trim() || 'unknown';
 }
 
+/** How many times a capture reads the settings again when they changed under it. */
+const CAPTURE_ATTEMPTS = 5;
+
+/** Every row's ETag, keyed and sorted, so two reads compare as one string. */
+function etagFingerprint(etags: Map<string, string>): string {
+  return canonicalJson([...etags.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
+
 /**
- * Capture the current settings. `takenAt` is read before the first table, so
- * any change whose write finished before it is in the snapshot; that is what
- * lets the status check compare a change's time against the latest snapshot.
+ * Capture the current settings as they stood at one instant, `takenAt`.
+ *
+ * The tables are separate and read one after another, so a single read is
+ * not a point in time: a write landing part way through could be in one
+ * table's rows and missing from another's. So the capture reads every table
+ * twice, collecting each row's ETag, and keeps the result only when both
+ * reads agree row for row and ETag for ETag. Every write gives a row a new
+ * ETag, even one that puts a value back, so agreement means no table changed
+ * between its two reads; `takenAt` is recorded between them, so each table
+ * held exactly these rows at that instant. A write that lands in between
+ * makes the reads differ, and the capture starts again, up to
+ * CAPTURE_ATTEMPTS times before it gives up and throws.
+ *
+ * This holds whether or not the caller holds the settings lease: the lease
+ * keeps the retries rare and ties a change snapshot to its change, and this
+ * keeps every snapshot a real state of the settings even when something
+ * writes without the lease (an edit made directly in storage, or a holder
+ * that lost its lease with a request in flight).
  */
 export async function captureSnapshot(
   reason: SnapshotReason,
   opts: { operation?: string; now?: () => Date } = {},
 ): Promise<SettingsSnapshot> {
-  const takenAt = (opts.now ?? (() => new Date()))().toISOString();
-  const tables = await readSettingsTables();
-  return buildSnapshot(tables, { takenAt, reason, operation: opts.operation, tenantId: instanceTenantId() });
+  const now = opts.now ?? (() => new Date());
+  for (let attempt = 0; attempt < CAPTURE_ATTEMPTS; attempt++) {
+    const firstEtags = new Map<string, string>();
+    const first = await readSettingsTables(firstEtags);
+    const takenAt = now().toISOString();
+    const secondEtags = new Map<string, string>();
+    const second = await readSettingsTables(secondEtags);
+    if (tablesDigest(first) === tablesDigest(second) && etagFingerprint(firstEtags) === etagFingerprint(secondEtags)) {
+      return buildSnapshot(second, { takenAt, reason, operation: opts.operation, tenantId: instanceTenantId() });
+    }
+  }
+  throw new Error(`Settings kept changing while the ${reason} snapshot read them (${CAPTURE_ATTEMPTS} attempts)`);
 }
 
 /**

@@ -78,6 +78,34 @@ refusal reaches the console as `409 Conflict` with a `Retry-After`, never as a
 server error. With backup not configured there is nothing to snapshot, and a
 write only checks that no restore holds the lease.
 
+Every other snapshot holds the same lease. A startup, periodic, catch-up or
+manual snapshot takes it before it reads the settings and lets it go once the
+snapshot is stored, so no write lands while it reads; a write that arrives
+waits, and gets its own change snapshot after. The console's **Snapshot now**
+answers `409` while a restore runs, and a background check skips that turn.
+
+A holder keeps the lease by renewing it: a heartbeat every third of the lease's
+length, and again just before each step that is only right if the lease was
+held throughout (storing a snapshot, each write of a restore). Each renewal is
+conditional on the ETag of the holder's own last write to the lease row, and
+taking over an expired lease rewrites that row, so a renewal that succeeds
+proves nobody else held the lease in between. A holder that stalled past its
+lease and was taken over finds out at that renewal and stops: a capture stores
+nothing, a write's snapshot is left to the `catch-up` its change marker
+triggers (with the alert), and a restore stops before its next write.
+
+Table Storage cannot make a write to a settings row conditional on the lease
+row, so a request already in flight when its holder loses the lease still
+lands. A snapshot does not depend on the lease for being right, though. The
+tables are read one after another, so a capture reads all of them twice,
+collecting every row's ETag, and keeps the result only when the two reads
+agree row for row and ETag for ETag. Every write gives a row a new ETag, even
+one that puts a value back, so agreement means nothing changed in between,
+and `takenAt` is recorded between the two reads: the snapshot is exactly the
+settings at that instant. When the reads differ the capture starts again, and
+after five tries it fails (and alerts, if it was covering a change) rather than
+store a snapshot of settings that were changing under it.
+
 ## Where they are kept
 
 A storage account of its own (`infra/settings-backup.bicep`), container
@@ -195,7 +223,13 @@ refused unless `--force-tenant` is given.
   `policy.settings.restore`, naming the snapshot and the pre-restore snapshot.
 - **Tightens before it loosens.** Changes that do not loosen access are written
   first, one row at a time, each an idempotent upsert or delete. A restore cut
-  short is never looser than where it started.
+  short before its first loosening change is no looser than where it started.
+  One cut short after that has applied some of the loosening changes that were
+  acknowledged and not the rest, so it **can be looser than where it
+  started**. The console, the restore command and the audit row say which
+  case it is: how many changes landed, and how many of the acknowledged
+  loosening changes among them. Run the restore again to finish it, or
+  restore the `pre-restore` snapshot to undo it.
 - **Is safe to run again.** A second run recomputes the difference and writes
   what is left. A restore that already finished changes nothing.
 - **Never brings back a revoked agent key or a signed-out session**, because
@@ -210,8 +244,10 @@ refused unless `--force-tenant` is given.
   for a write already holding the lease to finish first. While the restore
   holds it, every settings write, on every replica, is refused with "A
   settings restore is in progress" (`409` on the HTTP routes), and a second
-  restore is refused too. A lease left by a restore that died expires after
-  ten minutes; a restore stops itself before its own lease can expire.
+  restore is refused too. The restore renews the lease as it runs and
+  confirms it still holds it before every write, so a long restore keeps it
+  and one that lost it stops. A lease left by a restore that died expires
+  after two minutes.
 - **Restores the settings integrity rows with everything else.** The
   sentinel and default rows the settings integrity check keeps
   (`src/services/settingsIntegrity.ts`) are ordinary rows in these tables, so a
@@ -230,9 +266,9 @@ refused unless `--force-tenant` is given.
   or the settings integrity check writing a missing row) can still land
   during the restore; either check catches it, and the restore stops with
   "changed while the restore was running" instead of overwriting the newer
-  change or finishing as a mix of the two. It stops no looser than where it
-  started, snapshots what it did write, and the console asks for a new
-  preview.
+  change or finishing as a mix of the two. It snapshots what it did write,
+  says whether any loosening change had landed (see **Tightens before it
+  loosens**), and the console asks for a new preview.
 
 ## Turning it on for an existing install
 

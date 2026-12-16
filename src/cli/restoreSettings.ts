@@ -7,7 +7,8 @@ import type { SettingsSnapshot } from '../services/settingsSnapshot.js';
 import { configuredSnapshotStore, DirectorySnapshotStore, listSnapshotRefs } from '../services/settingsSnapshotStore.js';
 import type { SnapshotStore } from '../services/settingsSnapshotStore.js';
 import { flushSettingsBackup } from '../services/settingsBackup.js';
-import { applyRestore, findSnapshotAt, loadSnapshot, planRestore, RestoreInterrupted, RestoreRefused } from '../services/settingsRestore.js';
+import { applyRestore, describeStoppedRestore, findSnapshotAt, loadSnapshot, planRestore, restoreProgressOf, RestoreInterrupted, RestoreRefused } from '../services/settingsRestore.js';
+import { SettingsLeaseLost } from '../services/settingsWriteLock.js';
 import type { RestorePlan } from '../services/settingsRestore.js';
 
 /**
@@ -182,12 +183,12 @@ export async function runRestoreCommand(
     if (err instanceof RestoreRefused) {
       log(`restoreSettings: refused: ${message}`);
       if (/loosen/.test(message)) log('Read the LOOSENS lines above and add --allow-loosening if they are intended.');
-    } else if (err instanceof RestoreInterrupted) {
+    } else if (err instanceof RestoreInterrupted || err instanceof SettingsLeaseLost) {
       log(`restoreSettings: interrupted: ${message}`);
-      log('Settings changed while the restore ran. It stopped part way, no looser than before it started. Preview again, without --yes, before restoring.');
+      log(`${describeStoppedRestore(restoreProgressOf(err))} Settings changed while the restore ran. Preview again, without --yes, before restoring.`);
     } else {
       log(`restoreSettings: failed: ${message}`);
-      log('A restore stopped part way is safe as it stands. Run the same command again to finish it.');
+      log(`${describeStoppedRestore(restoreProgressOf(err))} Run the same command again to finish it, or restore the pre-restore snapshot to undo it.`);
     }
     return 1;
   } finally {

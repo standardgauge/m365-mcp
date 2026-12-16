@@ -20,6 +20,8 @@ class MemoryTables {
   readonly tables = new Map<string, Map<string, Entity>>();
   /** Called before every write; throw from it to inject a failure. */
   beforeWrite: ((table: string, op: string, entity: { partitionKey: string; rowKey: string }) => void) | null = null;
+  /** Awaited before every list of a table; use it to land a write in the middle of a multi-table read. */
+  beforeList: ((table: string) => void | Promise<void>) | null = null;
   private clock = 0;
 
   /**
@@ -122,6 +124,7 @@ class FakeTableClient {
     const name = this.name;
     return {
       [Symbol.asyncIterator]: async function* () {
+        await memoryTables.beforeList?.(name);
         const rows = [...memoryTables.table(name).values()];
         for (const e of rows) if (matches(e, opts.queryOptions?.filter)) yield structuredClone(e);
       },
