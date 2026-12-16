@@ -143,7 +143,7 @@ beforeEach(() => {
 // ── Schema ────────────────────────────────────────────────────────────────────
 
 describe('schema', () => {
-  const SEARCH_PROPS = ['q', 'participant', 'from', 'to', 'since', 'folderId', 'mailboxId', 'maxResults'];
+  const SEARCH_PROPS = ['q', 'match', 'participant', 'from', 'to', 'since', 'folderId', 'mailboxId', 'maxResults'];
   const LIST_PROPS = ['folderId', 'since', 'mailboxId', 'maxResults'];
 
   it('tools/list exposes both tools with the parameters and q optional', async () => {
@@ -155,6 +155,8 @@ describe('schema', () => {
     expect(search!.inputSchema.required).toEqual([]);
     expect(search!.description).toMatch(/relevance-ranked/);
     expect(search!.description).toMatch(/list_messages/);
+    expect(search!.description).toMatch(/match: "all"/);
+    expect(search!.inputSchema.properties.match.enum).toEqual(['phrase', 'all', 'any']);
     expect(Object.keys(list!.inputSchema.properties).sort()).toEqual([...LIST_PROPS].sort());
   });
 
@@ -227,6 +229,30 @@ describe('search_mail', () => {
     expect(graph.top).toBe(5);
     expect(parsed).toMatchObject({ count: 1, limit: 5, truncated: true, strategy: 'kql-search', ordering: 'relevance' });
     expect(parsed.notes[0]).toMatch(/relevance-ranked/);
+  });
+
+  it('match: all sends one quoted word per term and the response says which mode ran', async () => {
+    respond = () => ({ value: [msg('m1')] });
+    const { parsed, isError } = toolResult(await callTool('search_mail', { q: 'review budget', match: 'all' }));
+    expect(isError).toBe(false);
+    const graph = calls.find((c) => c.path === '/me/messages')!;
+    expect(decodeURIComponent(graph.search!)).toBe('"(\\"budget\\" AND \\"review\\")"');
+    expect(parsed).toMatchObject({ count: 1, strategy: 'kql-search', match: 'all' });
+  });
+
+  it('without match the query is the phrase it was before, reported as phrase', async () => {
+    respond = () => ({ value: [] });
+    const { parsed } = toolResult(await callTool('search_mail', { q: 'review budget' }));
+    const graph = calls.find((c) => c.path === '/me/messages')!;
+    expect(decodeURIComponent(graph.search!)).toBe('"\\"review budget\\""');
+    expect(parsed.match).toBe('phrase');
+  });
+
+  it('an unknown match mode is an error before any Graph call', async () => {
+    const r = toolResult(await callTool('search_mail', { q: 'x', match: 'fuzzy' }));
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(/match must be one of phrase, all, any/);
+    expect(calls.filter((c) => c.path.includes('/messages'))).toHaveLength(0);
   });
 
   it('a scan that stops early reports truncated:true and scanComplete:false', async () => {

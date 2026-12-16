@@ -240,6 +240,21 @@ describe('searchMail', () => {
     expect(mockGraphGet).not.toHaveBeenCalled();
   });
 
+  it('passes match through and reports the mode in the response', async () => {
+    mockGraphGet.mockResolvedValueOnce({ value: [] });
+    const res = await wrappedHandler(makeRequest({ q: 'amazon invoice', match: 'all', folderId: FOLDER_ID }), fakeContext);
+    expect(res.status).toBe(200);
+    expect(lastGraphCall.filterExpr).toContain(") and (");
+    expect((res.jsonBody as { match: string }).match).toBe('all');
+  });
+
+  it('returns 400 for an unknown match mode without touching Graph', async () => {
+    const res = await wrappedHandler(makeRequest({ q: 'amazon', match: 'fuzzy' }), fakeContext);
+    expect(res.status).toBe(400);
+    expect((res.jsonBody as { error: string }).error).toMatch(/match must be one of/);
+    expect(mockGraphGet).not.toHaveBeenCalled();
+  });
+
   it('returns 400 for a malformed since without touching Graph', async () => {
     const res = await wrappedHandler(makeRequest({ q: 'amazon', since: 'yesterday' }), fakeContext);
     expect(res.status).toBe(400);

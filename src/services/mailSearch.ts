@@ -61,9 +61,22 @@ export interface GraphMessage {
   parentFolderId?: string;
 }
 
+/**
+ * How the words in `q` combine. `phrase` (the default) matches `q` as one exact
+ * phrase, so word order and adjacency decide the result. `all` matches messages
+ * containing every word in any order; `any` matches messages containing at least
+ * one of them. Each word is quoted on its own, so no word can become a KQL operator.
+ */
+export type TextMatch = 'phrase' | 'all' | 'any';
+export const TEXT_MATCH_MODES: readonly TextMatch[] = ['phrase', 'all', 'any'];
+/** Most words an `all` / `any` query may carry; bounds the KQL and the OData `$filter`. */
+export const MAX_MATCH_TERMS = 10;
+
 export interface MailSearchCriteria {
-  /** Free text. Phrase-searched; widened to participants when address-shaped. */
+  /** Free text. Matched per `match`; widened to participants when address-shaped. */
   q?: string;
+  /** How the words in `q` combine. Default `phrase`, the behaviour before the option existed. */
+  match?: string;
   /** Matches the sender or any To / Cc / Bcc recipient. */
   participant?: string;
   /** Matches the sender. */
@@ -82,6 +95,8 @@ export interface MailQueryOutcome {
   ordering: 'relevance' | 'newest-first';
   /** Message fields the query could have matched against. */
   searchedFields: string[];
+  /** How the words in `q` were combined. Absent when the call had no `q`. */
+  match?: TextMatch;
   /** Scan only: messages examined. */
   scanned?: number;
   /** Scan only: receivedDateTime of the oldest message examined. */
@@ -166,9 +181,38 @@ function clean(v: string | undefined): string | undefined {
   return t ? t : undefined;
 }
 
+/** Validate `match`; an absent or empty value is `phrase`. */
+export function parseMatch(v: string | undefined): TextMatch {
+  const t = v?.trim().toLowerCase();
+  if (!t) return 'phrase';
+  const mode = TEXT_MATCH_MODES.find((m) => m === t);
+  if (!mode) throw new ToolCallError(`match must be one of ${TEXT_MATCH_MODES.join(', ')}, got "${v}"`);
+  return mode;
+}
+
+/**
+ * The distinct words of `q` for an `all` / `any` match, sanitised the same way as
+ * a phrase, compared case-insensitively and sorted. Sorting makes the query a
+ * function of the set of words, so reversing them sends the same KQL.
+ */
+export function matchTerms(q: string): string[] {
+  const seen = new Map<string, string>();
+  for (const w of sanitizeKqlPhrase(q).split(/\s+/)) {
+    if (w && !seen.has(w.toLowerCase())) seen.set(w.toLowerCase(), w);
+  }
+  return [...seen.keys()].sort().map((k) => seen.get(k)!);
+}
+
 /** Normalised criteria plus the derived address-widening flag. */
 interface Plan {
   text?: string;
+  match: TextMatch;
+  /**
+   * What `text` is matched as: `[text]` for a phrase, the distinct words for
+   * `all` / `any`. One needle is matched exactly like a phrase, so a word
+   * repeated in `q` still matches mail that holds it once.
+   */
+  needles: string[];
   widenText: boolean;
   participant?: string;
   from?: string;
@@ -193,16 +237,27 @@ export function assertNoKqlProperties(q: string): void {
         : 'put only the words to match in `q`';
   throw new ToolCallError(
     `q contains KQL property syntax ("${m[0].replace(/^[\s(]+/, '')}"), which search_mail does not interpret: ` +
-    `q is matched as a literal phrase. ${hint[0].toUpperCase()}${hint.slice(1)}.`,
+    `q is matched as literal text. ${hint[0].toUpperCase()}${hint.slice(1)}.`,
   );
 }
 
 function plan(c: MailSearchCriteria): Plan {
   const text = clean(c.q);
   if (text) assertNoKqlProperties(text);
+  const match = parseMatch(c.match);
+  const terms = text && match !== 'phrase' ? matchTerms(text) : [];
+  if (text && match !== 'phrase') {
+    if (terms.length === 0) throw new ToolCallError('q has no words to match once quotes and backslashes are removed.');
+    if (terms.length > MAX_MATCH_TERMS) {
+      throw new ToolCallError(`match "${match}" takes at most ${MAX_MATCH_TERMS} words in q, got ${terms.length}.`);
+    }
+  }
+  const needles = !text ? [] : match === 'phrase' ? [text] : terms;
   const p: Plan = {
     text,
-    widenText: Boolean(text && isAddressShaped(text)),
+    match,
+    needles,
+    widenText: needles.length === 1 && isAddressShaped(needles[0]),
     participant: clean(c.participant),
     from: clean(c.from),
     to: clean(c.to),
@@ -223,6 +278,11 @@ function hasAddressCriteria(p: Plan): boolean {
 
 const kqlValue = (v: string) => `"${sanitizeKqlPhrase(v).trim()}"`;
 
+/** True when `q` is matched word by word rather than as one phrase. */
+function byTerms(p: Plan): boolean {
+  return p.needles.length > 1;
+}
+
 /**
  * Build the KQL for a global `$search`. Every caller-supplied value goes inside a
  * double-quoted phrase with embedded quotes stripped (F9), so no
@@ -236,8 +296,13 @@ export function buildMailKql(c: MailSearchCriteria): string {
 function kqlFromPlan(p: Plan): string {
   const parts: string[] = [];
   if (p.text) {
-    const phrase = kqlValue(p.text);
-    parts.push(p.widenText ? `(${phrase} OR participants:${phrase})` : phrase);
+    if (byTerms(p)) {
+      // Each word is its own quoted phrase, so only the AND / OR between them is KQL.
+      parts.push(`(${p.needles.map(kqlValue).join(p.match === 'all' ? ' AND ' : ' OR ')})`);
+    } else {
+      const phrase = kqlValue(p.needles[0]);
+      parts.push(p.widenText ? `(${phrase} OR participants:${phrase})` : phrase);
+    }
   }
   if (p.participant) parts.push(`participants:${kqlValue(p.participant)}`);
   if (p.from) parts.push(`from:${kqlValue(p.from)}`);
@@ -276,11 +341,14 @@ function matchesPlan(m: GraphMessage, p: Plan): boolean {
   if (p.from && !matchFrom(p.from.toLowerCase())) return false;
   if (p.to && !matchTo(p.to.toLowerCase())) return false;
   if (p.text) {
-    const n = p.text.toLowerCase();
-    const inText = (m.subject ?? '').toLowerCase().includes(n) || (m.bodyPreview ?? '').toLowerCase().includes(n);
     // In a scan every address field is in hand, so text matches them too. That is
     // a strict superset of the legacy subject/sender $filter it replaces.
-    if (!inText && !matchAny(n)) return false;
+    const hit = (needle: string) => {
+      const n = needle.toLowerCase();
+      return (m.subject ?? '').toLowerCase().includes(n) || (m.bodyPreview ?? '').toLowerCase().includes(n) || matchAny(n);
+    };
+    const ok = p.match === 'any' ? p.needles.some(hit) : p.needles.every(hit);
+    if (!ok) return false;
   }
   return true;
 }
@@ -368,9 +436,19 @@ export interface SearchMailOptions extends MailSearchCriteria {
  *     over the whole folder ( — never `$search` inside a folder).
  *   - Folder-scoped with any address criterion, an address-shaped `q`, or `since`:
  *     a newest-first scan with client-side matching over sender and all recipients.
+ *
+ * `match` applies on every route: KQL joins the quoted words with AND / OR, the
+ * `$filter` joins one subject/sender clause per word, and the scan tests each word.
+ * A folder `$filter` Graph refuses for `all` / `any` falls back to the scan.
  */
 export async function searchMail(graph: GraphLike, opts: SearchMailOptions): Promise<MailQueryOutcome> {
   const p = plan(opts);
+  const outcome = await routeSearch(graph, opts, p);
+  if (p.text) outcome.match = p.match;
+  return outcome;
+}
+
+async function routeSearch(graph: GraphLike, opts: SearchMailOptions, p: Plan): Promise<MailQueryOutcome> {
   const apiPath = opts.folderId ? `${opts.base}/mailFolders/${opts.folderId}/messages` : `${opts.base}/messages`;
   const want = opts.maxResults;
 
@@ -390,14 +468,18 @@ export async function searchMail(graph: GraphLike, opts: SearchMailOptions): Pro
   };
 
   const runTextFilter = async (): Promise<MailQueryOutcome> => {
-    const escaped = p.text!.replace(/'/g, "''"); // OData single-quote escape
+    const clause = (v: string) => {
+      const escaped = v.replace(/'/g, "''"); // OData single-quote escape
+      return `contains(subject,'${escaped}') or ` +
+        `contains(from/emailAddress/address,'${escaped}') or ` +
+        `contains(from/emailAddress/name,'${escaped}')`;
+    };
+    const filter = byTerms(p)
+      ? p.needles.map((t) => `(${clause(t)})`).join(p.match === 'all' ? ' and ' : ' or ')
+      : clause(p.needles[0]);
     const res = await graph
       .api(apiPath)
-      .filter(
-        `contains(subject,'${escaped}') or ` +
-        `contains(from/emailAddress/address,'${escaped}') or ` +
-        `contains(from/emailAddress/name,'${escaped}')`,
-      )
+      .filter(filter)
       .select(MESSAGE_SELECT_FIELDS)
       .top(want)
       .get() as { value?: GraphMessage[]; '@odata.nextLink'?: string };
@@ -421,6 +503,15 @@ export async function searchMail(graph: GraphLike, opts: SearchMailOptions): Pro
       try {
         return await runTextFilter();
       } catch (err) {
+        // A per-word $filter is longer than the phrase one. If Graph refuses it,
+        // the scan matches the same words client-side and says how far it looked.
+        if (byTerms(p)) {
+          try {
+            return await runScan([`$filter failed (${errMsg(err)}); fell back to a scan.`]);
+          } catch (scanErr) {
+            throw new Error(`Mail search failed. $filter error: ${errMsg(err)}. fallback error: ${errMsg(scanErr)}`);
+          }
+        }
         throw new Error(`Mail search failed. $filter error: ${errMsg(err)}`);
       }
     }
@@ -529,7 +620,7 @@ async function runKqlSearch(graph: GraphLike, apiPath: string, p: Plan, want: nu
       'below them may be missing. Scope with folderId to run an exact newest-first scan of the window.',
     );
   }
-  if (p.widenText && p.text && isBareDomain(p.text)) {
+  if (p.widenText && isBareDomain(p.needles[0])) {
     notes.push(
       'Exchange KQL does not reliably match a bare domain in participants:, so mail where the domain ' +
       'appears only in an address may be missing. Pass it as participant, or scope with folderId, for an exact match.',
@@ -618,6 +709,7 @@ export function outcomeMeta(o: MailQueryOutcome): Record<string, unknown> {
     strategy: o.strategy,
     ordering: o.ordering,
     searchedFields: o.searchedFields,
+    ...(o.match ? { match: o.match } : {}),
     ...(o.scanned !== undefined ? { scanned: o.scanned, scanHorizon: o.scanHorizon, scanComplete: o.scanComplete } : {}),
     ...(o.notes.length ? { notes: o.notes } : {}),
   };
