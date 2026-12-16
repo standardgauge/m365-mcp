@@ -207,8 +207,12 @@ export function matchTerms(q: string): string[] {
 interface Plan {
   text?: string;
   match: TextMatch;
-  /** `all` / `any` only: the words of `text`. */
-  terms: string[];
+  /**
+   * What `text` is matched as: `[text]` for a phrase, the distinct words for
+   * `all` / `any`. One needle is matched exactly like a phrase, so a word
+   * repeated in `q` still matches mail that holds it once.
+   */
+  needles: string[];
   widenText: boolean;
   participant?: string;
   from?: string;
@@ -248,11 +252,12 @@ function plan(c: MailSearchCriteria): Plan {
       throw new ToolCallError(`match "${match}" takes at most ${MAX_MATCH_TERMS} words in q, got ${terms.length}.`);
     }
   }
+  const needles = !text ? [] : match === 'phrase' ? [text] : terms;
   const p: Plan = {
     text,
     match,
-    terms,
-    widenText: Boolean(text && isAddressShaped(text)),
+    needles,
+    widenText: needles.length === 1 && isAddressShaped(needles[0]),
     participant: clean(c.participant),
     from: clean(c.from),
     to: clean(c.to),
@@ -275,7 +280,7 @@ const kqlValue = (v: string) => `"${sanitizeKqlPhrase(v).trim()}"`;
 
 /** True when `q` is matched word by word rather than as one phrase. */
 function byTerms(p: Plan): boolean {
-  return p.match !== 'phrase' && p.terms.length > 1;
+  return p.needles.length > 1;
 }
 
 /**
@@ -293,9 +298,9 @@ function kqlFromPlan(p: Plan): string {
   if (p.text) {
     if (byTerms(p)) {
       // Each word is its own quoted phrase, so only the AND / OR between them is KQL.
-      parts.push(`(${p.terms.map(kqlValue).join(p.match === 'all' ? ' AND ' : ' OR ')})`);
+      parts.push(`(${p.needles.map(kqlValue).join(p.match === 'all' ? ' AND ' : ' OR ')})`);
     } else {
-      const phrase = kqlValue(p.text);
+      const phrase = kqlValue(p.needles[0]);
       parts.push(p.widenText ? `(${phrase} OR participants:${phrase})` : phrase);
     }
   }
@@ -342,7 +347,7 @@ function matchesPlan(m: GraphMessage, p: Plan): boolean {
       const n = needle.toLowerCase();
       return (m.subject ?? '').toLowerCase().includes(n) || (m.bodyPreview ?? '').toLowerCase().includes(n) || matchAny(n);
     };
-    const ok = !byTerms(p) ? hit(p.text) : p.match === 'all' ? p.terms.every(hit) : p.terms.some(hit);
+    const ok = p.match === 'any' ? p.needles.some(hit) : p.needles.every(hit);
     if (!ok) return false;
   }
   return true;
@@ -470,8 +475,8 @@ async function routeSearch(graph: GraphLike, opts: SearchMailOptions, p: Plan): 
         `contains(from/emailAddress/name,'${escaped}')`;
     };
     const filter = byTerms(p)
-      ? p.terms.map((t) => `(${clause(t)})`).join(p.match === 'all' ? ' and ' : ' or ')
-      : clause(p.text!);
+      ? p.needles.map((t) => `(${clause(t)})`).join(p.match === 'all' ? ' and ' : ' or ')
+      : clause(p.needles[0]);
     const res = await graph
       .api(apiPath)
       .filter(filter)
@@ -615,7 +620,7 @@ async function runKqlSearch(graph: GraphLike, apiPath: string, p: Plan, want: nu
       'below them may be missing. Scope with folderId to run an exact newest-first scan of the window.',
     );
   }
-  if (p.widenText && p.text && isBareDomain(p.text)) {
+  if (p.widenText && isBareDomain(p.needles[0])) {
     notes.push(
       'Exchange KQL does not reliably match a bare domain in participants:, so mail where the domain ' +
       'appears only in an address may be missing. Pass it as participant, or scope with folderId, for an exact match.',

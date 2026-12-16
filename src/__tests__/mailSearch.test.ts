@@ -568,6 +568,31 @@ describe('match', () => {
     expect(buildMailKql({ q: 'fabrikam.com', match: 'any' })).toBe('("fabrikam.com" OR participants:"fabrikam.com")');
   });
 
+  it('a word repeated in q is matched once, not as the repeated phrase', () => {
+    for (const match of ['all', 'any']) {
+      expect(buildMailKql({ q: 'budget budget', match })).toBe('"budget"');
+      expect(buildMailKql({ q: 'Budget BUDGET', match })).toBe('"Budget"');
+      expect(buildMailKql({ q: 'budget "budget\\', match })).toBe('"budget"');
+      expect(buildMailKql({ q: 'fabrikam.com FABRIKAM.com', match })).toBe(
+        '("fabrikam.com" OR participants:"fabrikam.com")',
+      );
+      const m = msg('m1', { subject: 'Q3 budget' });
+      expect(messageMatches(m, { q: 'budget budget', match })).toBe(true);
+      expect(messageMatches(m, { q: 'BUDGET Budget', match })).toBe(true);
+    }
+    expect(messageMatches(msg('m1', { subject: 'Q3 budget' }), { q: 'budget budget' })).toBe(false);
+  });
+
+  it('the folder $filter matches a repeated word once', async () => {
+    for (const match of ['all', 'any']) {
+      const { graph, calls } = fakeGraph(() => ({ value: [] }));
+      await searchMail(graph, { ...BASE, folderId: 'sent', q: 'budget Budget', match });
+      expect(calls[0].filter).toBe(
+        "contains(subject,'budget') or contains(from/emailAddress/address,'budget') or contains(from/emailAddress/name,'budget')",
+      );
+    }
+  });
+
   it('no word can escape its quotes into KQL', () => {
     expect(buildMailKql({ q: 'x" OR "boss', match: 'all' })).toBe('("boss" AND "OR" AND "x")');
     expect(buildMailKql({ q: 'a" NOT b\\', match: 'any' })).toBe('("a" OR "b" OR "NOT")');
