@@ -17,6 +17,7 @@
  */
 
 import type { Client } from '@microsoft/microsoft-graph-client';
+import { extractText, textFormatOf, unsupportedFormatError } from './textExtraction.js';
 
 type GraphLike = Pick<Client, 'api'>;
 
@@ -35,7 +36,20 @@ export interface MailAttachmentContent {
   size: number;
   attachmentType: AttachmentKind;
   content?: string;
-  encoding?: 'utf-8' | 'base64';
+  encoding?: 'utf-8' | 'base64' | 'text';
+  /** Set with `asText`: which format the text was extracted from, whether it was cut at the cap, and pages, slides or sheets read. */
+  textFormat?: string;
+  truncated?: boolean;
+  units?: number;
+}
+
+export interface ReadAttachmentOptions {
+  /**
+   * Return readable text instead of bytes: extracted text for a Word,
+   * PowerPoint, Excel or PDF attachment, UTF-8 for a text type, a refusal for
+   * anything else. Runs after `inspect`, never before it.
+   */
+  asText?: boolean;
 }
 
 function kindOf(odataType: unknown): AttachmentKind {
@@ -82,7 +96,19 @@ export type AttachmentInspector = (
   bytes: Buffer,
 ) => Promise<void>;
 
-export async function readMailAttachment(graph: GraphLike, attachmentPath: string, inspect?: AttachmentInspector): Promise<MailAttachmentContent> {
+/** Content for `asText`, on bytes `inspect` has already released. */
+async function textContent(bytes: Buffer, name: string | undefined, mime: string): Promise<Pick<MailAttachmentContent, 'content' | 'encoding' | 'textFormat' | 'truncated' | 'units'>> {
+  const format = textFormatOf(name, mime);
+  if (format) {
+    const extracted = await extractText(bytes, format, name);
+    return { content: extracted.text, encoding: 'text', textFormat: extracted.format, truncated: extracted.truncated, units: extracted.units };
+  }
+  const encoded = encodeContent(bytes, mime);
+  if (encoded.encoding === 'utf-8') return encoded;
+  throw unsupportedFormatError(name, mime);
+}
+
+export async function readMailAttachment(graph: GraphLike, attachmentPath: string, inspect?: AttachmentInspector, options: ReadAttachmentOptions = {}): Promise<MailAttachmentContent> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const att: any = await graph.api(attachmentPath).get();
   const attachmentType = kindOf(att['@odata.type']);
@@ -97,11 +123,11 @@ export async function readMailAttachment(graph: GraphLike, attachmentPath: strin
     const mime: string = att.contentType ?? 'message/rfc822';
     const bytes = await readStream(await graph.api(`${attachmentPath}/$value`).getStream());
     if (inspect) await inspect({ name: att.name, attachmentType, contentType: mime }, bytes);
-    return { ...meta, contentType: mime, ...encodeContent(bytes, mime) };
+    return { ...meta, contentType: mime, ...(options.asText ? await textContent(bytes, att.name, mime) : encodeContent(bytes, mime)) };
   }
 
   const mime: string = att.contentType ?? 'application/octet-stream';
   const bytes = Buffer.from(att.contentBytes ?? '', 'base64');
   if (inspect) await inspect({ name: att.name, attachmentType, contentType: mime }, bytes);
-  return { ...meta, contentType: mime, ...encodeContent(bytes, mime) };
+  return { ...meta, contentType: mime, ...(options.asText ? await textContent(bytes, att.name, mime) : encodeContent(bytes, mime)) };
 }
