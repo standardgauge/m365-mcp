@@ -189,7 +189,10 @@ are written back exactly, rows it lacks are deleted. Nothing else is touched.
    **Preview**. The server finds the newest snapshot at or before that time
    and lists every change a restore would make.
 3. Read the changes marked **Loosens access**. These give someone access, or a
-   freedom, they do not have now: a deny entry removed, a service enabled or
+   freedom, they do not have now: a deny entry removed or its denied path
+   rewritten (the server enforces the entry's path, so a restore that puts a
+   different path back on the same entry stops denying the current one), a
+   service enabled or
    made writable, a site allowed, draft mode or mail indexing lifted, an
    outbound channel relaxed, agent keys allowed again or widened. A setting the
    build does not recognise is marked too, and so is any change that replaces
