@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'crypto';
 import { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
 import { noteSettingsChanged } from './settingsBackup.js';
+import { assertSettingsWritable } from './settingsWriteLock.js';
 import { hashSessionToken } from './credentialCrypto.js';
 import { ALL_SERVICE_KEYS, getAllowedSites } from './serviceSettings.js';
 
@@ -315,6 +316,7 @@ export async function getTenantAgentKeyPolicy(tenantId: string): Promise<TenantA
 }
 
 export async function setTenantAgentKeyPolicy(tenantId: string, policy: TenantAgentKeyPolicy): Promise<void> {
+  await assertSettingsWritable();
   const client = settingsClient();
   await ensureTable(client);
   const entity: TableEntity = {
@@ -323,7 +325,7 @@ export async function setTenantAgentKeyPolicy(tenantId: string, policy: TenantAg
     policy: JSON.stringify(normalizeTenantAgentKeyPolicy(policy)),
   };
   await client.upsertEntity(entity, 'Replace');
-  noteSettingsChanged('serviceSettings.agentKeyPolicy');
+  await noteSettingsChanged('serviceSettings.agentKeyPolicy');
 }
 
 // ── Key rows ─────────────────────────────────────────────────────────────────

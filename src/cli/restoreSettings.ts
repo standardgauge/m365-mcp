@@ -7,7 +7,7 @@ import type { SettingsSnapshot } from '../services/settingsSnapshot.js';
 import { configuredSnapshotStore, DirectorySnapshotStore, listSnapshotRefs } from '../services/settingsSnapshotStore.js';
 import type { SnapshotStore } from '../services/settingsSnapshotStore.js';
 import { flushSettingsBackup } from '../services/settingsBackup.js';
-import { applyRestore, findSnapshotAt, loadSnapshot, planRestore, RestoreRefused } from '../services/settingsRestore.js';
+import { applyRestore, findSnapshotAt, loadSnapshot, planRestore, RestoreInterrupted, RestoreRefused } from '../services/settingsRestore.js';
 import type { RestorePlan } from '../services/settingsRestore.js';
 
 /**
@@ -182,6 +182,9 @@ export async function runRestoreCommand(
     if (err instanceof RestoreRefused) {
       log(`restoreSettings: refused: ${message}`);
       if (/loosen/.test(message)) log('Read the LOOSENS lines above and add --allow-loosening if they are intended.');
+    } else if (err instanceof RestoreInterrupted) {
+      log(`restoreSettings: interrupted: ${message}`);
+      log('Settings changed while the restore ran. It stopped part way, no looser than before it started. Preview again, without --yes, before restoring.');
     } else {
       log(`restoreSettings: failed: ${message}`);
       log('A restore stopped part way is safe as it stands. Run the same command again to finish it.');

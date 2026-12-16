@@ -61,6 +61,13 @@ function matches(entity: Entity, filter: string | undefined): boolean {
   });
 }
 
+// If-Match, as the service applies it: a stale ETag is 412 Precondition Failed.
+function checkEtag(existing: Entity, etag: string | undefined): void {
+  if (etag !== undefined && etag !== '*' && existing.etag !== etag) {
+    throw Object.assign(new Error('UpdateConditionNotSatisfied'), { statusCode: 412 });
+  }
+}
+
 class FakeTableClient {
   constructor(private readonly name: string) {}
 
@@ -94,17 +101,21 @@ class FakeTableClient {
     this.write('upsert', entity, rest as Entity);
   }
 
-  async updateEntity(entity: Entity, mode: 'Replace' | 'Merge' = 'Merge'): Promise<void> {
+  async updateEntity(entity: Entity, mode: 'Replace' | 'Merge' = 'Merge', opts: { etag?: string } = {}): Promise<void> {
     const existing = memoryTables.table(this.name).get(key(entity.partitionKey, entity.rowKey));
     if (!existing) throw notFound();
+    checkEtag(existing, opts.etag);
     const { etag: _e, timestamp: _t, ...rest } = { ...(mode === 'Merge' ? existing : {}), ...structuredClone(entity) } as Entity;
     this.write('update', entity, rest as Entity);
   }
 
-  async deleteEntity(pk: string, rk: string): Promise<void> {
+  async deleteEntity(pk: string, rk: string, opts: { etag?: string } = {}): Promise<void> {
     const t = memoryTables.table(this.name);
     memoryTables.beforeWrite?.(this.name, 'delete', { partitionKey: pk, rowKey: rk });
-    if (!t.delete(key(pk, rk))) throw notFound();
+    const existing = t.get(key(pk, rk));
+    if (!existing) throw notFound();
+    checkEtag(existing, opts.etag);
+    t.delete(key(pk, rk));
   }
 
   listEntities(opts: { queryOptions?: { filter?: string } } = {}): AsyncIterable<Entity> {

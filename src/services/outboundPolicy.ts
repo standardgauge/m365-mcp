@@ -45,6 +45,7 @@
 import type { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
 import { noteSettingsChanged } from './settingsBackup.js';
+import { assertSettingsWritable } from './settingsWriteLock.js';
 import type { Client } from '@microsoft/microsoft-graph-client';
 import { ToolCallError } from './toolCallError.js';
 
@@ -182,6 +183,7 @@ export async function setOutboundPolicy(
   modes: Partial<OutboundModes>,
   setBy: string,
 ): Promise<OutboundPolicy> {
+  await assertSettingsWritable();
   await ensureTable();
   const current = await readRow(tenantId, rowKeyFor(target));
   const policy: OutboundPolicy = {
@@ -193,7 +195,7 @@ export async function setOutboundPolicy(
   };
   const entity: TableEntity = { partitionKey: tenantId, rowKey: rowKeyFor(target), ...policy };
   await getTableClient().upsertEntity(entity, 'Replace');
-  noteSettingsChanged('OutboundPolicy');
+  await noteSettingsChanged('OutboundPolicy');
   return policy;
 }
 

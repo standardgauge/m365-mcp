@@ -1,6 +1,7 @@
 import { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
 import { noteSettingsChanged } from './settingsBackup.js';
+import { assertSettingsWritable } from './settingsWriteLock.js';
 
 const TABLE = 'serviceSettings';
 const ROW_KEY = 'enabledServices';
@@ -38,6 +39,7 @@ export async function getEnabledServices(tenantId: string): Promise<string[]> {
 }
 
 export async function setEnabledServices(tenantId: string, services: string[]): Promise<void> {
+  await assertSettingsWritable();
   await ensureTable();
   const client = getTableClient();
   const entity: TableEntity = {
@@ -46,7 +48,7 @@ export async function setEnabledServices(tenantId: string, services: string[]): 
     services: JSON.stringify(services),
   };
   await client.upsertEntity(entity, 'Replace');
-  noteSettingsChanged('serviceSettings.enabledServices');
+  await noteSettingsChanged('serviceSettings.enabledServices');
 }
 
 // ── Read-only services ─────────────────────────────────────────
@@ -71,6 +73,7 @@ export async function getReadOnlyServices(tenantId: string): Promise<string[]> {
 }
 
 export async function setReadOnlyServices(tenantId: string, services: string[]): Promise<void> {
+  await assertSettingsWritable();
   await ensureTable();
   const client = getTableClient();
   const entity: TableEntity = {
@@ -79,7 +82,7 @@ export async function setReadOnlyServices(tenantId: string, services: string[]):
     services: JSON.stringify(services),
   };
   await client.upsertEntity(entity, 'Replace');
-  noteSettingsChanged('serviceSettings.readOnlyServices');
+  await noteSettingsChanged('serviceSettings.readOnlyServices');
 }
 
 const ALLOWED_SITES_ROW_KEY = 'allowedSites';
@@ -98,6 +101,7 @@ export async function getAllowedSites(tenantId: string): Promise<Array<{ id: str
 }
 
 export async function setAllowedSites(tenantId: string, sites: Array<{ id: string; name: string }>): Promise<void> {
+  await assertSettingsWritable();
   await ensureTable();
   const client = getTableClient();
   const entity: TableEntity = {
@@ -106,5 +110,5 @@ export async function setAllowedSites(tenantId: string, sites: Array<{ id: strin
     sites: JSON.stringify(sites),
   };
   await client.upsertEntity(entity, 'Replace');
-  noteSettingsChanged('serviceSettings.allowedSites');
+  await noteSettingsChanged('serviceSettings.allowedSites');
 }

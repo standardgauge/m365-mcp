@@ -51,7 +51,8 @@ import {
   settingsBackupStatus,
   SNAPSHOT_INTERVAL_MS,
 } from '../services/settingsBackup.js';
-import { applyRestore, diffSettings, findSnapshotAt, planRestore, RestoreRefused } from '../services/settingsRestore.js';
+import { applyRestore, diffSettings, findSnapshotAt, planRestore, RestoreInterrupted, RestoreRefused } from '../services/settingsRestore.js';
+import { acquireRestoreLock, RESTORE_LOCK_TTL_MS, SettingsLocked } from '../services/settingsWriteLock.js';
 import type { RestoreActor } from '../services/settingsRestore.js';
 import { runRestoreCommand } from '../cli/restoreSettings.js';
 
@@ -257,7 +258,7 @@ describe('backup on change', () => {
     const put = jest.spyOn(store, 'put').mockRejectedValueOnce(new Error('storage down'));
 
     await expect(setEnabledServices(TENANT, ['mail', 'calendar'])).resolves.toBeUndefined();
-    await flushSettingsBackup();
+    // No flush: the marker and the alert are in place by the time the setter returns.
     expect(await getEnabledServices(TENANT)).toEqual(['mail', 'calendar']);
     expect(errors.mock.calls.some((c) => String(c[0]).includes(BACKUP_ALERT_MARKER))).toBe(true);
     await new Promise((r) => setImmediate(r));
@@ -272,13 +273,22 @@ describe('backup on change', () => {
     expect(status.lastSnapshot?.ageSeconds).toBe(0);
   });
 
-  it('coalesces a burst of changes and still captures the last one', async () => {
-    for (const s of [['mail'], ['mail', 'teams'], ['mail', 'teams', 'planner']]) void setEnabledServices(TENANT, s);
-    await new Promise((r) => setImmediate(r));
-    await flushSettingsBackup();
-    await flushSettingsBackup();
-    const latest = parseSnapshot(await store.get((await listSnapshotRefs(store))[0].name));
-    expect(latest.tables.serviceSettings.find((r) => r.rowKey === 'enabledServices')?.properties.services).toBe(JSON.stringify(['mail', 'teams', 'planner']));
+  it('writes a restore point for every change before the setter returns', async () => {
+    const values = [['mail'], ['mail', 'teams'], ['mail', 'teams', 'planner']];
+    for (const v of values) {
+      await setEnabledServices(TENANT, v);
+      // Nothing flushed: a replica recycled here has already lost nothing.
+      const latest = parseSnapshot(await store.get((await listSnapshotRefs(store))[0].name));
+      expect(latest.reason).toBe('change');
+      expect(latest.tables.serviceSettings.find((r) => r.rowKey === 'enabledServices')?.properties.services).toBe(JSON.stringify(v));
+    }
+    expect((await listSnapshotRefs(store)).filter((r) => r.reason === 'change')).toHaveLength(3);
+    expect((await settingsBackupStatus()).changeWithoutSnapshot).toBe(false);
+  });
+
+  it('gives each change in a concurrent burst its own snapshot', async () => {
+    await Promise.all([['mail'], ['mail', 'teams'], ['mail', 'teams', 'planner']].map((v) => setEnabledServices(TENANT, v)));
+    expect((await listSnapshotRefs(store)).filter((r) => r.reason === 'change')).toHaveLength(3);
   });
 });
 
@@ -392,6 +402,95 @@ describe('restore safety', () => {
   });
 });
 
+describe('restore against concurrent writers', () => {
+  async function snapshotThenChange() {
+    await addGlobalDenyEntry(TENANT, 'mail', 'Finance', 'admin');
+    await setEmailOutputModePolicy(TENANT, { scope: 'tenant' }, false, 'admin');
+    const target = (await findSnapshotAt(store, new Date()))!;
+    setNow(T0 + 5 * MIN);
+    await removeGlobalDenyEntry(TENANT, 'mail', 'Finance');
+    await setEmailOutputModePolicy(TENANT, { scope: 'tenant' }, true, 'admin');
+    return target;
+  }
+
+  /** What another replica's writer does: one row replaced, with a new ETag. */
+  function writeFromAnotherReplica(table: string, partitionKey: string, rowKey: string, properties: Record<string, unknown>): void {
+    memoryTables.table(table).set(`${partitionKey}\u0000${rowKey}`, memoryTables.stamp({ partitionKey, rowKey, ...properties }));
+  }
+
+  it('refuses settings writes on every replica, and a second restore, while the lease is held', async () => {
+    const target = await snapshotThenChange();
+    const lease = await acquireRestoreLock('other-admin@fabrikam.com');
+    await expect(setReadOnlyServices(TENANT, ['mail'])).rejects.toThrow(SettingsLocked);
+    await expect(addGlobalDenyEntry(TENANT, 'mail', 'HR', 'admin')).rejects.toThrow(SettingsLocked);
+    await expect(applyRestore(target.snapshot, { name: null, actor: ACTOR, store, acknowledgeLoosening: true }))
+      .rejects.toThrow(/restore is in progress by other-admin/);
+    await lease.release();
+    await expect(setReadOnlyServices(TENANT, ['mail'])).resolves.toBeUndefined();
+  });
+
+  it('lets a dead restore\'s lease expire, and the next restore take it over', async () => {
+    const target = await snapshotThenChange();
+    await acquireRestoreLock('crashed-restore');
+    setNow(T0 + 5 * MIN + RESTORE_LOCK_TTL_MS + 1);
+    await applyRestore(target.snapshot, { name: null, actor: ACTOR, store, acknowledgeLoosening: true });
+    expect(canonicalJson(await settings())).toBe(canonicalJson(target.snapshot.tables));
+    // The lease is released after the restore.
+    await expect(setReadOnlyServices(TENANT, ['mail'])).resolves.toBeUndefined();
+  });
+
+  it('stops rather than overwrite a newer write to a row it is restoring', async () => {
+    const target = await snapshotThenChange();
+    const plan = await planRestore(target.snapshot, null);
+    // A writer that passed its lease check just before the restore took the
+    // lease lands while the restore is writing its first, tightening, row.
+    let fired = false;
+    memoryTables.beforeWrite = (table) => {
+      if (table !== 'GlobalDenyList' || fired) return;
+      fired = true;
+      writeFromAnotherReplica('EmailOutputModePolicy', TENANT, '__tenant__', { enforceDraft: true, updatedBy: 'other-replica' });
+    };
+    await expect(applyRestore(target.snapshot, { name: null, actor: ACTOR, store, acknowledgeLoosening: true, expectedCurrentDigest: plan.currentDigest }))
+      .rejects.toThrow(RestoreInterrupted);
+    memoryTables.beforeWrite = null;
+    // The newer write survives; the restore's loosening change did not run over it.
+    const policy = memoryTables.rows('EmailOutputModePolicy')[0];
+    expect(policy.enforceDraft).toBe(true);
+    expect(policy.updatedBy).toBe('other-replica');
+    await new Promise((r) => setImmediate(r));
+    expect(memoryTables.rows('auditLog').some((r) => r.operation === 'policy.settings.restore' && r.result === 'denied' && String(r.reason).includes('changed while the restore was running'))).toBe(true);
+    // The lease is released, and what the restore did write has a snapshot.
+    await expect(setReadOnlyServices(TENANT, [])).resolves.toBeUndefined();
+    expect((await listSnapshotRefs(store)).some((r) => r.reason === 'change')).toBe(true);
+  });
+
+  it('reports a newer write to a row it did not touch instead of finishing as a silent mix', async () => {
+    const target = await snapshotThenChange();
+    let fired = false;
+    memoryTables.beforeWrite = (table) => {
+      if (table !== 'GlobalDenyList' || fired) return;
+      fired = true;
+      writeFromAnotherReplica('OutboundPolicy', TENANT, '__tenant__', { teamsMessages: 'block' });
+    };
+    await expect(applyRestore(target.snapshot, { name: null, actor: ACTOR, store, acknowledgeLoosening: true }))
+      .rejects.toThrow(/OutboundPolicy .* changed while the restore was running|1 setting\(s\) changed while the restore was running/);
+    memoryTables.beforeWrite = null;
+    expect(memoryTables.rows('OutboundPolicy')[0].teamsMessages).toBe('block');
+  });
+
+  it('refuses an unacknowledged restore that replaces an unreadable, fail-closed value', async () => {
+    await setAllowedSites(TENANT, []);
+    const target = (await findSnapshotAt(store, new Date()))!;
+    setNow(T0 + 5 * MIN);
+    writeFromAnotherReplica('serviceSettings', TENANT, 'allowedSites', { sites: '[{"id":' });
+    const plan = await planRestore(target.snapshot, null);
+    expect(plan.loosening).toBe(1);
+    await expect(applyRestore(target.snapshot, { name: null, actor: ACTOR, store, acknowledgeLoosening: false }))
+      .rejects.toThrow(/loosen access and were not acknowledged/);
+    expect(memoryTables.rows('serviceSettings')[0].sites).toBe('[{"id":');
+  });
+});
+
 describe('diffSettings', () => {
   const empty = (): SnapshotTables => Object.fromEntries(SNAPSHOT_TABLES.map((t) => [t, []])) as unknown as SnapshotTables;
   const row = (partitionKey: string, rowKey: string, properties: Record<string, string | boolean>) => ({ partitionKey, rowKey, properties });
@@ -408,6 +507,16 @@ describe('diffSettings', () => {
     ['loosens an outbound channel', 'OutboundPolicy', row(TENANT, '__tenant__', { teamsMessages: 'block' }), null, true],
     ['removes a key\'s deny entry', 'UserDenyList', row('key:abc:mail', 'x', { path: 'Payroll' }), null, true],
     ['an unknown setting', 'serviceSettings', null, row(TENANT, 'somethingNew', { value: 'x' }), true],
+    // A value the enforcing code cannot parse is enforced as restricted, so replacing it may loosen.
+    ['replaces unreadable allowed sites with none', 'serviceSettings', row(TENANT, 'allowedSites', { sites: 'not json' }), null, true],
+    ['replaces unreadable allowed sites with an empty list', 'serviceSettings', row(TENANT, 'allowedSites', { sites: '{"id":"a"}' }), row(TENANT, 'allowedSites', { sites: '[]' }), true],
+    ['replaces unreadable enabled services', 'serviceSettings', row(TENANT, 'enabledServices', { services: '["mail"' }), row(TENANT, 'enabledServices', { services: '["mail"]' }), true],
+    ['replaces unreadable read-only services', 'serviceSettings', row(TENANT, 'readOnlyServices', { services: 'calendar' }), null, true],
+    ['replaces an unreadable agent key policy', 'serviceSettings', row(TENANT, 'agentKeyPolicy', { policy: '{allowKeys:false}' }), null, true],
+    ['replaces unreadable user overrides', 'UserServiceOverrides', row(TENANT, ALICE, { disabledServices: '"mail"' }), null, true],
+    ['replaces an unreadable mail config', 'UserMailConfig', row(TENANT, BOB, { config: '{disable_mail_indexing:true' }), row(TENANT, BOB, { config: '{"disable_mail_indexing":true}' }), true],
+    ['replaces a mail config that parses to null', 'UserMailConfig', row(TENANT, BOB, { config: 'null' }), null, true],
+    ['writes back an unreadable value', 'serviceSettings', row(TENANT, 'allowedSites', { sites: '[{"id":"a","name":"A"}]' }), row(TENANT, 'allowedSites', { sites: 'not json' }), false],
   ] as const)('%s', (_name, table, now, then, loosens) => {
     const current = empty();
     const target = empty();

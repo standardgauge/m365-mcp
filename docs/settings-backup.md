@@ -58,8 +58,15 @@ Container App runs without. So this follows the audit purge's pattern
 at a time, and traffic to drive it. The health probe is traffic, so an idle
 instance still snapshots hourly.
 
-A snapshot runs after the change it follows has been written, and the change
-never waits for it. A failed snapshot cannot block or undo a change.
+A change snapshot runs after the change it follows has been written, and
+before the request that made the change completes. The server first records
+the change time in table `settingsBackupState`, then writes the snapshot, and
+waits for both. Every change gets a snapshot of its own, so a burst of changes
+leaves one restore point per change, and a replica recycled right after a
+request cannot lose the restore point for it. A failed snapshot still cannot
+block or undo a change: the setting is already written, the failure is logged
+with the alert marker and audited, and the recorded change time makes the next
+check write a `catch-up` snapshot.
 
 ## Where they are kept
 
@@ -120,7 +127,9 @@ are written back exactly, rows it lacks are deleted. Nothing else is touched.
    freedom, they do not have now: a deny entry removed, a service enabled or
    made writable, a site allowed, draft mode or mail indexing lifted, an
    outbound channel relaxed, agent keys allowed again or widened. A setting the
-   build does not recognise is marked too.
+   build does not recognise is marked too, and so is any change that replaces
+   a value the server cannot read now: the enforcing code refuses requests on
+   an unreadable value, so replacing it may give access back.
 4. If any are marked, tick the box that says you have read them. Then
    **Restore these settings**.
 
@@ -185,9 +194,23 @@ refused unless `--force-tenant` is given.
   snapshot predates a change to the tenant agent key policy, the preview shows
   that change like any other and marks it if it loosens.
 
-Two administrators restoring at once are not coordinated. The digest check
-catches most of it, because the second preview's state no longer matches;
-afterwards, read the audit log.
+- **Holds a lease while it runs.** A restore takes one lease row in
+  `settingsBackupState` before it reads the settings to write against, and
+  gives it up when it finishes. While the lease is live, every settings write,
+  on every replica, is refused with "A settings restore is in progress", and a
+  second restore is refused too. A lease left by a restore that died expires
+  after ten minutes; a restore stops itself before its own lease can expire.
+- **Writes against what it read.** Under the lease the restore reads the
+  settings again and checks them against the preview's digest. Each row is
+  then written on the condition that it is still as read: an update or delete
+  carries the row's ETag, an add requires that no row exists. When the writes
+  are done it reads every table back and compares it with the snapshot. A
+  writer that checked the lease a moment before the restore took it can still
+  land during the restore; either check catches it, and the restore stops with
+  "changed while the restore was running" instead of overwriting the newer
+  change or finishing as a mix of the two. It stops no looser than where it
+  started, snapshots what it did write, and the console asks for a new
+  preview.
 
 ## Turning it on for an existing install
 

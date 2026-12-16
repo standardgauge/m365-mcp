@@ -8,10 +8,10 @@ import type { SnapshotRef, SnapshotStore } from './settingsSnapshotStore.js';
 /**
  * Automatic settings backup. docs/settings-backup.md has the design; in short:
  *
- *  - After every settings change, the service that made it calls
+ *  - After every settings change, the service that made it awaits
  *    noteSettingsChanged. That records the change time and writes a full
- *    snapshot. It never throws and the caller never waits on it, so a failed
- *    snapshot cannot block or undo the change it follows.
+ *    snapshot before the request completes, one per change. It never throws,
+ *    so a failed snapshot cannot block or undo the change it follows.
  *  - maybeSnapshotSettings runs at startup and from every request, at most
  *    once per SNAPSHOT_INTERVAL_MS per process. It writes a snapshot when the
  *    newest one in the store is older than the interval (several replicas
@@ -109,42 +109,38 @@ function alertNoSnapshot(operation: string, err: unknown): void {
   });
 }
 
-// One chain per process. A change that arrives while a snapshot is being
-// written queues one more behind it; any number of changes arriving meanwhile
-// share that one, since it reads the tables after all of them.
-let chain: Promise<void> = Promise.resolve();
-let queued: { operation: string } | null = null;
-
 /**
  * Record that a setting changed and snapshot it. Call after the write has
- * succeeded. Returns at once and never throws.
+ * succeeded, and await it: the change marker and the snapshot are both written
+ * before it returns, so a replica recycled right after the request cannot lose
+ * the restore point, and every change gets its own. Never throws, so a failed
+ * snapshot cannot undo or fail the change it follows; the failure is alerted
+ * on instead, and the marker (when it was written) makes the next check catch
+ * up.
  */
-export function noteSettingsChanged(operation: string): void {
+export async function noteSettingsChanged(operation: string): Promise<void> {
   try {
     if (!isSettingsBackupConfigured()) return;
-  } catch {
-    return;
-  }
-  const changedAt = new Date().toISOString();
-  recordChange({ changedAt, operation }).catch((err: unknown) => {
-    console.error(`${LOG} Could not record the change marker:`, err instanceof Error ? err.message : err);
-  });
-  if (queued) {
-    queued.operation = operation;
-    return;
-  }
-  const pending = { operation };
-  queued = pending;
-  chain = chain.then(async () => {
-    queued = null;
     const store = configuredSnapshotStore();
     if (!store) return;
+    // The marker goes first: if the snapshot then fails, or the process dies
+    // before it, the marker is what the next check finds uncovered.
+    let markerError: unknown = null;
     try {
-      await writeSnapshot(store, 'change', { operation: pending.operation });
+      await recordChange({ changedAt: new Date().toISOString(), operation });
     } catch (err) {
-      alertNoSnapshot(pending.operation, err);
+      markerError = err;
+      console.error(`${LOG} Could not record the change marker:`, err instanceof Error ? err.message : err);
     }
-  });
+    try {
+      await writeSnapshot(store, 'change', { operation });
+    } catch (err) {
+      const why = markerError ? `${err instanceof Error ? err.message : String(err)}; the change marker was not recorded either` : err;
+      alertNoSnapshot(operation, why);
+    }
+  } catch (err) {
+    console.error(`${LOG} ${BACKUP_ALERT_MARKER}: after ${operation}:`, err instanceof Error ? err.message : err);
+  }
 }
 
 // ── Startup and hourly ───────────────────────────────────────────────────────
@@ -202,9 +198,8 @@ export function maybeSnapshotSettings(nowMs: number = Date.now()): void {
     });
 }
 
-/** Wait for every snapshot this process has started. For tests and the restore command. */
+/** Wait for a periodic check this process has started. For tests and the restore command. */
 export async function flushSettingsBackup(): Promise<void> {
-  await chain;
   if (checkInFlight) await checkInFlight;
 }
 
@@ -212,8 +207,6 @@ export async function flushSettingsBackup(): Promise<void> {
 export function resetSettingsBackupStateForTests(): void {
   lastCheckStartedAt = 0;
   checkInFlight = null;
-  queued = null;
-  chain = Promise.resolve();
 }
 
 // ── Status ───────────────────────────────────────────────────────────────────

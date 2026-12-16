@@ -37,12 +37,16 @@ forward on its image alone.
   a retention policy (90 days by default) and delete-locked. Sessions, the
   MSAL cache, install nonces and agent keys are never included, so a restore
   cannot bring back a revoked key or a signed-out session. A failed snapshot
-  never blocks the change; it raises an alert and is retried. Global
+  never blocks the change; it raises an alert and is retried. Each change's
+  snapshot is written before the request that made it completes. Global
   Administrators see the last snapshot's age in the admin console, pick a
   time, preview the changes with anything that loosens access called out,
   and confirm. `node dist/cli/restoreSettings.js` does the same for a fresh
   install or when the console is down. Each restore snapshots the current
   state first, is audited, and is safe to run again if it stops part way.
+  A restore holds a lease that every settings write on every replica honours,
+  writes each row only if it is unchanged since it was read, and stops rather
+  than overwrite a change that lands while it runs.
 
 - A release process: `vX.Y.Z` tags, this changelog, and
   `scripts/release-check.sh`, which CI runs on every pull request and the

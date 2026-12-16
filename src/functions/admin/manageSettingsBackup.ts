@@ -5,7 +5,7 @@ import { auditActor, logAccess } from '../../services/auditLog.js';
 import { withSecurity } from '../../services/securityHeaders.js';
 import { settingsBackupStatus, writeSnapshot } from '../../services/settingsBackup.js';
 import { configuredSnapshotStore, listSnapshotRefs } from '../../services/settingsSnapshotStore.js';
-import { applyRestore, findSnapshotAt, loadSnapshot, planRestore, RestoreRefused } from '../../services/settingsRestore.js';
+import { applyRestore, findSnapshotAt, loadSnapshot, planRestore, RestoreInterrupted, RestoreRefused } from '../../services/settingsRestore.js';
 
 /**
  * Settings backup and point-in-time restore (docs/settings-backup.md).
@@ -121,6 +121,9 @@ async function restore(request: HttpRequest, context: InvocationContext): Promis
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (err instanceof RestoreRefused) return { status: 409, jsonBody: { error: message } };
+    if (err instanceof RestoreInterrupted) {
+      return { status: 409, jsonBody: { error: `${message}. The restore stopped part way, no looser than before it started. Preview it again and confirm the new diff.` } };
+    }
     context.error('settings restore error:', message);
     return { status: 500, jsonBody: { error: `${message}. The restore may be partly applied; it is safe to run the same restore again.` } };
   }

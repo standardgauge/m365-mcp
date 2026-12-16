@@ -109,13 +109,23 @@ function isMissingTable(err: unknown): boolean {
   return e?.statusCode === 404 || e?.code === 'TableNotFound';
 }
 
-/** Every row of one table, sorted. A table that does not exist yet is empty. */
-export async function readTable(table: SnapshotTable): Promise<SnapshotRow[]> {
+/** The key readSettingsTables files a row's ETag under. */
+export function rowEtagKey(table: SnapshotTable, partitionKey: string, rowKey: string): string {
+  return `${table}\u0000${partitionKey}\u0000${rowKey}`;
+}
+
+/**
+ * Every row of one table, sorted. A table that does not exist yet is empty.
+ * Pass `etags` to collect each row's ETag, keyed by rowEtagKey.
+ */
+export async function readTable(table: SnapshotTable, etags?: Map<string, string>): Promise<SnapshotRow[]> {
   const client = getTableClient(table);
   const rows: SnapshotRow[] = [];
   try {
     for await (const entity of client.listEntities()) {
-      rows.push(toSnapshotRow(entity as Record<string, unknown>));
+      const row = toSnapshotRow(entity as Record<string, unknown>);
+      rows.push(row);
+      if (etags && typeof entity.etag === 'string') etags.set(rowEtagKey(table, row.partitionKey, row.rowKey), entity.etag);
     }
   } catch (err) {
     if (!isMissingTable(err)) throw err;
@@ -123,13 +133,13 @@ export async function readTable(table: SnapshotTable): Promise<SnapshotRow[]> {
   return rows.sort(compareRows);
 }
 
-/** Read every snapshot table. */
-export async function readSettingsTables(): Promise<SnapshotTables> {
+/** Read every snapshot table, collecting row ETags into `etags` when given. */
+export async function readSettingsTables(etags?: Map<string, string>): Promise<SnapshotTables> {
   const out = {} as SnapshotTables;
   // Sequential: the tables are small, and one at a time keeps the read gentle on storage.
   for (const table of SNAPSHOT_TABLES) {
     // eslint-disable-next-line security/detect-object-injection -- table iterates the SNAPSHOT_TABLES constant
-    out[table] = await readTable(table);
+    out[table] = await readTable(table, etags);
   }
   return out;
 }

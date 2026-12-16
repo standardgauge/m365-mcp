@@ -6,6 +6,7 @@ import {
   instanceTenantId,
   parseSnapshot,
   readSettingsTables,
+  rowEtagKey,
   SNAPSHOT_TABLES,
   tablesDigest,
   toEntity,
@@ -15,6 +16,7 @@ import { listSnapshotRefs } from './settingsSnapshotStore.js';
 import type { SnapshotRef, SnapshotStore } from './settingsSnapshotStore.js';
 import { noteSettingsChanged, writeSnapshot } from './settingsBackup.js';
 import { normalizeTenantAgentKeyPolicy } from './agentKeys.js';
+import { acquireRestoreLock, RESTORE_LOCK_TTL_MS, SettingsLocked } from './settingsWriteLock.js';
 import type { TenantAgentKeyPolicy } from './agentKeys.js';
 
 /**
@@ -25,6 +27,14 @@ import type { TenantAgentKeyPolicy } from './agentKeys.js';
  * touches nothing else, so sessions, the MSAL cache and agent keys are as they
  * are now: a key revoked or a session signed out after the snapshot stays
  * that way.
+ *
+ * A restore holds the cross-replica restore lease (settingsWriteLock.ts) while
+ * it plans and writes, so settings writers on every replica, and any other
+ * restore, wait it out. Under the lease it reads the settings again and checks
+ * them against the digest the preview showed, writes each row on the
+ * condition that it is still as it read it, and reads everything back at the
+ * end. A change that slips in anyway stops the restore with an error, never a
+ * silent mix of the snapshot and the newer change.
  *
  * Before writing, a restore snapshots the current state ('pre-restore') and
  * refuses to start if it cannot, so every restore can itself be undone. It
@@ -60,20 +70,37 @@ export interface RestorePlan {
 }
 
 // ── Reading values the way the enforcing code does ───────────────────────────
+//
+// The services that enforce these settings parse a stored JSON value with a
+// bare JSON.parse and let a failure throw, which denies the request: an
+// unreadable value is enforced as restricted. The classifiers below read it
+// the same way, as UNREADABLE rather than as an empty, permissive value, so a
+// restore that replaces an unreadable value is flagged as loosening.
 
-function parseJsonArray(value: unknown): string[] {
-  if (typeof value !== 'string') return [];
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    return Array.isArray(parsed) ? parsed.map(String) : [];
-  } catch {
-    return [];
-  }
-}
+const UNREADABLE = Symbol('unreadable');
+type Readable<T> = T | typeof UNREADABLE;
 
 function prop(row: SnapshotRow | null, name: string): unknown {
   // eslint-disable-next-line security/detect-object-injection -- name is a literal from this module
   return row ? row.properties[name] : undefined;
+}
+
+/** A row's JSON property, parsed as the enforcing code parses it. */
+function jsonProp(row: SnapshotRow, name: string): Readable<unknown> {
+  const raw = prop(row, name);
+  if (typeof raw !== 'string') return UNREADABLE;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return UNREADABLE;
+  }
+}
+
+/** A JSON list property; `absent` is what the enforcing code uses when there is no row. */
+function listProp(row: SnapshotRow | null, name: string, absent: string[]): Readable<string[]> {
+  if (!row) return absent;
+  const v = jsonProp(row, name);
+  return Array.isArray(v) ? v.map(String) : UNREADABLE;
 }
 
 const missing = (a: string[], b: string[]): string[] => a.filter((x) => !b.includes(x));
@@ -92,6 +119,18 @@ type Verdict = { loosens: boolean; summary: string };
 // `before` is the row now, `after` the row the restore writes.
 type Classifier = (before: SnapshotRow | null, after: SnapshotRow | null, rowKey: string, partitionKey: string) => Verdict;
 
+/**
+ * The verdict when one side cannot be read. An unreadable value now is
+ * enforced as restricted, so replacing it may give access back and always
+ * needs acknowledging. Writing an unreadable value back restricts, so it does
+ * not loosen.
+ */
+function unreadable(label: string, now: Readable<unknown>): Verdict {
+  return now === UNREADABLE
+    ? { loosens: true, summary: `${label}: the current value cannot be read and is enforced as restricted; the restore replaces it and may give access back` }
+    : { loosens: false, summary: `${label}: writes back a value that cannot be read, which is enforced as restricted` };
+}
+
 const DEFAULT_ENABLED_SERVICES = ['mail', 'sharepoint'];
 const OUTBOUND_RANK: Record<string, number> = { allow: 0, internal: 1, block: 2 };
 const OUTBOUND_CHANNELS = ['calendarInvites', 'eventResponses', 'teamsMessages'];
@@ -104,13 +143,12 @@ function outboundRank(row: SnapshotRow | null, channel: string): number {
   return typeof v === 'string' && Object.prototype.hasOwnProperty.call(OUTBOUND_RANK, v) ? OUTBOUND_RANK[v] : 2;
 }
 
-function agentKeyPolicy(row: SnapshotRow | null): TenantAgentKeyPolicy {
-  const raw = prop(row, 'policy');
-  try {
-    return normalizeTenantAgentKeyPolicy(typeof raw === 'string' ? JSON.parse(raw) as Partial<TenantAgentKeyPolicy> : null);
-  } catch {
-    return normalizeTenantAgentKeyPolicy(null);
-  }
+// getTenantAgentKeyPolicy: no row is the default policy; any parseable JSON is
+// normalised; a value JSON.parse rejects throws.
+function agentKeyPolicy(row: SnapshotRow | null): Readable<TenantAgentKeyPolicy> {
+  if (!row) return normalizeTenantAgentKeyPolicy(null);
+  const v = jsonProp(row, 'policy');
+  return v === UNREADABLE ? UNREADABLE : normalizeTenantAgentKeyPolicy(v as Partial<TenantAgentKeyPolicy> | null);
 }
 
 function denyEntry(scope: 'global' | 'user'): Classifier {
@@ -124,31 +162,33 @@ function denyEntry(scope: 'global' | 'user'): Classifier {
   };
 }
 
+function siteIds(row: SnapshotRow | null): Readable<string[]> {
+  if (!row) return [];
+  const v = jsonProp(row, 'sites');
+  if (!Array.isArray(v)) return UNREADABLE;
+  return v.map((s) => String((s as { id?: unknown } | null)?.id));
+}
+
 const serviceSettings: Classifier = (before, after, rowKey) => {
   if (rowKey === 'enabledServices') {
-    const now = before ? parseJsonArray(prop(before, 'services')) : DEFAULT_ENABLED_SERVICES;
-    const then = after ? parseJsonArray(prop(after, 'services')) : DEFAULT_ENABLED_SERVICES;
+    const now = listProp(before, 'services', DEFAULT_ENABLED_SERVICES);
+    const then = listProp(after, 'services', DEFAULT_ENABLED_SERVICES);
+    if (now === UNREADABLE || then === UNREADABLE) return unreadable('Enabled services', now);
     const enables = missing(then, now);
     const disables = missing(now, then);
     return { loosens: enables.length > 0, summary: `Enabled services: ${enables.length ? `enables ${enables.join(', ')}` : ''}${enables.length && disables.length ? '; ' : ''}${disables.length ? `disables ${disables.join(', ')}` : ''}${!enables.length && !disables.length ? 'no change in effect' : ''}` };
   }
   if (rowKey === 'readOnlyServices') {
-    const now = parseJsonArray(prop(before, 'services'));
-    const then = parseJsonArray(prop(after, 'services'));
+    const now = listProp(before, 'services', []);
+    const then = listProp(after, 'services', []);
+    if (now === UNREADABLE || then === UNREADABLE) return unreadable('Read-only services', now);
     const freed = missing(now, then);
     return { loosens: freed.length > 0, summary: `Read-only services: ${freed.length ? `makes ${freed.join(', ')} writable` : 'no service becomes writable'}${missing(then, now).length ? `; makes ${missing(then, now).join(', ')} read-only` : ''}` };
   }
   if (rowKey === 'allowedSites') {
-    const ids = (row: SnapshotRow | null) => {
-      try {
-        const parsed = JSON.parse(String(prop(row, 'sites') ?? '[]')) as Array<{ id: string }>;
-        return Array.isArray(parsed) ? parsed.map((s) => String(s.id)) : [];
-      } catch {
-        return [];
-      }
-    };
-    const now = ids(before);
-    const then = ids(after);
+    const now = siteIds(before);
+    const then = siteIds(after);
+    if (now === UNREADABLE || then === UNREADABLE) return unreadable('Allowed SharePoint sites', now);
     // An empty allow-list allows every site.
     const loosens = now.length > 0 && (then.length === 0 || missing(then, now).length > 0);
     return { loosens, summary: then.length === 0 ? 'Allowed SharePoint sites: allows every site' : `Allowed SharePoint sites: ${then.length} site(s)${loosens ? ', including sites not allowed now' : ''}` };
@@ -156,6 +196,7 @@ const serviceSettings: Classifier = (before, after, rowKey) => {
   if (rowKey === 'agentKeyPolicy') {
     const now = agentKeyPolicy(before);
     const then = agentKeyPolicy(after);
+    if (now === UNREADABLE || then === UNREADABLE) return unreadable('Tenant agent key policy', now);
     const wider: string[] = [];
     if (then.allowKeys && !now.allowKeys) wider.push('allows agent keys again');
     if (then.ownersMayWiden && !now.ownersMayWiden) wider.push('lets owners widen their keys');
@@ -171,20 +212,28 @@ const serviceSettings: Classifier = (before, after, rowKey) => {
 };
 
 const userServiceOverrides: Classifier = (before, after, rowKey) => {
-  const freed = missing(parseJsonArray(prop(before, 'disabledServices')), parseJsonArray(prop(after, 'disabledServices')));
+  const now = listProp(before, 'disabledServices', []);
+  const then = listProp(after, 'disabledServices', []);
+  if (now === UNREADABLE || then === UNREADABLE) return unreadable(`Service overrides for user ${rowKey}`, now);
+  const freed = missing(now, then);
   return { loosens: freed.length > 0, summary: `Service overrides for user ${rowKey}: ${freed.length ? `re-enables ${freed.join(', ')}` : 'no service re-enabled'}` };
 };
 
+// isMailIndexingDisabled: no row allows mail; a config that does not parse to
+// an object throws, and the throw is enforced as disabled.
+function mailDisabled(row: SnapshotRow | null): Readable<boolean> {
+  if (!row) return false;
+  const v = jsonProp(row, 'config');
+  if (v === UNREADABLE || typeof v !== 'object' || v === null) return UNREADABLE;
+  return (v as { disable_mail_indexing?: unknown }).disable_mail_indexing === true;
+}
+
 const userMailConfig: Classifier = (before, after, rowKey) => {
-  const flag = (row: SnapshotRow | null) => {
-    try {
-      return (JSON.parse(String(prop(row, 'config') ?? '{}')) as { disable_mail_indexing?: unknown }).disable_mail_indexing === true;
-    } catch {
-      return false;
-    }
-  };
-  const loosens = flag(before) && !flag(after);
-  return { loosens, summary: `Mail config for user ${rowKey}: ${loosens ? 're-enables mail access' : flag(after) ? 'mail access disabled' : 'mail access allowed'}` };
+  const now = mailDisabled(before);
+  const then = mailDisabled(after);
+  if (now === UNREADABLE || then === UNREADABLE) return unreadable(`Mail config for user ${rowKey}`, now);
+  const loosens = now && !then;
+  return { loosens, summary: `Mail config for user ${rowKey}: ${loosens ? 're-enables mail access' : then ? 'mail access disabled' : 'mail access allowed'}` };
 };
 
 const userEmailSettings: Classifier = (before, after, rowKey) => {
@@ -261,7 +310,10 @@ export async function findSnapshotAt(store: SnapshotStore, at: Date): Promise<{ 
 }
 
 export async function planRestore(snapshot: SettingsSnapshot, name: string | null): Promise<RestorePlan> {
-  const current = await readSettingsTables();
+  return planFrom(await readSettingsTables(), snapshot, name);
+}
+
+function planFrom(current: SnapshotTables, snapshot: SettingsSnapshot, name: string | null): RestorePlan {
   const changes = diffSettings(current, snapshot.tables);
   return {
     snapshot: { name, takenAt: snapshot.takenAt, reason: snapshot.reason, checksum: snapshot.checksum, tenantId: snapshot.tenantId },
@@ -321,17 +373,40 @@ async function ensureTable(table: SnapshotTable): Promise<void> {
   }
 }
 
-async function applyChange(change: RestoreChange): Promise<void> {
+/** A row changed under a running restore; the restore stopped rather than overwrite it. */
+export class RestoreInterrupted extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RestoreInterrupted';
+  }
+}
+
+// Every write is conditional on the row being as the restore read it under
+// the lease: an update or delete carries the row's ETag, an add must find no
+// row. A failed condition means some other writer got in, so stop.
+async function applyChange(change: RestoreChange, etags: Map<string, string>): Promise<void> {
   const client = getTableClient(change.table);
+  const etag = etags.get(rowEtagKey(change.table, change.partitionKey, change.rowKey));
+  const where = `${change.table} ${change.partitionKey}/${change.rowKey}`;
+  const conflict = (err: unknown): never => {
+    const status = (err as { statusCode?: number }).statusCode;
+    if (status === 409 || status === 412 || status === 404) {
+      throw new RestoreInterrupted(`${where} changed while the restore was running`);
+    }
+    throw err;
+  };
   if (change.restored) {
-    await client.upsertEntity(toEntity(change.restored) as { partitionKey: string; rowKey: string }, 'Replace');
+    const entity = toEntity(change.restored) as { partitionKey: string; rowKey: string };
+    if (!change.current) {
+      await client.createEntity(entity).catch(conflict);
+      return;
+    }
+    if (!etag) throw new RestoreInterrupted(`${where} has no ETag to write against`);
+    await client.updateEntity(entity, 'Replace', { etag }).catch(conflict);
     return;
   }
-  try {
-    await client.deleteEntity(change.partitionKey, change.rowKey);
-  } catch (err) {
-    if ((err as { statusCode?: number }).statusCode !== 404) throw err;
-  }
+  if (!etag) throw new RestoreInterrupted(`${where} has no ETag to write against`);
+  await client.deleteEntity(change.partitionKey, change.rowKey, { etag }).catch(conflict);
 }
 
 function audit(actor: RestoreActor, result: 'allowed' | 'denied', resource: string, reason: string, before?: string, after?: string): void {
@@ -373,7 +448,34 @@ export async function applyRestore(snapshot: SettingsSnapshot, opts: RestoreOpti
     refuse(`Snapshot was taken for tenant ${snapshot.tenantId}, not this instance's tenant ${tenant}`);
   }
 
-  const plan = await planRestore(snapshot, opts.name);
+  const leaseStartedMs = Date.now();
+  let lease;
+  try {
+    lease = await acquireRestoreLock(opts.actor.userEmail || opts.actor.userId, leaseStartedMs);
+  } catch (err) {
+    if (err instanceof SettingsLocked) return refuse(err.message);
+    throw err;
+  }
+  try {
+    return await applyUnderLease(snapshot, opts, resource, refuse, leaseStartedMs);
+  } finally {
+    await lease.release();
+  }
+}
+
+// Stop before the lease can expire under us: past it, writers are let back in.
+const LEASE_MARGIN_MS = 60 * 1000;
+
+async function applyUnderLease(
+  snapshot: SettingsSnapshot,
+  opts: RestoreOptions,
+  resource: string,
+  refuse: (message: string) => never,
+  leaseStartedMs: number,
+): Promise<RestoreResult> {
+  // Read under the lease: this is the state the writes are conditioned on.
+  const etags = new Map<string, string>();
+  const plan = planFrom(await readSettingsTables(etags), snapshot, opts.name);
   if (opts.expectedCurrentDigest && opts.expectedCurrentDigest !== plan.currentDigest) {
     refuse('Settings changed since the preview. Preview the restore again.');
   }
@@ -396,12 +498,24 @@ export async function applyRestore(snapshot: SettingsSnapshot, opts: RestoreOpti
   try {
     for (const table of SNAPSHOT_TABLES) await ensureTable(table);
     for (const change of ordered) {
-      await applyChange(change);
+      if (Date.now() - leaseStartedMs > RESTORE_LOCK_TTL_MS - LEASE_MARGIN_MS) {
+        throw new RestoreInterrupted('The restore lease is about to expire');
+      }
+      await applyChange(change, etags);
       applied++;
+    }
+    // A writer that passed its lease check just before the lease was taken can
+    // land on a row the restore did not touch. Read back and compare.
+    const left = diffSettings(await readSettingsTables(), snapshot.tables);
+    if (left.length > 0) {
+      throw new RestoreInterrupted(`${left.length} setting(s) changed while the restore was running (${left.slice(0, 3).map((c) => `${c.table} ${c.partitionKey}/${c.rowKey}`).join(', ')}${left.length > 3 ? ', ...' : ''})`);
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    audit(opts.actor, 'denied', resource, `restore stopped after ${applied} of ${ordered.length} change(s): ${message}. Run the same restore again to finish it.`, pre, snapshot.checksum);
+    const next = err instanceof RestoreInterrupted ? 'Preview the restore again and confirm the new diff.' : 'Run the same restore again to finish it.';
+    audit(opts.actor, 'denied', resource, `restore stopped after ${applied} of ${ordered.length} change(s): ${message}. ${next}`, pre, snapshot.checksum);
+    // Whatever was written is a settings change like any other: snapshot it.
+    if (applied > 0) await noteSettingsChanged('policy.settings.restore');
     throw err;
   }
 
@@ -411,7 +525,7 @@ export async function applyRestore(snapshot: SettingsSnapshot, opts: RestoreOpti
   } catch (err) {
     console.error('[settingsRestore] Post-restore snapshot failed:', err instanceof Error ? err.message : err);
     // Record the restore as a change, so it is retried and alerted on like any other.
-    noteSettingsChanged('policy.settings.restore');
+    await noteSettingsChanged('policy.settings.restore');
   }
   audit(opts.actor, 'allowed', resource, `restore completed: ${applied} change(s), ${plan.loosening} loosening`, pre, post ?? snapshot.checksum);
   return { preRestoreSnapshot: pre, postRestoreSnapshot: post, applied, loosening: plan.loosening };

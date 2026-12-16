@@ -20,6 +20,7 @@
 import { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
 import { noteSettingsChanged } from './settingsBackup.js';
+import { assertSettingsWritable } from './settingsWriteLock.js';
 
 const TABLE = 'UserMailConfig';
 export interface UserMailConfig {
@@ -71,6 +72,7 @@ export async function setMailConfig(
   patch: Partial<UserMailConfig>,
   setBy: string,
 ): Promise<void> {
+  await assertSettingsWritable();
   await ensureTable();
   const client = getTableClient();
 
@@ -101,7 +103,7 @@ export async function setMailConfig(
     config: JSON.stringify(updated),
   };
   await client.upsertEntity(entity, 'Replace');
-  noteSettingsChanged('UserMailConfig');
+  await noteSettingsChanged('UserMailConfig');
 }
 
 /**
