@@ -43,6 +43,9 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   built image, and how to run them against a deployment
 - [Trivy suppressions](trivy-suppressions.md) — why each image-scan finding is
   suppressed, and what would un-suppress it
+- [Zone redundancy](zone-redundancy.md) — the template option that spreads
+  replicas across availability zones in a virtual network, the network's
+  layout, and moving an existing install to a new environment and back
 - [Scale review](scale-review.md) — what fails first in very large tenants:
   storage fan-out, memory, paging, throttling, observability, ranked with
   evidence and the work it implies

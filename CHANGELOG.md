@@ -16,6 +16,16 @@ forward on its image alone.
 
 ### Added
 
+- A `zoneRedundant` parameter on `infra/main.bicep` and
+  `infra/container-app.bicep`, default off. On, it creates the Container Apps
+  environment zone-redundant inside a new virtual network, with a `/23`
+  infrastructure subnet and room left for a private database subnet, and runs
+  at least two replicas. Off deploys exactly what the templates deployed
+  before. `environmentName` and `containerAppName` parameters, defaulting to
+  today's names, let an existing install build a second environment beside its
+  first. [docs/zone-redundancy.md](docs/zone-redundancy.md) covers the option
+  and the move, which keeps the storage account and keys so nobody signs in
+  again, and its way back.
 - A `minReplicas` parameter on `infra/main.bicep` and
   `infra/container-app.bicep`, default 1, so a deployment can keep a second
   replica running and a crash no longer cuts every user off until a
