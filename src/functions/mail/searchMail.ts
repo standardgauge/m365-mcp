@@ -30,6 +30,7 @@ async function searchMailHandler(
   const userId = auth.userId;
 
   const q = request.query.get('q') ?? undefined;
+  const match = request.query.get('match') ?? undefined;
   const participant = request.query.get('participant') ?? undefined;
   const from = request.query.get('from') ?? undefined;
   const to = request.query.get('to') ?? undefined;
@@ -66,6 +67,7 @@ async function searchMailHandler(
       folderId: folderId ?? undefined,
       maxResults,
       q,
+      match,
       participant,
       from,
       to,

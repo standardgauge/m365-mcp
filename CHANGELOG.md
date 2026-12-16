@@ -59,6 +59,11 @@ forward on its image alone.
   draft's body is untouched, so a logo can be added to a draft from
   `reply_to_message` or `forward_message`. The stdio shim (1.2.0) resolves
   local `path` attachments on `update_message` too.
+- `search_mail` and `GET /api/mail/search` take `match`: `phrase` (the default, the
+  old behaviour), `all` (every word in `q`, in any order) or `any` (at least one
+  word). Each word is quoted on its own, so none can act as KQL. The folder
+  `$filter` and the folder scan apply the same mode, and the response reports
+  the `match` that ran whenever `q` was given.
 
 - `read_file`, `read_onedrive_file` and `get_attachments` (with
   `attachmentId`) take `format: "text"`, which returns readable text from a

@@ -351,7 +351,7 @@ The shim also accepts `"--header", "Authorization:Bearer <session-token>"` in pl
 | `create_mail_folder` | Write | Create a mail folder, top-level or nested |
 | `rename_mail_folder` | Write | Rename a mail folder |
 | `move_mail_folder` | Write | Move a mail folder under a new parent |
-| `search_mail` | Read | Search messages by text, or by `participant` / `from` / `to` address. Reports which fields were searched and how results are ordered |
+| `search_mail` | Read | Search messages by text, or by `participant` / `from` / `to` address. `match` decides whether `q` is one exact phrase (default), all of its words in any order, or any of them. Reports which fields were searched, how results are ordered and which `match` ran |
 | `list_messages` | Read | Newest N messages in a mailbox or folder, newest first, optionally `since` a date |
 | `read_message` | Read | Fetch full message content |
 | `get_attachments` | Read | List or download attachments |
@@ -370,7 +370,7 @@ The shim also accepts `"--header", "Authorization:Bearer <session-token>"` in pl
 
 `reply_to_message`, `reply_all_to_message`, and `forward_message` wrap Graph's `createReply`, `createReplyAll`, and `createForward`. Each returns a draft with the quoted original already below your text and the threading headers set correctly. Use them, then `send_draft`.
 
-**Searching for who a message went to is not a text search.** `search_mail` with only `q` matches subject, body and sender. In Sent Items the sender is always you, so a counterparty's address in `q` finds nothing on a folder-scoped search, and Graph reports that empty result with HTTP 200. Pass `participant` or `to` instead. Mailbox-wide search is relevance-ranked, so the first N results are not the newest N; use `list_messages` for "what went out since Tuesday". Both tools report `strategy`, `ordering`, `searchedFields` and, on a folder scan, `scanHorizon` and `scanComplete`, so a caller can tell an exhaustive miss from a bounded one.
+**Searching for who a message went to is not a text search.** `search_mail` with only `q` matches subject, body and sender. In Sent Items the sender is always you, so a counterparty's address in `q` finds nothing on a folder-scoped search, and Graph reports that empty result with HTTP 200. Pass `participant` or `to` instead. `q` is one exact phrase unless you pass `match`, so a two-word query and the same words reversed find different mail; pass `match: "all"` to require every word in any order. Mailbox-wide search is relevance-ranked, so the first N results are not the newest N; use `list_messages` for "what went out since Tuesday". Both tools report `strategy`, `ordering`, `searchedFields` and, on a folder scan, `scanHorizon` and `scanComplete`, so a caller can tell an exhaustive miss from a bounded one.
 
 `get_email_output_mode` reports whether `send_mail` delivers immediately or lands in Drafts for review. `set_email_output_mode` accepts `draft` only: it can tighten the mode but never loosen it, so `send` is refused with a pointer to **My Email Settings** in the web UI, where the user switches it themselves. When an administrator enforces draft mode, `get_email_output_mode` reports `enforced: true` and `set_email_output_mode` refuses even `draft`; see [Access controls](#access-controls).
 

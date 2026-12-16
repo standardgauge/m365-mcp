@@ -1073,19 +1073,23 @@ const tools: ToolDef[] = [
   {
     name: 'search_mail',
     description:
-      'Search email messages. `q` is free text matched as a phrase against subject, body and sender ' +
+      'Search email messages. `q` is free text matched against subject, body and sender ' +
       '(an email address or domain in `q`, e.g. "alice@example.com" or "example.com", is also matched ' +
-      'against every participant). To find mail sent TO someone, pass `participant` or `to` — plain text ' +
+      'against every participant). By default `q` is one exact phrase, so "budget review" misses ' +
+      '"review of the budget". Pass `match: "all"` when q holds several words that should each appear ' +
+      'in any order, which is what most multi-word searches mean; `match: "any"` for alternatives. ' +
+      'To find mail sent TO someone, pass `participant` or `to` — plain text ' +
       'in `q` does not match recipients on folder-scoped searches. Results without `folderId` are ' +
       'relevance-ranked, not newest-first: the first N are NOT the most recent N. To enumerate the newest ' +
-      'messages in a folder, use list_messages. Every response reports `strategy`, `ordering` and ' +
-      '`searchedFields`; folder scans also report how far back they looked (`scanHorizon`, `scanComplete`), ' +
+      'messages in a folder, use list_messages. Every response reports `strategy`, `ordering`, ' +
+      '`searchedFields` and, when q is given, the `match` mode that ran; folder scans also report how far back they looked (`scanHorizon`, `scanComplete`), ' +
       'so an empty result is not proof of absence unless `scanComplete` is true. At least one of `q`, ' +
       '`participant`, `from`, `to` is required.',
     inputSchema: {
       type: 'object',
       properties: {
-        q: prop('string', 'Free-text query (phrase match on subject, body, sender). Optional when participant / from / to is given. KQL property syntax (received>=, from:, participants:) is rejected: use since / from / to / participant.'),
+        q: prop('string', 'Free-text query matched on subject, body and sender, as one phrase unless `match` says otherwise. Optional when participant / from / to is given. KQL property syntax (received>=, from:, participants:) is rejected: use since / from / to / participant.'),
+        match: prop('string', "How the words in q combine. 'phrase' (default): q is one exact phrase, so word order and adjacency decide the result. 'all': every word must appear, in any order, anywhere in the searched fields; use this for a multi-word topic search, where a phrase would miss mail that words it differently. 'any': at least one word must appear. Each word is quoted on its own, so no word is read as KQL. At most 10 words for all / any.", { enum: ['phrase', 'all', 'any'] }),
         participant: prop('string', 'Email address, domain or name fragment matched against the sender and every To / Cc / Bcc recipient. The right way to ask "any mail with this counterparty".'),
         from: prop('string', 'Email address, domain or name fragment the sender must match.'),
         to: prop('string', 'Email address, domain or name fragment any To / Cc / Bcc recipient must match. Use this to check Sent Items for mail to a counterparty.'),
@@ -1120,6 +1124,7 @@ const tools: ToolDef[] = [
         folderId: args.folderId,
         maxResults,
         q: args.q,
+        match: args.match,
         participant: args.participant,
         from: args.from,
         to: args.to,
