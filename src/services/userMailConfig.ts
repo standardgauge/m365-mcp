@@ -19,6 +19,7 @@
 
 import { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
+import { noteSettingsChanged } from './settingsBackup.js';
 
 const TABLE = 'UserMailConfig';
 export interface UserMailConfig {
@@ -100,6 +101,7 @@ export async function setMailConfig(
     config: JSON.stringify(updated),
   };
   await client.upsertEntity(entity, 'Replace');
+  noteSettingsChanged('UserMailConfig');
 }
 
 /**

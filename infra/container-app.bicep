@@ -13,6 +13,23 @@ param storageAccountName string
 @description('Key Vault name, globally unique. The default is derived from the resource group.')
 param keyVaultName string = 'kv-${uniqueString(resourceGroup().id)}'
 
+// ── Settings backup (infra/settings-backup.bicep, docs/settings-backup.md) ─────
+@description('Storage account for settings snapshots, globally unique. Separate from the settings tables.')
+param settingsBackupAccountName string = replace('st${appName}bak', '-', '')
+
+@description('Days each settings snapshot is kept and cannot be changed or deleted.')
+param settingsBackupRetentionDays int = 90
+
+@description('Retention policy state on the snapshot account. Deploy Unlocked, lock it at go-live (docs/customer-go-live.md), then pass Locked from then on.')
+@allowed([
+  'Unlocked'
+  'Locked'
+])
+param settingsBackupRetentionState string = 'Unlocked'
+
+@description('Action group for the "settings change without a snapshot" alert. Optional.')
+param settingsBackupAlertActionGroupId string = ''
+
 // ── Secrets (passed in at deploy time — never hard-code) ──────────────────────
 @secure()
 param azureClientId string
@@ -161,6 +178,24 @@ module auditIngestion 'audit-ingestion.bicep' = {
   }
 }
 
+// ── Settings snapshots: separate account, Entra only, write-once ──────────────
+module settingsBackup 'settings-backup.bicep' = {
+  name: '${appName}-settings-backup'
+  // The alert queries the audit table, so it is created after it.
+  dependsOn: [
+    auditIngestion
+  ]
+  params: {
+    location: location
+    accountName: settingsBackupAccountName
+    runtimePrincipalId: runtimeIdentity.properties.principalId
+    retentionDays: settingsBackupRetentionDays
+    retentionPolicyState: settingsBackupRetentionState
+    logAnalyticsWorkspaceId: logAnalyticsWorkspace.id
+    alertActionGroupId: settingsBackupAlertActionGroupId
+  }
+}
+
 // ── Application Insights (workspace-based, linked to Log Analytics) ────────────
 resource applicationInsights 'Microsoft.Insights/components@2020-02-02' = {
   name: '${appName}-insights'
@@ -291,6 +326,11 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
             { name: 'AUDIT_LOGS_INGESTION_ENDPOINT',    value: auditIngestion.outputs.logsIngestionEndpoint }
             { name: 'AUDIT_DCR_IMMUTABLE_ID',           value: auditIngestion.outputs.dataCollectionRuleImmutableId }
             { name: 'AUDIT_DCR_STREAM_NAME',            value: auditIngestion.outputs.streamName }
+            // Settings snapshots (src/services/settingsBackup.ts). Not secrets: the
+            // endpoint only answers a caller holding a data role on the container.
+            { name: 'SETTINGS_BACKUP_BLOB_ENDPOINT',    value: settingsBackup.outputs.blobEndpoint }
+            { name: 'SETTINGS_BACKUP_CONTAINER',        value: settingsBackup.outputs.containerName }
+            { name: 'SETTINGS_BACKUP_RETENTION_DAYS',   value: string(settingsBackup.outputs.retentionDays) }
             { name: 'FUNCTIONS_EXTENSION_VERSION',      value: '~4' }
             { name: 'WEBSITE_NODE_DEFAULT_VERSION',     value: '~22' }
           ]
@@ -343,3 +383,4 @@ output logAnalyticsWorkspaceName string = logAnalyticsWorkspace.name
 output applicationInsightsName string = applicationInsights.name
 output auditTableName string = auditIngestion.outputs.tableName
 output auditDataCollectionRuleName string = auditIngestion.outputs.dataCollectionRuleName
+output settingsBackupAccountName string = settingsBackup.outputs.accountName

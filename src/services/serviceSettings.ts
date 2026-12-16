@@ -1,5 +1,6 @@
 import { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
+import { noteSettingsChanged } from './settingsBackup.js';
 
 const TABLE = 'serviceSettings';
 const ROW_KEY = 'enabledServices';
@@ -45,6 +46,7 @@ export async function setEnabledServices(tenantId: string, services: string[]): 
     services: JSON.stringify(services),
   };
   await client.upsertEntity(entity, 'Replace');
+  noteSettingsChanged('serviceSettings.enabledServices');
 }
 
 // ── Read-only services ─────────────────────────────────────────
@@ -77,6 +79,7 @@ export async function setReadOnlyServices(tenantId: string, services: string[]):
     services: JSON.stringify(services),
   };
   await client.upsertEntity(entity, 'Replace');
+  noteSettingsChanged('serviceSettings.readOnlyServices');
 }
 
 const ALLOWED_SITES_ROW_KEY = 'allowedSites';
@@ -103,4 +106,5 @@ export async function setAllowedSites(tenantId: string, sites: Array<{ id: strin
     sites: JSON.stringify(sites),
   };
   await client.upsertEntity(entity, 'Replace');
+  noteSettingsChanged('serviceSettings.allowedSites');
 }

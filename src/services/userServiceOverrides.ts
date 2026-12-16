@@ -19,6 +19,7 @@
 
 import { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
+import { noteSettingsChanged } from './settingsBackup.js';
 
 const TABLE = 'UserServiceOverrides';
 function getTableClient(): TableClient {
@@ -72,6 +73,7 @@ export async function setUserServiceOverrides(
       const status = (err as { statusCode?: number }).statusCode;
       if (status !== 404) throw err;
     }
+    noteSettingsChanged('UserServiceOverrides');
     return;
   }
 
@@ -81,6 +83,7 @@ export async function setUserServiceOverrides(
     disabledServices: JSON.stringify(disabledServices),
   };
   await client.upsertEntity(entity, 'Replace');
+  noteSettingsChanged('UserServiceOverrides');
 }
 
 /**

@@ -1,5 +1,6 @@
 import { TableClient, TableEntity, odata } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
+import { noteSettingsChanged } from './settingsBackup.js';
 import { currentAgentKeyId } from './clientAddress.js';
 
 const GLOBAL_TABLE = 'GlobalDenyList';
@@ -96,6 +97,7 @@ export async function addGlobalDenyEntry(
     addedAt: new Date().toISOString(),
   };
   await client.upsertEntity(entity, 'Replace');
+  noteSettingsChanged('GlobalDenyList');
 }
 
 export async function removeGlobalDenyEntry(
@@ -107,6 +109,7 @@ export async function removeGlobalDenyEntry(
   const client = getTableClient(GLOBAL_TABLE);
   const pk = `${tenantId}:${type}`;
   await client.deleteEntity(pk, encodeRowKey(path));
+  noteSettingsChanged('GlobalDenyList');
 }
 
 export async function listGlobalDenyEntries(
@@ -151,6 +154,7 @@ export async function addUserDenyEntry(
     addedAt: new Date().toISOString(),
   };
   await client.upsertEntity(entity, 'Replace');
+  noteSettingsChanged('UserDenyList');
 }
 
 export async function removeUserDenyEntry(
@@ -161,6 +165,7 @@ export async function removeUserDenyEntry(
   await ensureTable(USER_TABLE);
   const client = getTableClient(USER_TABLE);
   await client.deleteEntity(userPk(userId, type), encodeRowKey(path));
+  noteSettingsChanged('UserDenyList');
 }
 
 export async function listUserDenyEntries(
@@ -188,6 +193,7 @@ export async function clearUserDenyList(
   if (entries.length === 0) return;
   const client = getTableClient(USER_TABLE);
   await Promise.all(entries.map((e) => client.deleteEntity(e.partitionKey, e.rowKey)));
+  noteSettingsChanged('UserDenyList');
 }
 
 // ── Per-key deny list ─────────────────────────────────────────────────────────

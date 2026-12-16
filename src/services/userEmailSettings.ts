@@ -37,6 +37,7 @@
 
 import { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
+import { noteSettingsChanged } from './settingsBackup.js';
 
 const TABLE = 'UserEmailSettings';
 const POLICY_TABLE = 'EmailOutputModePolicy';
@@ -183,6 +184,7 @@ export async function setEmailOutputModePolicy(
     ...policy,
   };
   await client.upsertEntity(entity, 'Replace');
+  noteSettingsChanged('EmailOutputModePolicy');
   return policy;
 }
 
@@ -238,4 +240,5 @@ export async function setUserEmailSettings(
     emailOutputMode: settings.emailOutputMode,
   };
   await client.upsertEntity(entity, 'Replace');
+  noteSettingsChanged('UserEmailSettings');
 }

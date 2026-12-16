@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'crypto';
 import { TableClient, TableEntity } from '@azure/data-tables';
 import { getTableClient as getStorageTableClient } from './storageClient.js';
+import { noteSettingsChanged } from './settingsBackup.js';
 import { hashSessionToken } from './credentialCrypto.js';
 import { ALL_SERVICE_KEYS, getAllowedSites } from './serviceSettings.js';
 
@@ -322,6 +323,7 @@ export async function setTenantAgentKeyPolicy(tenantId: string, policy: TenantAg
     policy: JSON.stringify(normalizeTenantAgentKeyPolicy(policy)),
   };
   await client.upsertEntity(entity, 'Replace');
+  noteSettingsChanged('serviceSettings.agentKeyPolicy');
 }
 
 // ── Key rows ─────────────────────────────────────────────────────────────────

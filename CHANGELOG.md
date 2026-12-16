@@ -14,7 +14,35 @@ forward on its image alone.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- Settings backup needs its own storage account, which a deployment does not
+  create, since deploys update the image and never apply Bicep. Until it
+  exists the server runs as before with backup off, and the admin console says
+  so. Deploy `infra/settings-backup.bicep` and set
+  `SETTINGS_BACKUP_BLOB_ENDPOINT`, `SETTINGS_BACKUP_CONTAINER` and
+  `SETTINGS_BACKUP_RETENTION_DAYS` on the Container App, then lock the
+  retention policy ([runbook: settings
+  backup](docs/operations-runbook.md#settings-backup)). New installs from
+  `infra/main.bicep` or `infra/container-app.bicep` get it by default.
+
 ### Added
+
+- Automatic settings backup with point-in-time restore
+  ([docs/settings-backup.md](docs/settings-backup.md)). After every settings
+  change, at startup and hourly, the server writes a full JSON snapshot of the
+  deny lists, `serviceSettings`, per-user service overrides, mail settings,
+  the draft-mode policy and the outbound policy, with a schema version and a
+  checksum, to a separate Entra-only storage account that is versioned, under
+  a retention policy (90 days by default) and delete-locked. Sessions, the
+  MSAL cache, install nonces and agent keys are never included, so a restore
+  cannot bring back a revoked key or a signed-out session. A failed snapshot
+  never blocks the change; it raises an alert and is retried. Global
+  Administrators see the last snapshot's age in the admin console, pick a
+  time, preview the changes with anything that loosens access called out,
+  and confirm. `node dist/cli/restoreSettings.js` does the same for a fresh
+  install or when the console is down. Each restore snapshots the current
+  state first, is audited, and is safe to run again if it stops part way.
 
 - A release process: `vX.Y.Z` tags, this changelog, and
   `scripts/release-check.sh`, which CI runs on every pull request and the

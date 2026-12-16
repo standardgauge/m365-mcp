@@ -1,0 +1,197 @@
+# Settings backup and point-in-time restore
+
+Policy and per-person settings live in Azure Table Storage, which has no backup
+and no point-in-time restore. A deleted deny list, an emptied site allow-list or
+a mistyped outbound policy could only be put back from memory. The data is
+small, so the server keeps a complete copy of it every time it changes, and an
+administrator can put any copy back.
+
+It is on by default: `infra/main.bicep` and `infra/container-app.bicep` create
+the snapshot account and point the app at it. An install that predates it
+needs the steps under [Turning it on for an existing
+install](#turning-it-on-for-an-existing-install), because deployments update
+the image and never apply Bicep.
+
+## What a snapshot holds
+
+One JSON document with every row of these tables:
+
+| Table | Settings |
+|---|---|
+| `GlobalDenyList` | The administrator's deny entries, every type, including blocked sensitivity labels |
+| `UserDenyList` | Each user's own deny entries, and each agent key's narrowing entries (`key:<keyId>`) |
+| `serviceSettings` | Enabled services, read-only services, the SharePoint site allow-list, the tenant agent key policy, and anything added to the table later |
+| `UserServiceOverrides` | Per-user disabled services |
+| `UserMailConfig` | Per-user mail settings (`disable_mail_indexing`) |
+| `UserEmailSettings` | Each user's own draft/send preference |
+| `EmailOutputModePolicy` | Enforced draft mode, tenant-wide and per user |
+| `OutboundPolicy` | The outbound policy, tenant-wide and per user |
+
+Plus a `schemaVersion`, the time capture started (`takenAt`), why it was taken,
+the tenant id, and a `sha256` checksum over all of it. A restore refuses a
+document whose checksum does not match, whose schema version this build does
+not know, or whose table list differs from the one above.
+
+Left out on purpose: `mcpSessions`, `mcpMsalCache`, `mcpInstallNonces`,
+`agentKeys` and `auditLog`. Those are credentials and history, not settings.
+Restoring any of them could bring back a signed-out session or a revoked agent
+key, so no snapshot contains them and no restore touches them.
+
+What a snapshot exposes is in the [threat model](threat-model.md#6-table-storage),
+row 6.6: user object ids, display names in deny entries, folder and site paths,
+sensitivity label ids. No tokens, keys or message content.
+
+## When snapshots are taken
+
+| Reason | When |
+|---|---|
+| `change` | After every settings change, by the service that made it (`noteSettingsChanged`). A burst of changes arriving while one snapshot is being written shares the next one, which reads the tables after all of them. |
+| `startup` | Once per replica, a few seconds after it starts, or on its first request if that comes sooner. |
+| `periodic` | At most hourly. Every request, health probes included, runs a rate-limited check; if the newest snapshot in the store is an hour old, it writes one. Replicas read the same store, so between them they write about one an hour, not one each. This is what catches an edit made directly in storage. |
+| `catch-up` | At that same check, when the last recorded change is newer than every snapshot: a change snapshot failed and this one covers it. |
+| `pre-restore`, `restore` | Immediately before and after a restore. |
+| `manual` | **Take a snapshot now** in the console. |
+
+There are no timer triggers: those need `AzureWebJobsStorage`, which the
+Container App runs without. So this follows the audit purge's pattern
+(`src/services/auditLog.ts`): an in-process interval, a guard so one check runs
+at a time, and traffic to drive it. The health probe is traffic, so an idle
+instance still snapshots hourly.
+
+A snapshot runs after the change it follows has been written, and the change
+never waits for it. A failed snapshot cannot block or undo a change.
+
+## Where they are kept
+
+A storage account of its own (`infra/settings-backup.bicep`), container
+`settings-snapshots`, one blob per snapshot named
+`snapshots/<takenAt>_<sequence>_<reason>_<random>.json`:
+
+- **Entra sign-in only.** Shared-key access is off, so no account key, connection
+  string or key-signed SAS works.
+- **Versioned, with a time-based retention policy** of `settingsBackupRetentionDays`
+  (default 90). Until a snapshot is that old nobody can change or delete it,
+  including the app and a subscription Owner. The policy is created Unlocked,
+  because Azure allows nothing else, and locked at go-live; once Locked it can be
+  lengthened and never shortened or removed.
+- **A `CanNotDelete` lock** on the account.
+- **A lifecycle rule** deletes snapshots a day after retention ends.
+- The app's runtime identity holds Storage Blob Data Contributor on the
+  container only. It writes with `If-None-Match: *`, so it never replaces a
+  snapshot, and the retention policy stops it deleting one.
+
+The server talks to Blob Storage with a few REST calls over the same managed
+identity token it uses for tables (`src/services/settingsSnapshotStore.ts`).
+
+| Setting | Meaning |
+|---|---|
+| `SETTINGS_BACKUP_BLOB_ENDPOINT` | `https://<account>.blob.core.windows.net`. Set by the templates. Unset means backup is off. |
+| `SETTINGS_BACKUP_CONTAINER` | Container name, default `settings-snapshots`. |
+| `SETTINGS_BACKUP_RETENTION_DAYS` | The retention the account was deployed with. Shown in the console; changes nothing. |
+| `SETTINGS_BACKUP_DIR` | A local directory, used when no endpoint is set. For local development only. |
+
+## Knowing it works
+
+**The console.** The Settings Backup section, Global Administrators only,
+shows the last snapshot's age and reason. It turns to **Attention** when backup
+is not configured, when there is no snapshot, when the newest is over two hours
+old, or when a change has no snapshot after it.
+
+**The alert.** When a change is left without a snapshot the server logs
+`[settingsBackup] ALERT settings change has no snapshot` and writes an audit row
+with operation `settings.backup` and result `denied`. The templates create a
+Log Analytics alert rule on that row, `<account>-change-without-snapshot`;
+attach an action group with `settingsBackupAlertActionGroupId` so it reaches
+someone. The change marker it is checked against lives in the
+`settingsBackupState` table, which is status, not a setting.
+
+## Restoring
+
+A restore makes every snapshot table equal to the chosen snapshot: rows it has
+are written back exactly, rows it lacks are deleted. Nothing else is touched.
+
+### From the console
+
+1. Sign in as a Global Administrator and open **Settings Backup**.
+2. Pick the date and time to go back to, in your browser's time zone, and
+   **Preview**. The server finds the newest snapshot at or before that time
+   and lists every change a restore would make.
+3. Read the changes marked **Loosens access**. These give someone access, or a
+   freedom, they do not have now: a deny entry removed, a service enabled or
+   made writable, a site allowed, draft mode or mail indexing lifted, an
+   outbound channel relaxed, agent keys allowed again or widened. A setting the
+   build does not recognise is marked too.
+4. If any are marked, tick the box that says you have read them. Then
+   **Restore these settings**.
+
+The confirm carries a digest of the settings as the preview saw them. If
+anything changed in between, the server refuses and asks for a new preview, so
+nobody confirms a diff that is no longer the one that would run.
+
+Only a Global Administrator's browser session reaches these routes. Agent keys
+and installed clients authenticate with bearer tokens, which the console routes
+refuse (`authenticateConsoleRequest`).
+
+### With the command
+
+For a fresh install, or when the console is down. It runs the same checks.
+
+Inside the running app, which has the identity and settings already:
+
+```bash
+az containerapp exec -n "$APP" -g "$RG" --command "node dist/cli/restoreSettings.js --list"
+az containerapp exec -n "$APP" -g "$RG" --command "node dist/cli/restoreSettings.js --at 2026-01-31T17:00:00Z"
+az containerapp exec -n "$APP" -g "$RG" \
+  --command "node dist/cli/restoreSettings.js --at 2026-01-31T17:00:00Z --yes --by ops@example.com --allow-loosening"
+```
+
+Without `--yes` it prints the changes, loosening ones marked `LOOSENS`, and
+writes nothing. `--yes` needs `--by`, which goes in the audit log, and refuses
+loosening changes unless `--allow-loosening` is given.
+
+From a workstation, when no replica will start: install Node 22, `npm ci` and
+`npm run build` in a checkout of the deployed commit, then sign in with an
+account that holds Storage Table Data Contributor on the settings account and
+Storage Blob Data Contributor on the snapshot container:
+
+```bash
+export AZURE_STORAGE_TABLE_ENDPOINT=https://<settings-account>.table.core.windows.net
+export SETTINGS_BACKUP_BLOB_ENDPOINT=https://<snapshot-account>.blob.core.windows.net
+export AZURE_TENANT_ID=<tenant id>
+export AZURE_STORAGE_ACCESS_TOKEN=$(az account get-access-token --resource https://storage.azure.com/ --query accessToken -o tsv)
+node dist/cli/restoreSettings.js --at 2026-01-31T17:00:00Z
+```
+
+To restore a snapshot you downloaded (`az storage blob download --auth-mode login`),
+pass `--file snapshot.json`, and `--dir <path>` if there is no snapshot store to
+write the pre-restore snapshot to. A snapshot recorded for another tenant is
+refused unless `--force-tenant` is given.
+
+### What every restore does
+
+- **Snapshots the current settings first** (`pre-restore`) and refuses to
+  start if it cannot, so every restore can itself be undone by restoring that
+  snapshot.
+- **Audits** the start, the end, and any refusal or failure as
+  `policy.settings.restore`, naming the snapshot and the pre-restore snapshot.
+- **Tightens before it loosens.** Changes that do not loosen access are written
+  first, one row at a time, each an idempotent upsert or delete. A restore cut
+  short is never looser than where it started.
+- **Is safe to run again.** A second run recomputes the difference and writes
+  what is left. A restore that already finished changes nothing.
+- **Never brings back a revoked agent key or a signed-out session**, because
+  neither is in any snapshot. A key revoked after the snapshot keeps its
+  `revokedAt`; a session row deleted by sign-out stays deleted. If the
+  snapshot predates a change to the tenant agent key policy, the preview shows
+  that change like any other and marks it if it loosens.
+
+Two administrators restoring at once are not coordinated. The digest check
+catches most of it, because the second preview's state no longer matches;
+afterwards, read the audit log.
+
+## Turning it on for an existing install
+
+Deployments push a new image and never apply Bicep, so an install that
+predates this feature runs with backup off until these steps are done. The
+console says so. The full procedure, with checks, is under [Settings
+backup](operations-runbook.md#settings-backup) in the operations runbook.

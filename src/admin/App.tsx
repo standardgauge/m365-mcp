@@ -12,6 +12,7 @@ import OutboundPolicy from './components/OutboundPolicy';
 import AgentKeyPolicy from './components/AgentKeyPolicy';
 import AuditLog from './components/AuditLog';
 import ReadinessChecks from './components/ReadinessChecks';
+import SettingsBackup from './components/SettingsBackup';
 import { readRuntimeConfig } from './runtimeConfig';
 
 // Instance display name is injected by the Azure Function serving index.html.
@@ -221,6 +222,11 @@ function AppContent() {
             <CollapsibleSection storageKey="global-deny-list" title="Global Deny List" defaultCollapsed>
               <DenyListManager key={adminRefreshKey} scope="global" userId={userId} readOnly={!isGlobalAdmin} addedByName={accountName} bare />
             </CollapsibleSection>
+            {isGlobalAdmin && (
+              <CollapsibleSection storageKey="settings-backup" title="Settings Backup">
+                <SettingsBackup />
+              </CollapsibleSection>
+            )}
             <CollapsibleSection storageKey="audit-log" title="Audit Log" defaultCollapsed={false}>
               <AuditLog />
             </CollapsibleSection>

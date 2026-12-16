@@ -1,0 +1,252 @@
+import { getTableClient, isStorageConfigured } from './storageClient.js';
+import { auditTenantId, logAccess } from './auditLog.js';
+import { captureSnapshot, canonicalJson } from './settingsSnapshot.js';
+import type { SettingsSnapshot, SnapshotReason } from './settingsSnapshot.js';
+import { configuredSnapshotStore, listSnapshotRefs, nextSnapshotSequence, snapshotName } from './settingsSnapshotStore.js';
+import type { SnapshotRef, SnapshotStore } from './settingsSnapshotStore.js';
+
+/**
+ * Automatic settings backup. docs/settings-backup.md has the design; in short:
+ *
+ *  - After every settings change, the service that made it calls
+ *    noteSettingsChanged. That records the change time and writes a full
+ *    snapshot. It never throws and the caller never waits on it, so a failed
+ *    snapshot cannot block or undo the change it follows.
+ *  - maybeSnapshotSettings runs at startup and from every request, at most
+ *    once per SNAPSHOT_INTERVAL_MS per process. It writes a snapshot when the
+ *    newest one in the store is older than the interval (several replicas
+ *    therefore write about one an hour between them, not one each) and at
+ *    once when a recorded change has no snapshot after it. That catches edits
+ *    made directly in storage and retries a change snapshot that failed.
+ *
+ * This is the audit purge's pattern (auditLog.ts), not a timer trigger: timer
+ * triggers need AzureWebJobsStorage, which the Container App runs without.
+ *
+ * The change marker lives in table settingsBackupState. It is status, not a
+ * setting, and is not in any snapshot.
+ */
+
+export const SNAPSHOT_INTERVAL_MS = 60 * 60 * 1000;
+const STATE_TABLE = 'settingsBackupState';
+const STATE_PARTITION = 'state';
+const LAST_CHANGE_ROW = 'lastChange';
+const LOG = '[settingsBackup]';
+/**
+ * Prefix of the line logged when a settings change is left without a
+ * snapshot. The runbook's Log Analytics alert matches on it, as well as on the
+ * audit row written alongside.
+ */
+export const BACKUP_ALERT_MARKER = 'ALERT settings change has no snapshot';
+export const BACKUP_AUDIT_OPERATION = 'settings.backup';
+
+/** True when the server writes snapshots: storage and a snapshot store are both configured. */
+export function isSettingsBackupConfigured(): boolean {
+  return isStorageConfigured() && configuredSnapshotStore() !== null;
+}
+
+// ── Change marker ────────────────────────────────────────────────────────────
+
+async function ensureStateTable(): Promise<void> {
+  try {
+    await getTableClient(STATE_TABLE).createTable();
+  } catch (err) {
+    if ((err as { statusCode?: number }).statusCode !== 409) throw err;
+  }
+}
+
+export interface LastChange { changedAt: string; operation: string }
+
+async function recordChange(change: LastChange): Promise<void> {
+  await ensureStateTable();
+  await getTableClient(STATE_TABLE).upsertEntity({
+    partitionKey: STATE_PARTITION,
+    rowKey: LAST_CHANGE_ROW,
+    changedAt: change.changedAt,
+    operation: change.operation,
+  }, 'Replace');
+}
+
+export async function readLastChange(): Promise<LastChange | null> {
+  await ensureStateTable();
+  try {
+    const e = await getTableClient(STATE_TABLE).getEntity<{ changedAt?: unknown; operation?: unknown }>(STATE_PARTITION, LAST_CHANGE_ROW);
+    if (typeof e.changedAt !== 'string') return null;
+    return { changedAt: e.changedAt, operation: typeof e.operation === 'string' ? e.operation : '' };
+  } catch (err) {
+    if ((err as { statusCode?: number }).statusCode === 404) return null;
+    throw err;
+  }
+}
+
+// ── Writing snapshots ────────────────────────────────────────────────────────
+
+/** Capture the settings and write them to `store`. Throws on any failure. */
+export async function writeSnapshot(
+  store: SnapshotStore,
+  reason: SnapshotReason,
+  opts: { operation?: string; now?: () => Date } = {},
+): Promise<{ name: string; snapshot: SettingsSnapshot }> {
+  const seq = nextSnapshotSequence();
+  const snapshot = await captureSnapshot(reason, opts);
+  const name = snapshotName(snapshot.takenAt, reason, seq);
+  await store.put(name, canonicalJson(snapshot));
+  console.log(`${LOG} Wrote ${reason} snapshot ${name} to ${store.location} (${snapshot.checksum})`);
+  return { name, snapshot };
+}
+
+function alertNoSnapshot(operation: string, err: unknown): void {
+  const message = err instanceof Error ? err.message : String(err);
+  console.error(`${LOG} ${BACKUP_ALERT_MARKER}: after ${operation || 'an unknown change'}: ${message}`);
+  logAccess({
+    tenantId: auditTenantId(),
+    userId: 'system',
+    userEmail: '',
+    operation: BACKUP_AUDIT_OPERATION,
+    resource: operation || undefined,
+    result: 'denied',
+    reason: `${BACKUP_ALERT_MARKER}: ${message}`,
+    source: 'http',
+  });
+}
+
+// One chain per process. A change that arrives while a snapshot is being
+// written queues one more behind it; any number of changes arriving meanwhile
+// share that one, since it reads the tables after all of them.
+let chain: Promise<void> = Promise.resolve();
+let queued: { operation: string } | null = null;
+
+/**
+ * Record that a setting changed and snapshot it. Call after the write has
+ * succeeded. Returns at once and never throws.
+ */
+export function noteSettingsChanged(operation: string): void {
+  try {
+    if (!isSettingsBackupConfigured()) return;
+  } catch {
+    return;
+  }
+  const changedAt = new Date().toISOString();
+  recordChange({ changedAt, operation }).catch((err: unknown) => {
+    console.error(`${LOG} Could not record the change marker:`, err instanceof Error ? err.message : err);
+  });
+  if (queued) {
+    queued.operation = operation;
+    return;
+  }
+  const pending = { operation };
+  queued = pending;
+  chain = chain.then(async () => {
+    queued = null;
+    const store = configuredSnapshotStore();
+    if (!store) return;
+    try {
+      await writeSnapshot(store, 'change', { operation: pending.operation });
+    } catch (err) {
+      alertNoSnapshot(pending.operation, err);
+    }
+  });
+}
+
+// ── Startup and hourly ───────────────────────────────────────────────────────
+
+let lastCheckStartedAt = 0;
+let checkInFlight: Promise<void> | null = null;
+
+/**
+ * Decide whether a periodic snapshot is due and write it. Exported for tests
+ * and the console; maybeSnapshotSettings is the rate-limited entry point.
+ */
+export async function runSnapshotCheck(store: SnapshotStore, reason: 'startup' | 'periodic', nowMs: number = Date.now()): Promise<string | null> {
+  const [refs, change] = await Promise.all([listSnapshotRefs(store), readLastChange()]);
+  const latest = refs[0];
+  const latestMs = latest ? Date.parse(latest.takenAt) : 0;
+  const uncovered = change !== null && Date.parse(change.changedAt) > latestMs;
+  let why: SnapshotReason | null = null;
+  if (uncovered) why = 'catch-up';
+  else if (reason === 'startup') why = 'startup';
+  else if (nowMs - latestMs >= SNAPSHOT_INTERVAL_MS) why = 'periodic';
+  if (!why) return null;
+  try {
+    const { name } = await writeSnapshot(store, why, { operation: uncovered ? change?.operation : undefined });
+    return name;
+  } catch (err) {
+    if (uncovered) alertNoSnapshot(change?.operation ?? '', err);
+    throw err;
+  }
+}
+
+/**
+ * Start a snapshot check if backup is configured, none is running in this
+ * process, and the last one started more than SNAPSHOT_INTERVAL_MS ago. The
+ * first call in a process is the startup snapshot. Fire-and-forget; never
+ * throws.
+ */
+export function maybeSnapshotSettings(nowMs: number = Date.now()): void {
+  try {
+    if (checkInFlight || !isSettingsBackupConfigured()) return;
+  } catch {
+    return;
+  }
+  if (lastCheckStartedAt !== 0 && nowMs - lastCheckStartedAt < SNAPSHOT_INTERVAL_MS) return;
+  const reason = lastCheckStartedAt === 0 ? 'startup' : 'periodic';
+  lastCheckStartedAt = nowMs;
+  const store = configuredSnapshotStore();
+  if (!store) return;
+  checkInFlight = runSnapshotCheck(store, reason, nowMs)
+    .then(() => undefined)
+    .catch((err: unknown) => {
+      console.error(`${LOG} ${reason} snapshot failed:`, err instanceof Error ? err.message : err);
+    })
+    .finally(() => {
+      checkInFlight = null;
+    });
+}
+
+/** Wait for every snapshot this process has started. For tests and the restore command. */
+export async function flushSettingsBackup(): Promise<void> {
+  await chain;
+  if (checkInFlight) await checkInFlight;
+}
+
+/** Test hook: forget the last check so the next maybeSnapshotSettings runs as at startup. */
+export function resetSettingsBackupStateForTests(): void {
+  lastCheckStartedAt = 0;
+  checkInFlight = null;
+  queued = null;
+  chain = Promise.resolve();
+}
+
+// ── Status ───────────────────────────────────────────────────────────────────
+
+export interface SettingsBackupStatus {
+  configured: boolean;
+  location: string | null;
+  /** Days snapshots are kept, as the deployment declares it. Informational. */
+  retentionDays: number | null;
+  lastSnapshot: (SnapshotRef & { ageSeconds: number }) | null;
+  lastChange: LastChange | null;
+  /** True when the latest recorded change is newer than every snapshot. */
+  changeWithoutSnapshot: boolean;
+  error?: string;
+}
+
+export function backupRetentionDays(): number | null {
+  const raw = process.env.SETTINGS_BACKUP_RETENTION_DAYS?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  return Number(raw);
+}
+
+export async function settingsBackupStatus(nowMs: number = Date.now()): Promise<SettingsBackupStatus> {
+  const store = isStorageConfigured() ? configuredSnapshotStore() : null;
+  const base = { configured: store !== null, location: store?.location ?? null, retentionDays: backupRetentionDays() };
+  if (!store) return { ...base, lastSnapshot: null, lastChange: null, changeWithoutSnapshot: false };
+  const [refs, lastChange] = await Promise.all([listSnapshotRefs(store), readLastChange()]);
+  const latest = refs[0] ?? null;
+  const latestMs = latest ? Date.parse(latest.takenAt) : 0;
+  return {
+    ...base,
+    lastSnapshot: latest ? { ...latest, ageSeconds: Math.max(0, Math.round((nowMs - latestMs) / 1000)) } : null,
+    lastChange,
+    changeWithoutSnapshot: lastChange !== null && Date.parse(lastChange.changedAt) > latestMs,
+  };
+}

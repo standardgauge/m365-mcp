@@ -48,7 +48,8 @@ describe('Table Storage clients come from storageClient.ts', () => {
       createTable: async () => undefined,
       getEntity: async () => { throw Object.assign(new Error('not found'), { statusCode: 404 }); },
     }));
-    jest.doMock('../services/storageClient.js', () => ({ getTableClient }));
+    // isStorageConfigured: outboundPolicy reaches it through the settings backup hook.
+    jest.doMock('../services/storageClient.js', () => ({ getTableClient, isStorageConfigured: () => false }));
     const { getOutboundPolicy } = await import('../services/outboundPolicy.js');
     const policy = await getOutboundPolicy('tenant-a', { scope: 'tenant' });
     expect(getTableClient).toHaveBeenCalledWith('OutboundPolicy');
