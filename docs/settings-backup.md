@@ -86,17 +86,34 @@ answers `409` while a restore runs, and a background check skips that turn.
 
 A holder keeps the lease by renewing it: a heartbeat every third of the lease's
 length, and again just before each step that is only right if the lease was
-held throughout (storing a snapshot, each write of a restore). Each renewal is
+held throughout: storing a snapshot, each write of a restore, and each
+settings write, which renews it immediately before every storage call that
+changes a settings row. Each renewal is
 conditional on the ETag of the holder's own last write to the lease row, and
 taking over an expired lease rewrites that row, so a renewal that succeeds
 proves nobody else held the lease in between. A holder that stalled past its
 lease and was taken over finds out at that renewal and stops: a capture stores
-nothing, a write's snapshot is left to the `catch-up` its change marker
-triggers (with the alert), and a restore stops before its next write.
+nothing, a settings write is refused with `409` before it changes anything,
+a write's snapshot that lost the lease after its write is left to the
+`catch-up` its change marker triggers (with the alert), and a restore stops
+before its next write.
+
+### What the lease does not cover
 
 Table Storage cannot make a write to a settings row conditional on the lease
-row, so a request already in flight when its holder loses the lease still
-lands. A snapshot does not depend on the lease for being right, though. The
+row, so the renewal and the write it guards are two requests. A renewal
+restarts the lease's full length (a minute for a write), and the heartbeat
+keeps renewing while the write runs, so another holder can take the lease
+over only if that one storage request outlives the whole lease and every
+heartbeat during it fails as well: a replica cut off from storage, or frozen,
+whose request still reaches storage more than a minute later. That write
+lands under the new holder. If the new holder has already captured its own
+change, there is no snapshot of the state between the two writes; the stale
+holder's own snapshot is refused, it alerts, and its change marker makes the
+next check take a `catch-up` of the combined state. This is the one case
+where a committed change can lack a restore point of its own, and it is the
+limit of what Table Storage allows without moving every setting into one
+partition and writing it in a transaction with the lease. A snapshot does not depend on the lease for being right, though. The
 tables are read one after another, so a capture reads all of them twice,
 collecting every row's ETag, and keeps the result only when the two reads
 agree row for row and ETag for ETag. Every write gives a row a new ETag, even
@@ -223,12 +240,17 @@ refused unless `--force-tenant` is given.
   `policy.settings.restore`, naming the snapshot and the pre-restore snapshot.
 - **Tightens before it loosens.** Changes that do not loosen access are written
   first, one row at a time, each an idempotent upsert or delete. A restore cut
-  short before its first loosening change is no looser than where it started.
-  One cut short after that has applied some of the loosening changes that were
-  acknowledged and not the rest, so it **can be looser than where it
-  started**. The console, the restore command and the audit row say which
-  case it is: how many changes landed, and how many of the acknowledged
-  loosening changes among them. Run the restore again to finish it, or
+  short before it sent its first loosening write is no looser than where it
+  started. One cut short after that may have applied some of the loosening
+  changes that were acknowledged and not the rest, so it **can be looser than
+  where it started**. A write whose response was lost, timed out or came back
+  as a server error may have committed even though it reported failure, so
+  the restore counts it as uncertain rather than as not applied; if it was a
+  loosening change, the restore says settings may be looser. Only a refusal
+  storage actually answered (a failed condition) counts as not written. The
+  console, the restore command and the audit row say which case it is: how
+  many changes landed, how many of the acknowledged loosening changes among
+  them, and whether one more may have landed. Run the restore again to finish it, or
   restore the `pre-restore` snapshot to undo it.
 - **Is safe to run again.** A second run recomputes the difference and writes
   what is left. A restore that already finished changes nothing.

@@ -95,6 +95,8 @@ afterAll(() => {
 beforeEach(() => {
   memoryTables.clear();
   memoryTables.beforeWrite = null;
+  memoryTables.afterWrite = null;
+  memoryTables.beforeGet = null;
   memoryTables.beforeList = null;
   store = new MemorySnapshotStore();
   setSnapshotStoreForTests(store);
@@ -487,7 +489,31 @@ describe('every capture under one fenced lease', () => {
     expect((await newest('change'))!.tables.serviceSettings).toHaveLength(2);
   });
 
-  it('a write whose lease is taken over before its snapshot stores none, alerts, and is caught up', async () => {
+  it('refuses a stalled write whose lease was taken over, before it changes anything', async () => {
+    setLeaseHeartbeatMsForTests(null); // a writer stalled long enough to miss its renewals
+    let fired = false;
+    memoryTables.beforeGet = async (table) => {
+      // setOutboundPolicy has taken the lease and is reading the row it will change.
+      if (table !== 'OutboundPolicy' || fired) return;
+      fired = true;
+      setNow(T0 + WRITE_LOCK_TTL_MS + 1);
+      // Another replica takes the expired lease over and makes a real settings change, with its snapshot.
+      await setEnabledServices(TENANT, ['mail']);
+    };
+    await expect(setOutboundPolicy(TENANT, { scope: 'tenant' }, { teamsMessages: 'block' }, 'admin')).rejects.toThrow(SettingsLeaseLost);
+    memoryTables.beforeGet = null;
+    // The stale write never landed, so the successor's snapshot is the whole truth: no restore point is missing.
+    expect(memoryTables.rows('OutboundPolicy')).toHaveLength(0);
+    const change = await newest('change');
+    expect(change!.tables.serviceSettings.map((r) => r.properties.services)).toEqual([JSON.stringify(['mail'])]);
+    expect(canonicalJson(change!.tables)).toBe(canonicalJson(await settings()));
+    expect((await settingsBackupStatus()).changeWithoutSnapshot).toBe(false);
+    // Once retried under a lease of its own, the write lands with its own snapshot.
+    await setOutboundPolicy(TENANT, { scope: 'tenant' }, { teamsMessages: 'block' }, 'admin');
+    expect((await newest('change'))!.tables.OutboundPolicy).toHaveLength(1);
+  });
+
+  it('a write still in flight when its lease is taken over stores no snapshot, alerts, and is caught up', async () => {
     const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     let fired = false;
     memoryTables.beforeWrite = (table) => {
@@ -619,7 +645,8 @@ describe('restore safety', () => {
     const err = await applyRestore(target.snapshot, { name: target.ref.name, actor: ACTOR, store, acknowledgeLoosening: true }).catch((e: unknown) => e);
     memoryTables.beforeWrite = null;
     expect(String(err)).toMatch('injected failure');
-    expect(restoreProgressOf(err)).toEqual({ applied: 2, total: 3, looseningApplied: 1, looseningTotal: 2 });
+    // The injected failure is not a refusal storage answered, so the second loosening write counts as uncertain.
+    expect(restoreProgressOf(err)).toEqual({ applied: 2, total: 3, looseningApplied: 1, looseningTotal: 2, uncertain: 'loosening' });
     // The tightening change and exactly one loosening change landed.
     expect(memoryTables.rows('GlobalDenyList')).toHaveLength(1);
     const outboundGone = memoryTables.rows('OutboundPolicy').length === 0;
@@ -636,7 +663,39 @@ describe('restore safety', () => {
   });
 
   it('says it is no looser when it stops before any loosening change', async () => {
-    expect(describeStoppedRestore({ applied: 1, total: 2, looseningApplied: 0, looseningTotal: 1 })).toMatch(/before any change that loosens access, so settings are no looser/);
+    expect(describeStoppedRestore({ applied: 1, total: 2, looseningApplied: 0, looseningTotal: 1, uncertain: null })).toMatch(/before any change that loosens access, so settings are no looser/);
+    expect(describeStoppedRestore({ applied: 1, total: 2, looseningApplied: 0, looseningTotal: 1, uncertain: 'tightening' })).toMatch(/so settings are no looser than before it started\. One more, which tightens access, .* may have landed/);
+  });
+
+  it('says it may be looser when a loosening write committed but its response was lost', async () => {
+    const target = await snapshotThenLoosenThenTighten();
+    const plan = await planRestore(target.snapshot, target.ref.name);
+    const looseningTables = new Set(plan.changes.filter((c) => c.loosens).map((c) => c.table as string));
+    expect(looseningTables.size).toBeGreaterThan(0);
+    let fired = false;
+    // The write is stored, then the connection drops before the answer arrives.
+    memoryTables.afterWrite = (table) => {
+      if (!looseningTables.has(table) || fired) return;
+      fired = true;
+      throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    };
+    const err = await applyRestore(target.snapshot, { name: target.ref.name, actor: ACTOR, store, acknowledgeLoosening: true }).catch((e: unknown) => e);
+    memoryTables.afterWrite = null;
+    expect(String(err)).toMatch('socket hang up');
+    const progress = restoreProgressOf(err);
+    expect(progress).toMatchObject({ looseningApplied: 0, uncertain: 'loosening' });
+    // The loosening change did land.
+    expect(memoryTables.rows('EmailOutputModePolicy')[0].enforceDraft).toBe(false);
+    const words = describeStoppedRestore(progress);
+    expect(words).toMatch(/may now be looser than before it started/);
+    expect(words).not.toMatch(/no looser/);
+    await new Promise((r) => setImmediate(r));
+    expect(memoryTables.rows('auditLog').some((r) => r.operation === 'policy.settings.restore' && r.result === 'denied' && String(r.reason).includes('may now be looser'))).toBe(true);
+    // What may have been written gets a snapshot like any other change.
+    expect((await listSnapshotRefs(store)).some((r) => r.reason === 'change' && r.takenAt > target.ref.takenAt)).toBe(true);
+    // Running it again finishes the job.
+    await applyRestore(target.snapshot, { name: target.ref.name, actor: ACTOR, store, acknowledgeLoosening: true });
+    expect(canonicalJson(await settings())).toBe(canonicalJson(target.snapshot.tables));
   });
 });
 
@@ -729,9 +788,12 @@ describe('restore against concurrent writers', () => {
       fired = true;
       writeFromAnotherReplica('EmailOutputModePolicy', TENANT, '__tenant__', { enforceDraft: true, updatedBy: 'other-replica' });
     };
-    await expect(applyRestore(target.snapshot, { name: null, actor: ACTOR, store, acknowledgeLoosening: true, expectedCurrentDigest: plan.currentDigest }))
-      .rejects.toThrow(RestoreInterrupted);
+    const err = await applyRestore(target.snapshot, { name: null, actor: ACTOR, store, acknowledgeLoosening: true, expectedCurrentDigest: plan.currentDigest })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RestoreInterrupted);
     memoryTables.beforeWrite = null;
+    // Storage refused the conditional write, so it is known not to have landed.
+    expect(restoreProgressOf(err)).toMatchObject({ uncertain: null });
     // The newer write survives; the restore's loosening change did not run over it.
     const policy = memoryTables.rows('EmailOutputModePolicy')[0];
     expect(policy.enforceDraft).toBe(true);

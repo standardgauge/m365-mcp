@@ -171,7 +171,7 @@ export async function setEmailOutputModePolicy(
   enforceDraft: boolean,
   setBy: string,
 ): Promise<EmailOutputModePolicy> {
-  return withSettingsWrite('EmailOutputModePolicy', async () => {
+  return withSettingsWrite('EmailOutputModePolicy', async (fence) => {
     await ensureTable(POLICY_TABLE);
     const client = getTableClient(POLICY_TABLE);
     const policy: EmailOutputModePolicy = {
@@ -184,6 +184,7 @@ export async function setEmailOutputModePolicy(
       rowKey: target.scope === 'tenant' ? TENANT_POLICY_ROW_KEY : target.userId,
       ...policy,
     };
+    await fence();
     await client.upsertEntity(entity, 'Replace');
     return policy;
   });
@@ -233,7 +234,7 @@ export async function setUserEmailSettings(
   userId: string,
   settings: { emailOutputMode: EmailOutputMode },
 ): Promise<void> {
-  return withSettingsWrite('UserEmailSettings', async () => {
+  return withSettingsWrite('UserEmailSettings', async (fence) => {
     await ensureTable();
     const client = getTableClient();
     const entity: TableEntity = {
@@ -241,6 +242,7 @@ export async function setUserEmailSettings(
       rowKey: userId,
       emailOutputMode: settings.emailOutputMode,
     };
+    await fence();
     await client.upsertEntity(entity, 'Replace');
   });
 }

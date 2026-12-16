@@ -20,6 +20,13 @@ class MemoryTables {
   readonly tables = new Map<string, Map<string, Entity>>();
   /** Called before every write; throw from it to inject a failure. */
   beforeWrite: ((table: string, op: string, entity: { partitionKey: string; rowKey: string }) => void) | null = null;
+  /**
+   * Called after a write has been stored; throw from it to model a write that
+   * committed but whose response was lost.
+   */
+  afterWrite: ((table: string, op: string, entity: { partitionKey: string; rowKey: string }) => void) | null = null;
+  /** Awaited before every single-row read; use it to stall a caller between taking the lease and writing. */
+  beforeGet: ((table: string) => void | Promise<void>) | null = null;
   /** Awaited before every list of a table; use it to land a write in the middle of a multi-table read. */
   beforeList: ((table: string) => void | Promise<void>) | null = null;
   private clock = 0;
@@ -79,6 +86,7 @@ class FakeTableClient {
   }
 
   async getEntity(pk: string, rk: string): Promise<Entity> {
+    await memoryTables.beforeGet?.(this.name);
     const e = memoryTables.table(this.name).get(key(pk, rk));
     if (!e) throw notFound();
     return structuredClone(e);
@@ -87,6 +95,7 @@ class FakeTableClient {
   private write(op: string, entity: Entity, next: Entity): void {
     memoryTables.beforeWrite?.(this.name, op, entity);
     memoryTables.table(this.name).set(key(entity.partitionKey, entity.rowKey), memoryTables.stamp(next));
+    memoryTables.afterWrite?.(this.name, op, entity);
   }
 
   async createEntity(entity: Entity): Promise<void> {
@@ -118,6 +127,7 @@ class FakeTableClient {
     if (!existing) throw notFound();
     checkEtag(existing, opts.etag);
     t.delete(key(pk, rk));
+    memoryTables.afterWrite?.(this.name, 'delete', { partitionKey: pk, rowKey: rk });
   }
 
   listEntities(opts: { queryOptions?: { filter?: string } } = {}): AsyncIterable<Entity> {

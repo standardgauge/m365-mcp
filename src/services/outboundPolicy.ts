@@ -182,7 +182,7 @@ export async function setOutboundPolicy(
   modes: Partial<OutboundModes>,
   setBy: string,
 ): Promise<OutboundPolicy> {
-  return withSettingsWrite('OutboundPolicy', async () => {
+  return withSettingsWrite('OutboundPolicy', async (fence) => {
     await ensureTable();
     const current = await readRow(tenantId, rowKeyFor(target));
     const policy: OutboundPolicy = {
@@ -193,6 +193,7 @@ export async function setOutboundPolicy(
       updatedBy: setBy,
     };
     const entity: TableEntity = { partitionKey: tenantId, rowKey: rowKeyFor(target), ...policy };
+    await fence();
     await getTableClient().upsertEntity(entity, 'Replace');
     return policy;
   });

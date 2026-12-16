@@ -45,11 +45,13 @@ forward on its image alone.
   install or when the console is down. Each restore snapshots the current
   state first, is audited, and finishes when run again if it stops part way;
   one stopped after some of its acknowledged loosening changes says how many
-  landed. Settings writes on every replica run one at a time under a shared
+  landed, and counts a write that failed without a definite answer from
+  storage as one that may have landed. Settings writes on every replica run one at a time under a shared
   lease that is held until the change's snapshot is stored, so each snapshot
   is exactly the state its change left. Startup, periodic, catch-up and
   manual snapshots hold the same lease while they read. Every holder renews
-  it and checks it still holds it before acting on it, and each capture reads
+  it and checks it still holds it before acting on it, a settings write
+  immediately before each change it makes, and each capture reads
   the settings twice and keeps only a read that did not change under it. A
   restore holds the same lease, writes
   each row only if it is unchanged since it was read, and stops rather than

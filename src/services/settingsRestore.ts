@@ -44,10 +44,13 @@ import type { TenantAgentKeyPolicy } from './agentKeys.js';
  * refuses to start if it cannot, so every restore can itself be undone. It
  * writes the changes that tighten access first and those that loosen it last,
  * one row at a time, each an idempotent upsert or delete. A restore stopped
- * before its first loosening change is no looser than where it started. One
- * stopped after that has applied some of the loosening changes the person
- * acknowledged and not the rest, so it can be looser than where it started;
- * RestoreStopped says how many, and the console and the command say so.
+ * before it sent its first loosening write is no looser than where it
+ * started. One stopped after that may have applied some of the loosening
+ * changes the person acknowledged and not the rest, so it can be looser than
+ * where it started; RestoreProgress says how many landed, and whether the
+ * write it stopped on failed without a definite answer (a write whose
+ * response was lost may still have committed), and the console and the
+ * command say so.
  * Either way, running it again recomputes the remaining difference and
  * finishes the job, and the pre-restore snapshot undoes it.
  */
@@ -389,6 +392,13 @@ export interface RestoreProgress {
   looseningApplied: number;
   /** Loosening changes in the whole restore. */
   looseningTotal: number;
+  /**
+   * The change whose write failed without a definite answer from storage
+   * (a lost response, a timeout, a server error), or null when none did.
+   * Such a write may have committed, so it is not counted in `applied` but
+   * is not assumed to be absent either.
+   */
+  uncertain: 'tightening' | 'loosening' | null;
 }
 
 /**
@@ -398,10 +408,12 @@ export interface RestoreProgress {
  */
 export function describeStoppedRestore(progress: RestoreProgress | undefined): string {
   if (!progress) return 'The restore may be partly applied.';
-  const { applied, total, looseningApplied, looseningTotal } = progress;
+  const { applied, total, looseningApplied, looseningTotal, uncertain } = progress;
+  const maybe = uncertain === null ? '' : ` One more, which ${uncertain === 'loosening' ? 'loosens' : 'tightens'} access, failed without a definite answer from storage and may have landed.`;
   const head = `The restore stopped after ${applied} of ${total} change(s)`;
-  if (looseningApplied === 0) return `${head}, before any change that loosens access, so settings are no looser than before it started.`;
-  return `${head}, including ${looseningApplied} of the ${looseningTotal} acknowledged change(s) that loosen access, so settings may now be looser than before it started.`;
+  if (looseningApplied === 0 && uncertain !== 'loosening') return `${head}, before any change that loosens access, so settings are no looser than before it started.${maybe}`;
+  if (looseningApplied === 0) return `${head}, before any change that loosens access had certainly landed.${maybe} So settings may now be looser than before it started.`;
+  return `${head}, including ${looseningApplied} of the ${looseningTotal} acknowledged change(s) that loosen access, so settings may now be looser than before it started.${maybe}`;
 }
 
 /** The restore progress an error thrown by applyRestore carries, once it has started writing. */
@@ -525,17 +537,24 @@ async function applyUnderLease(
 
   audit(opts.actor, 'allowed', resource, `restore started: ${plan.changes.length} change(s), ${plan.loosening} loosening`, pre, snapshot.checksum);
 
-  // Tighten first, loosen last: a restore cut short before its first
-  // loosening change is no looser than where it started.
+  // Tighten first, loosen last: a restore cut short before it sends its
+  // first loosening write is no looser than where it started.
   const ordered = [...plan.changes.filter((c) => !c.loosens), ...plan.changes.filter((c) => c.loosens)];
   let applied = 0;
   let looseningApplied = 0;
+  // The change being written. Only a refusal the service answered with (a
+  // failed condition, RestoreInterrupted from applyChange) proves it did not
+  // commit; any other failure of its write leaves it uncertain.
+  let inFlight: RestoreChange | null = null;
+  let uncertain: RestoreProgress['uncertain'] = null;
   try {
     for (const table of SNAPSHOT_TABLES) await ensureTable(table);
     for (const change of ordered) {
       // Renewed before every write: past a lost lease, writers are let back in.
       await lease.assertHeld();
+      inFlight = change;
       await applyChange(change, etags);
+      inFlight = null;
       applied++;
       if (change.loosens) looseningApplied++;
     }
@@ -547,14 +566,15 @@ async function applyUnderLease(
       throw new RestoreInterrupted(`${left.length} setting(s) changed while the restore was running (${left.slice(0, 3).map((c) => `${c.table} ${c.partitionKey}/${c.rowKey}`).join(', ')}${left.length > 3 ? ', ...' : ''})`);
     }
   } catch (err) {
-    const progress: RestoreProgress = { applied, total: ordered.length, looseningApplied, looseningTotal: plan.loosening };
+    if (inFlight && !(err instanceof RestoreInterrupted)) uncertain = inFlight.loosens ? 'loosening' : 'tightening';
+    const progress: RestoreProgress = { applied, total: ordered.length, looseningApplied, looseningTotal: plan.loosening, uncertain };
     const message = err instanceof Error ? err.message : String(err);
     const stoppedEarly = err instanceof RestoreInterrupted || err instanceof SettingsLeaseLost;
     const next = stoppedEarly ? 'Preview the restore again and confirm the new diff.' : 'Run the same restore again to finish it.';
     audit(opts.actor, 'denied', resource, `restore stopped: ${message}. ${describeStoppedRestore(progress)} ${next}`, pre, snapshot.checksum);
     // Whatever was written is a settings change like any other: snapshot it.
     // With the lease lost, the marker alone is recorded and the next check catches up.
-    if (applied > 0) await noteSettingsChanged('policy.settings.restore', lease);
+    if (applied > 0 || uncertain) await noteSettingsChanged('policy.settings.restore', lease);
     if (err && typeof err === 'object') Object.assign(err, { restoreProgress: progress });
     throw err;
   }

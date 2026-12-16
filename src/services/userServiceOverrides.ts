@@ -62,13 +62,14 @@ export async function setUserServiceOverrides(
   userId: string,
   disabledServices: string[],
 ): Promise<void> {
-  return withSettingsWrite('UserServiceOverrides', async () => {
+  return withSettingsWrite('UserServiceOverrides', async (fence) => {
     await ensureTable();
     const client = getTableClient();
 
     if (disabledServices.length === 0) {
       // Clean up: delete the row when there are no overrides
       try {
+        await fence();
         await client.deleteEntity(tenantId, userId);
       } catch (err: unknown) {
         const status = (err as { statusCode?: number }).statusCode;
@@ -82,6 +83,7 @@ export async function setUserServiceOverrides(
       rowKey: userId,
       disabledServices: JSON.stringify(disabledServices),
     };
+    await fence();
     await client.upsertEntity(entity, 'Replace');
   });
 }

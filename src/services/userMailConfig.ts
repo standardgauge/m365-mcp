@@ -71,7 +71,7 @@ export async function setMailConfig(
   patch: Partial<UserMailConfig>,
   setBy: string,
 ): Promise<void> {
-  return withSettingsWrite('UserMailConfig', async () => {
+  return withSettingsWrite('UserMailConfig', async (fence) => {
     await ensureTable();
     const client = getTableClient();
 
@@ -101,6 +101,7 @@ export async function setMailConfig(
       rowKey: userId,
       config: JSON.stringify(updated),
     };
+    await fence();
     await client.upsertEntity(entity, 'Replace');
   });
 }

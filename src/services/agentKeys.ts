@@ -315,7 +315,7 @@ export async function getTenantAgentKeyPolicy(tenantId: string): Promise<TenantA
 }
 
 export async function setTenantAgentKeyPolicy(tenantId: string, policy: TenantAgentKeyPolicy): Promise<void> {
-  return withSettingsWrite('serviceSettings.agentKeyPolicy', async () => {
+  return withSettingsWrite('serviceSettings.agentKeyPolicy', async (fence) => {
     const client = settingsClient();
     await ensureTable(client);
     const entity: TableEntity = {
@@ -323,6 +323,7 @@ export async function setTenantAgentKeyPolicy(tenantId: string, policy: TenantAg
       rowKey: POLICY_ROW_KEY,
       policy: JSON.stringify(normalizeTenantAgentKeyPolicy(policy)),
     };
+    await fence();
     await client.upsertEntity(entity, 'Replace');
   });
 }

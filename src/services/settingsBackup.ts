@@ -167,6 +167,13 @@ export async function noteSettingsChanged(operation: string, lease?: SettingsLea
 }
 
 /**
+ * Checks, right before a settings mutation, that the writer may make it. A
+ * settings setter calls it immediately before every storage call that
+ * changes a settings row, and makes no such call without it.
+ */
+export type SettingsFence = () => Promise<void>;
+
+/**
  * Run one settings write and its snapshot under the settings lease. Every
  * settings setter goes through this. The lease is taken before `write` and let
  * go after the snapshot, so no other write, on any replica, lands in between:
@@ -175,17 +182,26 @@ export async function noteSettingsChanged(operation: string, lease?: SettingsLea
  * nothing is snapshotted for them; a failed snapshot is alerted on and never
  * thrown (noteSettingsChanged).
  *
- * With backup not configured there is nothing to snapshot, so the write only
+ * `write` gets the fence, and awaits it immediately before each mutation. The
+ * fence renews the lease on the condition that nobody has taken it over
+ * (assertHeld), so a writer whose lease expired while it stalled, and was
+ * taken over by another replica, throws SettingsLeaseLost (409) instead of
+ * writing. A successful renewal also restarts the lease's full length, so the
+ * mutation that follows has the whole of WRITE_LOCK_TTL_MS to land before any
+ * other holder can take over; only a single storage request outliving that,
+ * with every heartbeat during it failing, can still land after a takeover
+ * (docs/settings-backup.md, "What the lease does not cover").
+ *
+ * With backup not configured there is nothing to snapshot, so the fence only
  * checks that no restore is running.
  */
-export async function withSettingsWrite<T>(operation: string, write: () => Promise<T>): Promise<T> {
+export async function withSettingsWrite<T>(operation: string, write: (fence: SettingsFence) => Promise<T>): Promise<T> {
   if (!isSettingsBackupConfigured()) {
-    await assertSettingsWritable();
-    return write();
+    return write(() => assertSettingsWritable());
   }
   const lease = await acquireWriteLock(operation);
   try {
-    const result = await write();
+    const result = await write(() => lease.assertHeld());
     await noteSettingsChanged(operation, lease);
     return result;
   } finally {
