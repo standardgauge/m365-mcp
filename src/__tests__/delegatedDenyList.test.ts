@@ -14,6 +14,13 @@ import type { HttpRequest, InvocationContext } from '@azure/functions';
 
 const userEntries: Array<{ partitionKey: string; rowKey: string; path: string }> = [];
 
+// Settings integrity has its own suite (settingsIntegrity.test.ts). The table
+// fake here holds deny entries only, so the gate is stubbed open.
+jest.mock('../services/settingsIntegrity.js', () => ({
+  ...jest.requireActual<object>('../services/settingsIntegrity.js'),
+  enforceSettingsIntegrity: async () => undefined,
+}));
+
 jest.mock('@azure/data-tables', () => {
   const makeAsyncIterable = (rows: unknown[]) => ({
     [Symbol.asyncIterator]: async function* () {

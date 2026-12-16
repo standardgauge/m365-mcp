@@ -14,6 +14,7 @@ import { SessionStoreUnavailableError, SESSION_STORE_RETRY_AFTER_S } from '../..
 import type { UserSession } from '../../services/tokenCache.js';
 import { filterAndDisambiguateSites } from '../../services/sharepointFilter.js';
 import { getEnabledServices, getReadOnlyServices } from '../../services/serviceSettings.js';
+import { enforceSettingsIntegrity, SettingsIntegrityError } from '../../services/settingsIntegrity.js';
 import { effectiveAllowedSites, keyAllowsService, keyIsReadOnly } from '../../services/agentKeys.js';
 import { getUserServiceOverrides } from '../../services/userServiceOverrides.js';
 import { getUserEmailSettings, setUserEmailSettings, type EmailOutputMode } from '../../services/userEmailSettings.js';
@@ -3436,8 +3437,29 @@ async function handleJsonRpc(msg: any, auth: { userId: string; session: any } | 
     }
 
     try {
-      // Enforce enabledServices — reject tools for disabled service categories
       const tenantId = getTenantIdFromSession(auth!.session);
+
+      // Settings integrity — a configured tenant whose settings tables were
+      // deleted, emptied or recreated reads as unrestricted, so every call is
+      // refused until an administrator restores or confirms them.
+      try {
+        await enforceSettingsIntegrity(tenantId);
+      } catch (integrityErr: unknown) {
+        if (!(integrityErr instanceof SettingsIntegrityError)) throw integrityErr;
+        logAccess({
+          tenantId,
+          userId: auth!.userId,
+          userEmail: auth!.session.email,
+          deviceLabel: auth!.session.deviceLabel,
+          operation: toolName,
+          result: 'denied',
+          reason: integrityErr.message,
+          source: 'mcp',
+        });
+        return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: integrityErr.message }], isError: true } };
+      }
+
+      // Enforce enabledServices — reject tools for disabled service categories
       const toolService = toolServiceByName.get(toolName);
       if (toolService) {
         const enabled = await getEnabledServices(tenantId);
