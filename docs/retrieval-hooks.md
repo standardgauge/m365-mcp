@@ -136,6 +136,7 @@ the field that control needs comes from at each step.
 | Mail folder deny-list | Folder name on the call | Delta runs per folder, so the folder is checked by name before delta is called, and a denied folder is refused whole. Messages carry their folder, so nothing per item is needed. | The message is read (`id`, `parentFolderId` only). Not found, or now in a denied folder: reported gone. |
 | Sensitivity-label block | `LabelGate` drops the item, name and all | `LabelGate` on each surviving item, fail-closed. A blocked or unreadable label drops it. | Same gate. Blocked or unreadable now: reported gone. |
 | Access the user has lost | Graph refuses the read | Graph does not return it | The read fails: reported gone |
+| Source continuity across pages | One call, one source, no cursor | The cursor is bound to the caller, the agent key and the exact source, and the stored Graph link is checked against that source before it is followed (below). A mismatch is refused before any Graph call. | No cursor: each call names its source and ids |
 
 A changed item the server cannot check is dropped, never reported with less
 checking. The cost is one Graph read per changed drive item, twenty to a
@@ -144,9 +145,9 @@ checking. The cost is one Graph read per changed drive item, twenty to a
 ### `list_changes`
 
 - takes a source (a mail folder, a SharePoint drive on an allowed site, or the
-  caller's own OneDrive) and an opaque cursor, and returns ids and the next
-  cursor. Every id it returns is an upsert: the item exists and passed every
-  row above when the call was made. Delta reports no difference between created
+  caller's own OneDrive) and, after the first call, the cursor the previous
+  call returned. It returns ids and the next cursor. Every id it returns is an
+  upsert: the item exists and passed every row above when the call was made. Delta reports no difference between created
   and updated, so neither does the feed; the index tells them apart from its
   own state if it cares;
 - returns ids only, never names, paths, content or subjects. The path the
@@ -177,8 +178,48 @@ checking. The cost is one Graph read per changed drive item, twenty to a
   else. A key without `changes` gets neither. A key with `changes` still needs
   the source's own service (`mail`, `sharepoint` or `onedrive`), so a key
   narrowed to mail learns nothing about drives;
-- keep nothing between calls. The cursor is Graph's delta token, opaque, and
-  the index's own state is the index's.
+- keep nothing between calls. What has to survive between pages travels in
+  the cursor, and the index's own state is the index's.
+
+### The cursor
+
+Graph hands back each page's continuation as an absolute URL
+(`@odata.nextLink` or `@odata.deltaLink`) for one collection, and the client is
+meant to replay it unchanged. If `list_changes` took that URL from the caller
+and followed it, the source the policy checks ran against and the collection
+actually read could differ: a caller could check a permitted folder and then
+supply the delta link of a denied folder, another drive, or another user's
+mailbox, and an absolute URL the server follows is also a request-forgery
+boundary. So the caller never supplies a Graph URL.
+
+- The cursor is issued by the server. It wraps Graph's link together with the
+  caller (tenant and user object id), the agent key it was issued to, and the
+  exact source (mailbox and folder id, or site id and drive id, or the caller's
+  own drive id). The server encrypts and authenticates it with a key it holds,
+  so a cursor that was edited, forged, or built by hand fails verification, and
+  the Graph link inside is never shown to the caller.
+- On every call, before anything reaches Graph, the server checks the cursor's
+  authentication, then that its caller and agent key are the ones making this
+  call, then that its source is the source the call names. Any mismatch is
+  refused. A cursor issued to one key cannot be replayed by another key of the
+  same user, and a cursor for one folder or drive cannot continue another.
+- The source-level rows in the matrix (service, site allow-list, folder
+  deny-list by name) are then checked against that bound source, on every page,
+  not only on the first. A folder denied after the cursor was issued is refused
+  on the next page.
+- Before following the stored link, the server parses it and requires the
+  `https` scheme, the configured Graph host exactly, and the delta path of the
+  bound source: `/me/mailFolders/{folderId}/messages/delta`,
+  `/drives/{driveId}/root/delta`, or `/me/drive/root/delta`. Anything else is
+  refused, and the link is called with the caller's own token only.
+- A refused cursor is refused whole. The tool returns an error and no ids, and
+  the indexer starts that source again with no cursor and runs `reconcile` on
+  what it holds. The same happens when the server's cursor key rotates, or when
+  Graph reports the delta token expired: outstanding cursors stop working, and
+  the recovery path is the one the index already has.
+
+The cursor key is server configuration, not tenant content, so carrying page
+state in the cursor does not change what this server keeps.
 
 The indexer calls them with the user's own agent key. No application
 permissions, no service account. If the user's session lapses, the feed stops
