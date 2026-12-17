@@ -629,8 +629,10 @@ hours. Work down this list:
    `403` is the role, as above.
 4. Is the write log arriving? If `az storage blob list` shows recent snapshots
    but `StorageBlobLogs` has none, the snapshots are fine and the diagnostic
-   setting `snapshot-writes` on the account's blob service is missing or
-   pointed elsewhere. Redeploy the module to put it back.
+   setting `snapshot-writes` on the account's blob service is missing,
+   pointed elsewhere, or writing to `AzureDiagnostics` instead of the
+   resource-specific table (its destination type must be `Dedicated`).
+   Redeploy the module to put it back.
 
 The alert resolves on its own within about 15 minutes of the next snapshot
 being logged. Take one from the console once the cause is fixed.

@@ -232,6 +232,10 @@ resource snapshotWriteLogs 'Microsoft.Insights/diagnosticSettings@2021-05-01-pre
   name: 'snapshot-writes'
   properties: {
     workspaceId: logAnalyticsWorkspaceId
+    // The stale-snapshot alert reads StorageBlobLogs, the resource-specific
+    // table. Unset, rows can land in the shared AzureDiagnostics table
+    // instead, the query finds none and the alert never clears.
+    logAnalyticsDestinationType: 'Dedicated'
     logs: [
       {
         category: 'StorageWrite'
