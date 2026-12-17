@@ -137,8 +137,9 @@ jobs:
   # Contributions arrive under the repository's own licence with a Developer
   # Certificate of Origin sign-off on every commit (CONTRIBUTING.md). The script
   # walks base..head and fails on a commit with no Signed-off-by trailer, or one
-  # whose trailer names someone other than the author. Merge commits are skipped.
-  # It refuses a shallow range outright (exit 2), hence the full fetch.
+  # whose trailer names someone other than the author. Merge commits are checked
+  # like any other (`git merge --signoff` signs one), and only a real trailer
+  # counts. It refuses a shallow range outright (exit 2), hence the full fetch.
   dco:
     name: DCO Sign-off
     runs-on: ubuntu-latest
@@ -148,6 +149,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0  # the check walks base..head and exits 2 on a shallow cut
+
+      - name: The check catches what it should
+        run: bash scripts/test-dco-check.sh
 
       - name: Every commit is signed off by its author
         env:

@@ -16,7 +16,9 @@
 # resolve, no merge-base between the two, or a shallow clone whose cut falls
 # inside the range. It never fetches; a shallow clone runs `git fetch
 # --unshallow` (in CI, `fetch-depth: 0`) first.
-# Merge commits are skipped: they carry no authorship of their own.
+# Merge commits are checked like any other, since resolving a conflict writes new
+# lines. `git merge --signoff` signs one. Only a real trailer counts: a
+# Signed-off-by line in the middle of the message is prose.
 set -euo pipefail
 
 BASE="${1:?usage: dco-check.sh <base> [head]}"
@@ -46,7 +48,7 @@ if ! git merge-base "${BASE}" "${HEAD_REF}" >/dev/null 2>&1; then
   exit 2
 fi
 
-if ! commits="$(git rev-list --no-merges "${BASE}..${HEAD_REF}")"; then
+if ! commits="$(git rev-list "${BASE}..${HEAD_REF}")"; then
   echo "dco-check: git rev-list failed for ${BASE}..${HEAD_REF}." >&2
   exit 2
 fi
@@ -73,8 +75,8 @@ while read -r sha; do
   author="$(git show -s --format='%ae' "${sha}" | tr '[:upper:]' '[:lower:]')"
   subject="$(git show -s --format='%s' "${sha}")"
   signoffs="$(
-    git show -s --format='%B' "${sha}" \
-      | sed -n 's/^[Ss]igned-off-by:[[:space:]]*.*<\([^>]*\)>.*/\1/p' \
+    git show -s --format='%(trailers:key=Signed-off-by,valueonly,unfold)' "${sha}" \
+      | sed -n 's/.*<\([^>]*\)>[[:space:]]*$/\1/p' \
       | tr '[:upper:]' '[:lower:]'
   )"
 
@@ -84,7 +86,7 @@ while read -r sha; do
     continue
   fi
 
-  if ! printf '%s\n' "${signoffs}" | grep -qxF "${author}"; then
+  if ! grep -qxF "${author}" <<< "${signoffs}"; then
     echo "${sha:0:12} ${subject}: signed off by $(printf '%s' "${signoffs}" | tr '\n' ' ')" \
          "but authored by ${author}" >&2
     fail=1

@@ -13,6 +13,8 @@ npx eslint . --max-warnings 0   # lint, admin UI included; warnings fail, see be
 npm test                  # Jest, the whole server suite
 npm run test:admin        # Vitest + React Testing Library, the admin UI suite
 bash scripts/identifier-scan.sh   # no deployment-specific names in the tree
+bash scripts/test-dco-check.sh    # the DCO check still refuses what it should
+bash scripts/dco-check.sh origin/main HEAD  # every commit signed off by its author
 bash scripts/release-check.sh     # CHANGELOG.md structure and package.json version
 bash scripts/bicep-snapshots.sh   # the templates still deploy what infra/snapshots/ says
 ```
@@ -62,6 +64,9 @@ build. Delete it rather than leave it.
 - `main` is protected: pull request required, the CI checks required, squash
   merges only, no force pushes. Nothing lands on `main` without a pull request,
   including from maintainers.
+- Sign off every commit, merges included (`git commit -s`, `git merge
+  --signoff`). The sign-off address must match the author, and only a trailer
+  in the message's last paragraph counts (`CONTRIBUTING.md`).
 - Every finding in a review gets an explicit answer on the thread: fixed (with
   the commit), rebutted (with the evidence), or deferred (with the ticket).
   Silence on a finding reads as not having read the review.
