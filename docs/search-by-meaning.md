@@ -189,4 +189,15 @@ dropped before anything is read. The index never calls this server.
 - It logs no question. A test fails the build if one reaches a console line or
   an audit row.
 
+## The access test
+
+Two people whose access differs ask through the real endpoint, on every change,
+against a fake Graph that enforces who may open what and an index that holds
+more than either may open. Any trace of an item the asker can't open, in an
+answer, an error, a count, a citation or a log line, fails the build, and CI
+proves the test fails against a server with the live read removed, with the
+wrong person's sign-in, or with a refused item counted. The same cases run
+against a real tenant before a firm relies on the tool. See
+[the access test](search-by-meaning-access-test.md).
+
 See [threat model section 15](threat-model.md#15-search-by-meaning).

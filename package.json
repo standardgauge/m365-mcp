@@ -17,7 +17,8 @@
     "test": "jest",
     "test:watch": "jest --watch",
     "test:admin": "vitest run --config vitest.config.ts",
-    "check:two-replica": "node dev/two-replica-check.js"
+    "check:two-replica": "node dev/two-replica-check.js",
+    "check:access-mutations": "node dev/access-test-mutations.js"
   },
   "dependencies": {
     "@azure/data-tables": "^13.2.0",

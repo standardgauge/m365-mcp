@@ -221,6 +221,12 @@ jobs:
       - name: Run tests (exercises dist/install packaging path)
         run: npm test
 
+      # The two-person access test for search_by_meaning has to fail against
+      # a server with the live read removed, with the wrong person's sign-in,
+      # and with a refused item counted (docs/search-by-meaning-access-test.md).
+      - name: Access test catches what it should
+        run: npm run check:access-mutations
+
       - name: Verify dist/install packaging
         run: |
           for f in install-mcp.ps1.template install-mcp.sh.template m365-mcp-shim.js; do

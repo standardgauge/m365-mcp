@@ -54,6 +54,10 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   `search_by_meaning` tool, its backends, the partition list built from the
   session, the live read of every hit, the refusal codes and the keyword
   fallback
+- [Search by meaning: the access test](search-by-meaning-access-test.md) —
+  two people with different access, on every change against a fake Graph and
+  before go-live against a real site; what counts as a leak, and the mutants
+  CI proves it catches
 - [Sync-only copy](sync-copy.md) — running the image a second time with no
   tools, routes, address or sign-in, as a separate app with its own managed
   identity that the answering app never carries, and the checks that hold it
