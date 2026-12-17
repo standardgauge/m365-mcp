@@ -26,6 +26,10 @@
 // container only. It can write new snapshots and read old ones; the retention
 // policy is what stops it changing or deleting what is already there.
 //
+// With a Log Analytics workspace it also sends the account's write log there
+// and creates two alerts: a settings change left without a snapshot, and no
+// snapshot at all for staleSnapshotHours.
+//
 // Deployed by main.bicep and container-app.bicep, and on its own for an
 // existing install (docs/operations-runbook.md, Settings backup):
 //
@@ -58,11 +62,16 @@ param retentionPolicyState string = 'Unlocked'
 @description('Container the snapshots go in.')
 param containerName string = 'settings-snapshots'
 
-@description('Log Analytics workspace the audit trail goes to. When set, an alert fires on a settings change left without a snapshot.')
+@description('Log Analytics workspace the audit trail goes to. When set, the snapshot account logs its writes there, and alerts fire on a settings change left without a snapshot and on a newest snapshot older than staleSnapshotHours.')
 param logAnalyticsWorkspaceId string = ''
 
-@description('Action group the alert notifies. Optional: without one the alert still shows under Alerts in the portal.')
+@description('Action group the alerts notify. Optional: without one they still show under Alerts in the portal.')
 param alertActionGroupId string = ''
+
+@description('Hours without a new snapshot before the stale-snapshot alert fires. Snapshots are written about hourly, so the default of 3 allows two missed ones.')
+@minValue(2)
+@maxValue(48)
+param staleSnapshotHours int = 3
 
 // Storage Blob Data Contributor
 var blobDataContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
@@ -204,6 +213,92 @@ resource noSnapshotAlert 'Microsoft.Insights/scheduledQueryRules@2023-03-15-prev
           timeAggregation: 'Count'
           operator: 'GreaterThan'
           threshold: 0
+          failingPeriods: {
+            numberOfEvaluationPeriods: 1
+            minFailingPeriodsToAlert: 1
+          }
+        }
+      ]
+    }
+    actions: {
+      actionGroups: empty(alertActionGroupId) ? [] : [
+        alertActionGroupId
+      ]
+    }
+  }
+}
+
+// The account logs every blob write to the workspace. This is the storage
+// service's record, not the app's, so the alert below still fires when the app
+// writes nothing at all: stopped, failing before it can audit, or running with
+// SETTINGS_BACKUP_BLOB_ENDPOINT unset.
+//
+// Dedicated sends the rows to the resource-specific StorageBlobLogs table the
+// alert reads. Left unset, the API's default is the AzureDiagnostics table,
+// where the alert would count nothing.
+resource snapshotWriteLogs 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = if (!empty(logAnalyticsWorkspaceId)) {
+  scope: blobService
+  name: 'snapshot-writes'
+  properties: {
+    workspaceId: logAnalyticsWorkspaceId
+    logAnalyticsDestinationType: 'Dedicated'
+    logs: [
+      {
+        category: 'StorageWrite'
+        enabled: true
+      }
+    ]
+  }
+}
+
+// StorageBlobLogs does not exist in the workspace until its first row lands, and
+// a log alert whose query names a missing table fails to evaluate: it neither
+// fires nor resolves, and Azure disables it after a week of failures. That is
+// exactly the install that never writes a snapshot. A fuzzy union with an empty
+// table of the same columns skips the missing table instead of failing, so the
+// query counts 0 and the rule fires.
+var staleSnapshotQuery = 'union isfuzzy=true (datatable(TimeGenerated: datetime, AccountName: string, OperationName: string, StatusCode: string, ObjectKey: string) []), (StorageBlobLogs) | where AccountName == "${accountName}" and OperationName == "PutBlob" and StatusCode == "201" and ObjectKey startswith "/${accountName}/${containerName}/snapshots/"'
+
+// Fires when no snapshot has been stored for staleSnapshotHours, whatever the
+// cause, and resolves on its own once snapshots are logged again. A stateful
+// log alert resolves only after more than one healthy evaluation, so at a
+// 15-minute frequency that is about 30 to 45 minutes after the next snapshot.
+// Count of no rows is 0, so a silent app, a missing role or logs that stop
+// arriving all fire it rather than leave it quiet.
+//
+// Ingestion delay: StorageBlobLogs rows arrive minutes after the write (over
+// six measured). The window holds about two more hourly snapshots than it needs,
+// and every one but the newest is long ingested by the time it is evaluated, so
+// a delay only matters once snapshots have already stopped for close to the
+// whole window.
+resource staleSnapshotAlert 'Microsoft.Insights/scheduledQueryRules@2023-03-15-preview' = if (!empty(logAnalyticsWorkspaceId)) {
+  name: '${accountName}-snapshot-stale'
+  location: location
+  dependsOn: [
+    snapshotWriteLogs
+  ]
+  properties: {
+    displayName: 'Settings snapshots stopped'
+    description: 'No settings snapshot has been stored for ${staleSnapshotHours} hours. See "Settings backup" in docs/operations-runbook.md.'
+    severity: 2
+    enabled: true
+    autoMitigate: true
+    scopes: [
+      logAnalyticsWorkspaceId
+    ]
+    evaluationFrequency: 'PT15M'
+    windowSize: 'PT${staleSnapshotHours}H'
+    // StorageBlobLogs exists in the workspace only once the first row lands,
+    // so validating the query at deployment could fail on a new install. The
+    // query itself runs either way: see staleSnapshotQuery.
+    skipQueryValidation: true
+    criteria: {
+      allOf: [
+        {
+          query: staleSnapshotQuery
+          timeAggregation: 'Count'
+          operator: 'LessThan'
+          threshold: 1
           failingPeriods: {
             numberOfEvaluationPeriods: 1
             minFailingPeriodsToAlert: 1
