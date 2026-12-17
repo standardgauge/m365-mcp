@@ -313,6 +313,70 @@ module grant '${target}' = {
     });
   });
 
+  // Bicep and ARM compare resource types case-insensitively, so each type the
+  // check looks for has to be caught under any spelling Bicep accepts.
+  describe('resource types in any case', () => {
+    const DEPLOYMENT = (type: string): string => `
+resource nested '${type}@2022-09-01' = {
+  name: 'nested'
+  properties: {
+    mode: 'Incremental'
+    templateLink: {
+      uri: 'https://example.com/grant.json'
+    }
+  }
+}
+`;
+
+    it.each(['microsoft.resources/deployments', 'MICROSOFT.RESOURCES/DEPLOYMENTS', 'Microsoft.Resources/Deployments'])(
+      'refuses a deployment resource spelled %s',
+      (type) => {
+        const files = { ...real, 'main.bicep': real['main.bicep'] + DEPLOYMENT(type) };
+        expect(checkTemplates(files)).toEqual([expect.stringMatching(/^main\.bicep: line \d+: .* resource 'nested'; it deploys a template the check does not read/i)]);
+      },
+    );
+
+    it('refuses a lowercase deployment resource inside a nested module', () => {
+      const files = {
+        ...real,
+        'main.bicep': `${real['main.bicep']}\nmodule wrapper 'modules/wrapper.bicep' = {\n  name: 'wrapper'\n}\n`,
+        'modules/wrapper.bicep': DEPLOYMENT('microsoft.resources/deployments'),
+      };
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/^modules\/wrapper\.bicep: line \d+: microsoft\.resources\/deployments resource 'nested'/)]);
+    });
+
+    it('refuses a deployment script in a lowercase spelling', () => {
+      const files = {
+        ...real,
+        'main.bicep': `${real['main.bicep']}\nresource grant 'microsoft.resources/deploymentscripts@2023-08-01' = {\n  name: 'grant'\n  location: location\n  kind: 'AzureCLI'\n}\n`,
+      };
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/deployment script 'grant'/)]);
+    });
+
+    it('finds the sync identity declared in a lowercase spelling', () => {
+      const files = { ...real, 'main.bicep': real['main.bicep'] + SYNC_IDENTITY_DECL.replace('Microsoft.ManagedIdentity/userAssignedIdentities', 'microsoft.managedidentity/userassignedidentities') };
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/^main\.bicep: line \d+: declares or references the sync identity \('syncIdentity'\)/)]);
+    });
+
+    it('holds a Container App in a lowercase spelling to the answering rules', () => {
+      const files = {
+        ...real,
+        'main.bicep': `${real['main.bicep']}\nresource extra 'microsoft.app/containerapps@2024-03-01' = {\n  name: 'extra'\n  location: location\n  properties: {}\n}\n`,
+      };
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/Container App 'extra' has no identity block/)]);
+    });
+
+    it('finds a Graph resource in a lowercase spelling', () => {
+      const files = { ...real, 'main.bicep': `${real['main.bicep']}\nresource app 'microsoft.graph/applications@v1.0' = {\n  displayName: 'x'\n}\n` };
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/^main\.bicep: grants or declares a Graph application permission \(a Microsoft Graph Bicep resource\)/)]);
+    });
+
+    it('finds required resource access in any case', () => {
+      const files = { ...real, 'main.bicep': `${real['main.bicep']}\nvar access = {\n  RequiredResourceAccess: []\n}\n` };
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/^main\.bicep: grants or declares a Graph application permission \(required resource access on an app registration\)/)]);
+    });
+  });
+
   it('reads every .bicep file under infra/, at any depth', () => {
     const dir = mkdtempSync(join(tmpdir(), 'sync-identity-'));
     try {
