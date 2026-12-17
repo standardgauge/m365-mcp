@@ -455,7 +455,7 @@ describe('startup and hourly snapshots', () => {
     // Another replica's hourly check, minutes later, finds a fresh snapshot and writes nothing.
     setNow(T0 + 20 * MIN);
     expect(await runSnapshotCheck(store, 'periodic')).toBeNull();
-    // Same process within the hour: not even a check.
+    // Same process: a check once the check interval has passed, and still nothing to write.
     maybeSnapshotSettings(T0 + 20 * MIN);
     await flushSettingsBackup();
     expect(await count()).toBe(2);
@@ -465,6 +465,22 @@ describe('startup and hourly snapshots', () => {
     await flushSettingsBackup();
     expect(await count()).toBe(3);
     expect((await listSnapshotRefs(store))[0].reason).toBe('periodic');
+  });
+
+  it('never leaves much more than an hour between snapshots, though each is taken after its check started', async () => {
+    // A probe arrives every 7 seconds; the snapshot's takenAt is 9 seconds after the check that
+    // wrote it started, so an hour after that check the newest snapshot is not yet an hour old.
+    const before = (await listSnapshotRefs(store)).length;
+    for (let t = T0; t <= T0 + 6 * SNAPSHOT_INTERVAL_MS; t += 7000) {
+      setNow(t + 9000);
+      maybeSnapshotSettings(t);
+      await flushSettingsBackup();
+    }
+    const times = (await listSnapshotRefs(store)).map((r) => Date.parse(r.takenAt)).sort((a, b) => a - b).slice(before);
+    const gaps = times.slice(1).map((t, i) => t - times[i]);
+    expect(gaps.length).toBeGreaterThanOrEqual(5);
+    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(SNAPSHOT_INTERVAL_MS - 9000);
+    expect(Math.max(...gaps)).toBeLessThanOrEqual(SNAPSHOT_INTERVAL_MS + 11 * MIN);
   });
 
   it('notices an edit made directly in storage at the next hourly snapshot', async () => {
