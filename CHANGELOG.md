@@ -36,8 +36,11 @@ forward on its image alone.
   check says `allowed`, `removed` or `try_again` for each and returns no
   content. Both apply the service switches, the site allow-list, the deny-list
   and blocked labels before reading anything, and a label that can't be read
-  is `try_again`, never allowed. Neither is a tool or a route. Audit rows gain
-  the source `sync`.
+  is `try_again`, never allowed. Output is bounded by size as well as count:
+  an item is indexed only up to 100,000 characters of text and marked
+  `truncated` past that, and a batch returns at most 1,000,000 characters,
+  with the items past it `try_again` for a later batch. Neither is a tool or a
+  route. Audit rows gain the source `sync`.
 
 - Automatic settings backup with point-in-time restore
   ([docs/settings-backup.md](docs/settings-backup.md)). After every settings

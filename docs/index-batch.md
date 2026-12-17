@@ -62,7 +62,7 @@ is read, so one moved between the two reads returns nothing.
 
 | Outcome | Read | Check | Meaning |
 |---|---|---|---|
-| `changed` | Yes | | Allowed. Carries the chunks, a content version, the item's date and its names for tag matching |
+| `changed` | Yes | | Allowed. Carries the chunks, a content version, the item's date, its names for tag matching, and whether its text was cut short (`truncated`, see [size limits](#size-limits)) |
 | `allowed` | | Yes | Allowed. Nothing else |
 | `removed` | Yes | Yes | Gone, elsewhere, or refused by a control. The index deletes it |
 | `try_again` | Yes | Yes | No verdict now, with a reason code. The index keeps it and asks again |
@@ -71,7 +71,8 @@ A refusal and a deletion look the same, so the index never learns that a deny
 entry or a label exists.
 
 `try_again` covers Graph throttling or failure, policy storage that can't be
-read, a label that can't be read, and a text extraction that may succeed later.
+read, a label that can't be read, a text extraction that may succeed later,
+and an item past the batch's output budget (`batch_full`).
 **A label that can't be read is never `allowed`**, and storage that can't be
 read is never `removed`: the first would index what policy may refuse, and the
 second would empty an index during a storage outage. The index's own deadline
@@ -122,6 +123,33 @@ Chunks are numbered 0, 1, 2 in reading order. The content version is the rules'
 version (`c1`) and a SHA-256 of the chunks, so it changes whenever the text
 does and whenever the rules do. Change the rules only together with
 `CHUNKER_VERSION`, so an index re-embeds instead of mixing chunks cut two ways.
+
+## Size limits
+
+A batch of 20 is a limit on count, not size, and the items are untrusted mail
+and files. So the read bounds the text it holds and returns, and bounds it
+the same way every time, so a chunk number still means the same words on the
+live read:
+
+| Limit | Value | What happens past it |
+|---|---|---|
+| Source looked at, per item (`INDEX_ITEM_MAX_SOURCE_CHARS`) | 2,000,000 characters of the mail body as Graph returns it, HTML included, or of a text file as decoded | The rest isn't read or cleaned. The item is `truncated` |
+| Text indexed, per item (`INDEX_ITEM_MAX_CHARS`) | 100,000 characters of normalised text, about 50 chunks | Only the opening is cut. The item is `changed` with `truncated: true` |
+| Chunk text returned, per batch (`INDEX_BATCH_MAX_CHARS`) | 1,000,000 characters | Counted in the order the ids were given. An item that would pass it is `try_again` with reason `batch_full` and nothing kept; later items that fit are kept |
+
+Files still pass the extraction limits first
+([threat model section 12](threat-model.md#12-text-extraction-from-untrusted-files)):
+one over the download cap is `changed` with no chunks, and an extraction cut
+short at its character cap is `truncated`.
+
+The per-item cut is `cutIndexChunks` in
+[`indexChunks.ts`](../src/services/indexChunks.ts), and the live read has to
+call it, not `cutChunks`, so an oversized item's last chunk agrees at both
+ends. Text under the cap cuts exactly as `cutChunks` cuts it.
+
+One item is a tenth of the batch budget, so the first item of a batch always
+fits. A sync that puts `batch_full` items at the front of its next batch
+always moves on.
 
 ## Audit
 

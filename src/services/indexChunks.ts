@@ -130,6 +130,37 @@ export function cutChunks(text: string): TextChunk[] {
 }
 
 /**
+ * Most characters of an item's source text looked at: a mail body as Graph
+ * returns it, HTML included, or a text file as decoded. Anything past this is
+ * not read, so cleaning and normalising never work on more than this.
+ */
+export const INDEX_ITEM_MAX_SOURCE_CHARS = 2_000_000;
+
+/** Most characters of normalised text indexed for one item: about 50 chunks. */
+export const INDEX_ITEM_MAX_CHARS = 100_000;
+
+/** The first `max` characters of `text`, one fewer where the cut would split a surrogate pair. */
+export function headOf(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return text.slice(0, splitsPair(text, max) ? max - 1 : max);
+}
+
+/**
+ * An item's chunks under the index's per-item budget. Only the first
+ * INDEX_ITEM_MAX_CHARS characters of the normalised text are cut, so an
+ * oversized item is indexed by its opening and `truncated` says so. The cap is
+ * a pure function of the text, like the cut, so the live read gets the same
+ * chunks by calling this too. Text under the cap cuts exactly as cutChunks
+ * cuts it. The caller caps the source first (INDEX_ITEM_MAX_SOURCE_CHARS),
+ * before any cleaning, and passes on whether it did.
+ */
+export function cutIndexChunks(text: string, sourceTruncated = false): { chunks: TextChunk[]; truncated: boolean } {
+  const clean = normalizeText(text);
+  if (clean.length <= INDEX_ITEM_MAX_CHARS) return { chunks: cutChunks(clean), truncated: sourceTruncated };
+  return { chunks: cutChunks(headOf(clean, INDEX_ITEM_MAX_CHARS)), truncated: true };
+}
+
+/**
  * The version of an item's content: CHUNKER_VERSION and a SHA-256 of its
  * chunks. The same chunks always give the same version, and any change to the
  * text or to the rules gives a new one.

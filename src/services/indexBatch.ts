@@ -36,6 +36,17 @@
  * browsing. For an index that would turn removing the last site from the list
  * into indexing every site, so here a site must be on the list by name.
  *
+ * Output is bounded, so a batch of untrusted items can't hold more than a
+ * fixed amount of text however large the items are. Each item's source is
+ * looked at only up to INDEX_ITEM_MAX_SOURCE_CHARS before it is cleaned, and
+ * only INDEX_ITEM_MAX_CHARS of its normalised text is cut (indexChunks.ts); an
+ * item over either is `changed` with its opening indexed and `truncated` set.
+ * A batch read returns at most INDEX_BATCH_MAX_CHARS of chunk text, counted in
+ * the order given; an item past that is `try_again` (`batch_full`). So a batch
+ * retains at most INDEX_BATCH_MAX_ITEMS × INDEX_ITEM_MAX_CHARS of chunk text
+ * while it runs, plus the raw bodies or files of the INDEX_BATCH_CONCURRENCY
+ * items in flight, and returns at most INDEX_BATCH_MAX_CHARS.
+ *
  * Off by default. Both functions refuse with IndexSyncDisabledError unless
  * INDEX_SYNC_ENABLED is `true`, and with it off nothing in this server calls
  * them, so behaviour and the tool list are unchanged.
@@ -51,7 +62,7 @@ import { LABEL_PROPERTIES_EXPAND, LabelGate, SensitivityLabelBlockedError, type 
 import { FileTooLargeError } from './driveFileRead.js';
 import { extractText, textExtractionLimits, textFormatOf, TextExtractionError, type TextExtractionFailure } from './textExtraction.js';
 import { assertOpaqueId, ValidationError } from './opaqueId.js';
-import { contentVersionOf, cutChunks, type TextChunk } from './indexChunks.js';
+import { contentVersionOf, cutIndexChunks, headOf, INDEX_ITEM_MAX_CHARS, INDEX_ITEM_MAX_SOURCE_CHARS, type TextChunk } from './indexChunks.js';
 import { cleanMailBody } from './indexMailText.js';
 
 type GraphLike = Pick<Client, 'api'>;
@@ -61,6 +72,15 @@ export const INDEX_BATCH_MAX_ITEMS = 20;
 
 /** Graph requests in flight at once for one batch, all against one mailbox or one site. */
 export const INDEX_BATCH_CONCURRENCY = 2;
+
+/**
+ * Most characters of chunk text one batch read returns. Items are counted in
+ * the order given; one that would take the batch past this comes back
+ * `try_again` (`batch_full`) with nothing retained, for a later batch. It is
+ * ten items at the per-item cap (INDEX_ITEM_MAX_CHARS), so the first item
+ * always fits and a sync that asks for deferred items first always moves on.
+ */
+export const INDEX_BATCH_MAX_CHARS = 10 * INDEX_ITEM_MAX_CHARS;
 
 /** True when INDEX_SYNC_ENABLED is `true`. Read on every call, so turning it off takes effect at once. */
 export function indexSyncEnabled(): boolean {
@@ -89,7 +109,7 @@ export interface IndexBatchContext {
 }
 
 /** Why an item has no verdict yet. A code, never content. */
-export type TryAgainReason = 'throttled' | 'graph_error' | 'policy_unavailable' | 'label_unreadable' | 'extraction_failed';
+export type TryAgainReason = 'throttled' | 'graph_error' | 'policy_unavailable' | 'label_unreadable' | 'extraction_failed' | 'batch_full';
 
 export type ReadOutcome =
   | {
@@ -103,6 +123,8 @@ export type ReadOutcome =
       names: { subject?: string; title?: string; path?: string };
       /** Numbered 0, 1, 2 and so on. Empty for an allowed item with no text to index. */
       chunks: TextChunk[];
+      /** True when the item's text passed the per-item budget and only its opening was cut (INDEX_ITEM_MAX_CHARS). */
+      truncated: boolean;
     }
   | { itemId: string; outcome: 'removed' }
   | { itemId: string; outcome: 'try_again'; reason: TryAgainReason };
@@ -188,8 +210,14 @@ const TEXT_MIME_PREFIXES = ['text/', 'application/json', 'application/xml', 'app
 /** Extraction failures that may pass on their own. Any other leaves the file with no text to index. */
 const PASSING_FAILURES: ReadonlySet<TextExtractionFailure> = new Set(['timeout', 'memory', 'busy', 'unavailable', 'internal']);
 
-function changed(itemId: string, chunks: TextChunk[], itemDate: string, names: { subject?: string; title?: string; path?: string }): ReadOutcome {
-  return { itemId, outcome: 'changed', contentVersion: contentVersionOf(chunks), itemDate, names, chunks };
+function changed(itemId: string, chunks: TextChunk[], itemDate: string, names: { subject?: string; title?: string; path?: string }, truncated = false): ReadOutcome {
+  return { itemId, outcome: 'changed', contentVersion: contentVersionOf(chunks), itemDate, names, chunks, truncated };
+}
+
+/** `text` cut under the per-item budget: its source capped first, then its normalised text (cutIndexChunks). */
+function changedText(itemId: string, text: string, sourceTruncated: boolean, itemDate: string, names: { subject?: string; title?: string; path?: string }): ReadOutcome {
+  const { chunks, truncated } = cutIndexChunks(text, sourceTruncated);
+  return changed(itemId, chunks, itemDate, names, truncated);
 }
 
 // ── Mail ──
@@ -250,7 +278,11 @@ async function mailRun(ctx: IndexBatchContext, folderId: string, mode: Mode, gat
       // Moved between the two reads: the new folder hasn't been checked, so nothing from it is returned.
       if (message.parentFolderId !== folderCanonicalId) return { itemId, ...REMOVED };
       if (!message.receivedDateTime) return { itemId, ...tryAgain('graph_error') };
-      return changed(itemId, cutChunks(cleanMailBody(message.body)), message.receivedDateTime, { subject: message.subject ?? '' });
+      // Only the head of an oversized body is cleaned, so cleaning is bounded too.
+      const content = message.body?.content ?? '';
+      const head = headOf(content, INDEX_ITEM_MAX_SOURCE_CHARS);
+      const text = cleanMailBody(message.body ? { contentType: message.body.contentType, content: head } : message.body);
+      return changedText(itemId, text, head.length < content.length, message.receivedDateTime, { subject: message.subject ?? '' });
     },
   };
 }
@@ -330,17 +362,23 @@ async function driveRun(ctx: IndexBatchContext, siteId: string, driveId: string,
         return { itemId, ...graphFailure(err, throttle) };
       }
       let text: string;
+      let extractTruncated = false;
       if (format) {
         try {
-          text = (await extractText(bytes, format, meta.name)).text;
+          const extracted = await extractText(bytes, format, meta.name);
+          text = extracted.text;
+          extractTruncated = extracted.truncated;
         } catch (err) {
           if (err instanceof TextExtractionError && !PASSING_FAILURES.has(err.code)) return changed(itemId, [], itemDate, names);
           return { itemId, ...tryAgain('extraction_failed') };
         }
       } else {
-        text = bytes.toString('utf8');
+        // Decode no more bytes than the source cap can use: a UTF-8 character is at least one byte.
+        text = bytes.subarray(0, INDEX_ITEM_MAX_SOURCE_CHARS).toString('utf8');
       }
-      return changed(itemId, cutChunks(text), itemDate, names);
+      const head = headOf(text, INDEX_ITEM_MAX_SOURCE_CHARS);
+      const sourceTruncated = extractTruncated || head.length < text.length || (!format && bytes.length > INDEX_ITEM_MAX_SOURCE_CHARS);
+      return changedText(itemId, head, sourceTruncated, itemDate, names);
     },
   };
 }
@@ -372,7 +410,7 @@ async function runBatch<R extends { itemId: string }>(ctx: IndexBatchContext, so
   const throttle = (): void => {
     throttled = true;
   };
-  return mapLimit(itemIds, async (itemId): Promise<R> => {
+  const out = await mapLimit(itemIds, async (itemId): Promise<R> => {
     if (run.verdict) return { itemId, ...run.verdict } as unknown as R;
     if (!validId(itemId)) return { itemId, ...REMOVED } as unknown as R;
     // Back off: once Graph has throttled this batch, the items not yet started wait for the next one.
@@ -384,6 +422,24 @@ async function runBatch<R extends { itemId: string }>(ctx: IndexBatchContext, so
       console.warn('[indexBatch] Item check failed:', err instanceof Error ? err.name : 'error');
       return { itemId, ...tryAgain('graph_error') } as unknown as R;
     }
+  });
+  return mode === 'read' ? (withinBatchBudget(out as unknown as ReadOutcome[]) as unknown as R[]) : out;
+}
+
+/**
+ * The batch's output budget, applied in the order the ids were given so the
+ * same batch always splits the same way: an item whose chunks would take the
+ * running total past INDEX_BATCH_MAX_CHARS is `try_again` (`batch_full`) and
+ * its chunks are dropped. Later items that still fit are kept.
+ */
+function withinBatchBudget(outcomes: ReadOutcome[]): ReadOutcome[] {
+  let total = 0;
+  return outcomes.map((o) => {
+    if (o.outcome !== 'changed') return o;
+    const size = o.chunks.reduce((n, c) => n + c.text.length, 0);
+    if (total + size > INDEX_BATCH_MAX_CHARS) return { itemId: o.itemId, ...tryAgain('batch_full') };
+    total += size;
+    return o;
   });
 }
 

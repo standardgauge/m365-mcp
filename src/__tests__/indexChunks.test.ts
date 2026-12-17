@@ -10,10 +10,13 @@
  *     the maximum and no surrogate pair is split;
  *   - no word is lost or reordered, and chunks are numbered 0, 1, 2 in order;
  *   - any change to the text changes the content version; blank text has no
- *     chunks.
+ *     chunks;
+ *   - the index's per-item budget: text under INDEX_ITEM_MAX_CHARS cuts exactly
+ *     as cutChunks cuts it; text over it cuts only its opening, the same way
+ *     every time, never past the budget and never splitting a surrogate pair.
  */
 
-import { CHUNK_MAX_CHARS, CHUNK_TARGET_CHARS, CHUNKER_VERSION, contentVersionOf, cutChunks, normalizeText } from '../services/indexChunks.js';
+import { CHUNK_MAX_CHARS, CHUNK_TARGET_CHARS, CHUNKER_VERSION, contentVersionOf, cutChunks, cutIndexChunks, INDEX_ITEM_MAX_CHARS, normalizeText } from '../services/indexChunks.js';
 
 /** A deterministic paragraph of `words` words, distinct per seed. */
 function paragraph(seed: number, words: number): string {
@@ -109,5 +112,35 @@ describe('contentVersionOf', () => {
     expect(v.length).toBeLessThanOrEqual(256);
     expect(contentVersionOf(cutChunks(DOCUMENT.replace('w3x0', 'w3x0!')))).not.toBe(v);
     expect(contentVersionOf([])).toBe(contentVersionOf([]));
+  });
+});
+
+describe('cutIndexChunks, the per-item budget', () => {
+  it('cuts text under the budget exactly as cutChunks does', () => {
+    expect(cutIndexChunks(DOCUMENT)).toEqual({ chunks: cutChunks(DOCUMENT), truncated: false });
+    expect(cutIndexChunks(DOCUMENT, true)).toEqual({ chunks: cutChunks(DOCUMENT), truncated: true });
+  });
+
+  it('cuts only the opening of text over the budget, the same way every time', () => {
+    const paragraphs: string[] = [];
+    for (let i = 0; paragraphs.join('\n\n').length < INDEX_ITEM_MAX_CHARS * 3; i++) paragraphs.push(paragraph(i, 90));
+    const big = paragraphs.join('\n\n');
+    const first = cutIndexChunks(big);
+    expect(first).toEqual(cutIndexChunks(big));
+    expect(first.truncated).toBe(true);
+    const total = first.chunks.reduce((n, c) => n + c.text.length, 0);
+    expect(total).toBeLessThanOrEqual(INDEX_ITEM_MAX_CHARS);
+    // Every chunk but the last is a chunk of the whole text.
+    const whole = cutChunks(big);
+    expect(first.chunks.slice(0, -1)).toEqual(whole.slice(0, first.chunks.length - 1));
+  });
+
+  it('never splits a surrogate pair at the budget', () => {
+    const text = `${'a'.repeat(INDEX_ITEM_MAX_CHARS - 1)}\u{1F600}tail`;
+    const { chunks, truncated } = cutIndexChunks(text);
+    expect(truncated).toBe(true);
+    const last = chunks[chunks.length - 1].text;
+    expect(last.endsWith('a')).toBe(true);
+    expect(chunks.every((c) => !/[\ud800-\udbff]$/.test(c.text))).toBe(true);
   });
 });

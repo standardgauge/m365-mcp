@@ -20,7 +20,12 @@
  *     is `removed`;
  *   - Graph throttling is `try_again`, and the items not yet started in that
  *     batch wait without a Graph call;
- *   - more than 20 ids is refused.
+ *   - more than 20 ids is refused;
+ *   - output is bounded: an oversized message (plain or HTML) or text file is
+ *     indexed by its opening, at most INDEX_ITEM_MAX_CHARS, marked
+ *     `truncated`, the same way every time; a full batch of oversized items
+ *     returns at most INDEX_BATCH_MAX_CHARS, and the items past it, in the
+ *     order given, are `try_again` (`batch_full`).
  */
 
 import { jest } from '@jest/globals';
@@ -53,7 +58,8 @@ process.env.AZURE_STORAGE_CONNECTION_STRING =
 import { memoryTables } from './fixtures/memoryTables';
 import { msipLabelsHeader } from './fixtures/labelledFiles.js';
 import { MSIP_LABELS_PROPERTY_ID, MESSAGE_CLASS_PROPERTY_ID } from '../services/sensitivityLabels.js';
-import { batchCheck, batchRead, IndexSyncDisabledError, INDEX_BATCH_MAX_ITEMS, type IndexBatchContext, type IndexSource } from '../services/indexBatch.js';
+import { batchCheck, batchRead, IndexSyncDisabledError, INDEX_BATCH_MAX_CHARS, INDEX_BATCH_MAX_ITEMS, type IndexBatchContext, type IndexSource, type ReadOutcome } from '../services/indexBatch.js';
+import { INDEX_ITEM_MAX_CHARS, INDEX_ITEM_MAX_SOURCE_CHARS } from '../services/indexChunks.js';
 
 const BLOCKED = '5feba255-812e-446a-ac59-a7044ef827b5';
 const OTHER_LABEL = 'fa781fdf-68c8-43ec-ae08-c4813deb2144';
@@ -407,5 +413,88 @@ describe('the source', () => {
     await expect(batchRead(ctx, INBOX, ids)).rejects.toThrow(/At most 20/);
     await expect(batchCheck(ctx, { kind: 'mail_folder', folderId: 'a/b' }, ['m1'])).rejects.toThrow(/folderId/);
     expect(calls).toEqual([]);
+  });
+});
+
+describe('output is bounded', () => {
+  /** `chars` characters of distinct sentences in paragraphs, so the chunker has real breaks to use. */
+  function longText(seed: string, chars: number): string {
+    const parts: string[] = [];
+    let n = 0;
+    for (let i = 0; n < chars; i++) {
+      const sentence = `${seed} sentence ${i} has some words in it.${i % 8 === 7 ? '\n\n' : ' '}`;
+      parts.push(sentence);
+      n += sentence.length;
+    }
+    return parts.join('');
+  }
+  const chunkChars = (o: ReadOutcome): number => (o.outcome === 'changed' ? o.chunks.reduce((n, c) => n + c.text.length, 0) : 0);
+
+  it('marks an ordinary item as not truncated', async () => {
+    const out = await batchRead(ctx, INBOX, ['m1', 'm2']);
+    expect(out.map((o) => (o.outcome === 'changed' ? o.truncated : null))).toEqual([false, false]);
+  });
+
+  it('indexes the opening of an oversized plain-text message, the same way twice', async () => {
+    messages.set('big', { parentFolderId: 'inbox-id', subject: 'Big', receivedDateTime: '2026-11-01T09:00:00Z', body: { contentType: 'text', content: longText('plain', INDEX_ITEM_MAX_SOURCE_CHARS + 500_000) } });
+    const [first] = await batchRead(ctx, INBOX, ['big']);
+    const [second] = await batchRead(ctx, INBOX, ['big']);
+    expect(second).toEqual(first);
+    expect(first).toEqual(expect.objectContaining({ outcome: 'changed', truncated: true }));
+    expect(chunkChars(first)).toBeLessThanOrEqual(INDEX_ITEM_MAX_CHARS);
+    expect(chunkChars(first)).toBeGreaterThan(INDEX_ITEM_MAX_CHARS * 0.9);
+    if (first.outcome !== 'changed') throw new Error('expected changed');
+    expect(first.chunks[0].text.startsWith('plain sentence 0 ')).toBe(true);
+  });
+
+  it('indexes the opening of an oversized HTML message', async () => {
+    const html = `<div>${longText('html', 400_000).split('\n\n').join('</div><div>')}</div>`;
+    messages.set('big', { parentFolderId: 'inbox-id', subject: 'Big', receivedDateTime: '2026-11-01T09:00:00Z', body: { contentType: 'html', content: html } });
+    const [out] = await batchRead(ctx, INBOX, ['big']);
+    expect(out).toEqual(expect.objectContaining({ outcome: 'changed', truncated: true }));
+    expect(chunkChars(out)).toBeLessThanOrEqual(INDEX_ITEM_MAX_CHARS);
+  });
+
+  it('indexes the opening of an oversized plain-text file', async () => {
+    files.set('big', { driveId: 'drive-1', name: 'log.txt', path: '/Projects', mimeType: 'text/plain', content: longText('file', INDEX_ITEM_MAX_SOURCE_CHARS * 2) });
+    const [first] = await batchRead(ctx, DRIVE, ['big']);
+    expect(first).toEqual(expect.objectContaining({ outcome: 'changed', truncated: true }));
+    expect(chunkChars(first)).toBeLessThanOrEqual(INDEX_ITEM_MAX_CHARS);
+    expect(await batchRead(ctx, DRIVE, ['big'])).toEqual([first]);
+  });
+
+  it('a just-over-cap item is truncated even when its source is under the source cap', async () => {
+    files.set('big', { driveId: 'drive-1', name: 'log.txt', path: '/Projects', mimeType: 'text/plain', content: longText('file', INDEX_ITEM_MAX_CHARS + 5_000) });
+    const [out] = await batchRead(ctx, DRIVE, ['big']);
+    expect(out).toEqual(expect.objectContaining({ outcome: 'changed', truncated: true }));
+    expect(chunkChars(out)).toBeLessThanOrEqual(INDEX_ITEM_MAX_CHARS);
+  });
+
+  it('caps a full batch of oversized messages, in the order given, and keeps a later item that fits', async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < INDEX_BATCH_MAX_ITEMS - 1; i++) {
+      ids.push(`big${i}`);
+      messages.set(`big${i}`, { parentFolderId: 'inbox-id', subject: `Big ${i}`, receivedDateTime: '2026-11-01T09:00:00Z', body: { contentType: 'text', content: longText(`m${i}`, INDEX_ITEM_MAX_CHARS + 20_000) } });
+    }
+    ids.push('m2');
+    const out = await batchRead(ctx, INBOX, ids);
+    const total = out.reduce((n, o) => n + chunkChars(o), 0);
+    expect(total).toBeLessThanOrEqual(INDEX_BATCH_MAX_CHARS);
+
+    const kept = out.filter((o) => o.outcome === 'changed').map((o) => o.itemId);
+    const deferred = out.filter((o) => o.outcome === 'try_again').map((o) => o.itemId);
+    // Each oversized item is just under the per-item cap, so the first ten fit and the rest wait; the small last one fits.
+    expect(kept).toEqual([...ids.slice(0, 10), 'm2']);
+    expect(deferred).toEqual(ids.slice(10, INDEX_BATCH_MAX_ITEMS - 1));
+    for (const o of out.filter((x) => x.outcome === 'try_again')) expect(o).toEqual({ itemId: o.itemId, outcome: 'try_again', reason: 'batch_full' });
+
+    // The same batch always splits the same way.
+    expect((await batchRead(ctx, INBOX, ids)).map((o) => o.outcome)).toEqual(out.map((o) => o.outcome));
+  });
+
+  it('never defers an item alone in a batch, however large, so a sync always moves on', async () => {
+    messages.set('big', { parentFolderId: 'inbox-id', subject: 'Big', receivedDateTime: '2026-11-01T09:00:00Z', body: { contentType: 'text', content: longText('m', INDEX_ITEM_MAX_CHARS * 3) } });
+    const [out] = await batchRead(ctx, INBOX, ['big']);
+    expect(out).toEqual(expect.objectContaining({ outcome: 'changed', truncated: true }));
   });
 });
