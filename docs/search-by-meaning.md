@@ -62,12 +62,15 @@ because the live read decides what comes back.
 
 2. **Limits.** Each person may ask 30 questions in any ten minutes and 300 a
    day, across all their keys. The count is kept in Table Storage
-   (`meaningQuestionCounts`, one row per person, counts only), because the
-   server runs as several replicas. Past a limit, or when the count can't be
+   (`meaningQuestionCounts`, one row per person: the times of the questions
+   asked in the last ten minutes, and the day's count), because the server
+   runs as several replicas. The ten minutes are exact, not an estimate from
+   fixed buckets. Past a limit, or when the count can't be
    read, the answer is by keyword.
 
 3. **Meaning and keyword, side by side.** The backend gets the question, the
-   partition list and any dates, and has ten seconds. Keyword search runs at
+   partition list and any dates, and has ten seconds, counted from before the
+   managed identity token is fetched. Keyword search runs at
    the same time, as the caller: the question's words, each quoted on its own,
    over their own mail and over SharePoint, limited to the sites they may read.
 
@@ -75,8 +78,13 @@ because the live read decides what comes back.
    and `foundBy` says which found it.
 
 5. **Live read.** The best 16 are read live as the caller. If fewer than 8
-   pass, the next 16 are read, once. A read that takes longer than eight
-   seconds is given up on.
+   pass, the next 16 are read, once, four at a time. A read that takes longer
+   than eight seconds is given up on and cancelled, its Graph requests and any
+   download with it. A file is downloaded only up to the size its text could
+   be cut from (1,000,000 bytes of plain text, or the extractor's input limit,
+   20 MB by default), counted on the bytes as they arrive. A file larger than
+   that is judged by its label alone, as a listing judges it, and comes back
+   with no passage.
 
 6. **Answer.** Up to 8 results, no more than three from one sender, thread or
    document in the first pass, then filled in order. Each carries the ids the

@@ -135,7 +135,8 @@ export function httpsIndexTransport(env: NodeJS.ProcessEnv = process.env): Index
   credential ??= new CachedTokenCredential(new ContainerAppManagedIdentityCredential(env.SEARCH_BY_MEANING_INDEX_IDENTITY_CLIENT_ID?.trim() || undefined));
   const cred = credential;
   return async (call, body, signal) => {
-    const token = await cred.getToken(`${audience}/.default`);
+    // The deadline covers the token too: a managed identity endpoint that stalls must not hold up the answer.
+    const token = await untilAborted(cred.getToken(`${audience}/.default`), signal);
     const res = await fetch(`${root}/${call}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token.token}` },
@@ -146,6 +147,29 @@ export function httpsIndexTransport(env: NodeJS.ProcessEnv = process.env): Index
     if (!res.ok) throw new Error(`index answered HTTP ${res.status}`);
     return res.json();
   };
+}
+
+/**
+ * `work`, or a rejection as soon as `signal` aborts. The shared token cache's
+ * request can't be cancelled for one caller, so it is raced instead; the next
+ * caller still gets the token if it arrives.
+ */
+export function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(v);
+      },
+      (err: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 const OBJECT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -272,10 +296,12 @@ export class IndexBackend implements MeaningBackend {
 
   async forget(partition: Partition, items: ForgetItem[]): Promise<void> {
     if (!this.transport || items.length === 0) return;
-    for (let i = 0; i < items.length; i += MAX_FORGET_ITEMS) {
+    // One deadline for the whole forget, every batch and the token included.
+    const signal = AbortSignal.timeout(FORGET_TIMEOUT_MS);
+    for (let i = 0; i < items.length && !signal.aborted; i += MAX_FORGET_ITEMS) {
       const batch = items.slice(i, i + MAX_FORGET_ITEMS);
       try {
-        await this.transport('forget', { contract: INDEX_PROTOCOL_VERSION, partition, items: batch }, AbortSignal.timeout(FORGET_TIMEOUT_MS));
+        await this.transport('forget', { contract: INDEX_PROTOCOL_VERSION, partition, items: batch }, signal);
       } catch (err) {
         // The index's own deadline removes what it isn't told about, so a lost forget costs time, not safety.
         console.warn('[searchByMeaning] forget did not reach the index:', err instanceof Error ? err.name : 'error');

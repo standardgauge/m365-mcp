@@ -380,16 +380,20 @@ export class LabelGate {
    * or can't be read. The label Graph reports is checked before the download;
    * the label inside the bytes after it, before anything is returned. Both are
    * checked for every file, not only those with a label-capable name.
+   * `read.limit` narrows the byte cap below MAX_READ_FILE_BYTES, and
+   * `read.signal` cancels the download (readDriveFileContent).
    */
-  async readDriveFile(graph: GraphLike, itemPath: string, metadata: DriveFileMetadata): Promise<Buffer> {
-    if (!(await this.active())) return readDriveFileContent(graph, `${itemPath}/content`, metadata);
+  async readDriveFile(graph: GraphLike, itemPath: string, metadata: DriveFileMetadata, read: { limit?: number; signal?: AbortSignal } = {}): Promise<Buffer> {
+    const limit = read.limit ?? maxReadFileBytes();
+    if (!(await this.active())) return readDriveFileContent(graph, `${itemPath}/content`, metadata, limit, read.signal);
     const unpoliced = await this.judge([]);
     if (unpoliced) this.refuse(itemPath, unpoliced);
     const reported = await extractDriveItemLabels(graph, itemPath);
     // A blocked label Graph reports stops the read before a byte is pulled.
     const early = await this.judge('labels' in reported ? reported.labels : []);
     if (early) this.refuse(itemPath, early);
-    const bytes = await readDriveFileContent(graph, `${itemPath}/content`, metadata);
+    read.signal?.throwIfAborted();
+    const bytes = await readDriveFileContent(graph, `${itemPath}/content`, metadata, limit, read.signal);
     const refusal = await this.judgeDriveItem(graph, itemPath, metadata.name, bytes, reported);
     if (refusal) this.refuse(itemPath, refusal);
     return bytes;

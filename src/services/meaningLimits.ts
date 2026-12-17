@@ -7,9 +7,11 @@
  * in memory and per address. Past either limit the question is answered by
  * keyword, with the reason, and the index isn't asked.
  *
- * The 10-minute window slides: it weighs the previous 10-minute bucket by how
- * much of it still falls inside the window. The day is the UTC calendar day.
- * Nothing about the question is stored, only counts.
+ * The 10-minute window is exact: the row keeps the time of each question
+ * counted in the last ten minutes (never more than 30 of them), and a
+ * question is let through only when fewer than 30 fall in the ten minutes
+ * before it. The day is the UTC calendar day. Nothing about the question is
+ * stored, only when it was asked and how many.
  */
 
 import type { TableClient } from '@azure/data-tables';
@@ -25,9 +27,8 @@ const ATTEMPTS = 5;
 interface CountRow {
   partitionKey: string;
   rowKey: string;
-  bucket: number;
-  current: number;
-  previous: number;
+  /** Times of the questions counted in the last ten minutes, epoch milliseconds, comma-separated. */
+  recent: string;
   day: string;
   dayCount: number;
   etag?: string;
@@ -49,19 +50,17 @@ async function table(): Promise<TableClient> {
   return client;
 }
 
-/** The counts as they stand at `now`, rolled forward from the stored row. */
-function rolled(row: CountRow | null, now: number): Pick<CountRow, 'bucket' | 'current' | 'previous' | 'day' | 'dayCount'> {
-  const bucket = Math.floor(now / WINDOW_MS);
-  const day = new Date(now).toISOString().slice(0, 10);
-  let current = 0;
-  let previous = 0;
-  if (row?.bucket === bucket) {
-    current = row.current;
-    previous = row.previous;
-  } else if (row?.bucket === bucket - 1) {
-    previous = row.current;
-  }
-  return { bucket, current, previous, day, dayCount: row?.day === day ? row.dayCount : 0 };
+/**
+ * The questions still inside the ten minutes before `now`. A time after `now`
+ * (another replica's clock running ahead) is kept: counting a question early
+ * can only refuse sooner, never let one more through.
+ */
+function stillInWindow(row: CountRow | null, now: number): number[] {
+  if (typeof row?.recent !== 'string' || row.recent === '') return [];
+  return row.recent
+    .split(',')
+    .map(Number)
+    .filter((t) => Number.isFinite(t) && t > now - WINDOW_MS);
 }
 
 /**
@@ -84,11 +83,11 @@ export async function takeQuestion(tenantId: string, userId: string, now: number
     } catch (err) {
       if ((err as { statusCode?: number }).statusCode !== 404) return 'unavailable';
     }
-    const next = rolled(row, now);
-    const elapsed = (now % WINDOW_MS) / WINDOW_MS;
-    const inWindow = next.previous * (1 - elapsed) + next.current;
-    if (inWindow + 1 > QUESTIONS_PER_WINDOW || next.dayCount + 1 > QUESTIONS_PER_DAY) return 'limited';
-    const entity = { partitionKey: tenantId, rowKey: userId, ...next, current: next.current + 1, dayCount: next.dayCount + 1 };
+    const recent = stillInWindow(row, now);
+    const day = new Date(now).toISOString().slice(0, 10);
+    const dayCount = row?.day === day ? row.dayCount : 0;
+    if (recent.length + 1 > QUESTIONS_PER_WINDOW || dayCount + 1 > QUESTIONS_PER_DAY) return 'limited';
+    const entity = { partitionKey: tenantId, rowKey: userId, recent: [...recent, now].join(','), day, dayCount: dayCount + 1 };
     try {
       if (row) await client.updateEntity(entity, 'Replace', { etag: row.etag });
       else await client.createEntity(entity);

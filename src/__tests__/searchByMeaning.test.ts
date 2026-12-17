@@ -61,7 +61,7 @@ import {
   __resetSiteOpenCacheForTests, MeaningRefusal, searchByMeaning, setIndexEnrolment, type MeaningAnswer, type MeaningContext,
 } from '../services/meaningSearch.js';
 import {
-  IndexBackend, INDEX_PROTOCOL_VERSION, readFindAnswer, WorkIqBackend,
+  FORGET_TIMEOUT_MS, httpsIndexTransport, IndexBackend, INDEX_PROTOCOL_VERSION, readFindAnswer, WorkIqBackend, __resetMeaningBackendForTests,
   type Candidate, type FindInput, type FindOutcome, type ForgetItem, type IndexTransport, type MeaningBackend, type Partition,
 } from '../services/meaningBackend.js';
 import { setLiveReadTimeoutForTests, LIVE_READ_RULES } from '../services/meaningLiveRead.js';
@@ -98,6 +98,10 @@ interface DriveFile {
   content: string;
   modified: string;
   label?: string;
+  /** Graph leaves `size` out of the item's metadata. */
+  noSize?: boolean;
+  /** The download, when it isn't the content in one piece. */
+  stream?: () => Readable;
 }
 
 let folders: Map<string, string>;
@@ -108,6 +112,8 @@ let failures: Map<string, number | 'hang'>;
 let fileSearchHits: Array<{ site: string; drive: string; id: string }>;
 let reads: string[];
 let searchPosts: unknown[];
+/** Every signal a Graph request was sent with, and its path. */
+let requestSignals: Array<{ path: string; signal: AbortSignal }>;
 
 const graphError = (status: number) => new GraphError(status, `status ${status}`);
 
@@ -142,7 +148,7 @@ function respond(path: string, expand: boolean): unknown {
     const f = files.get(m[3]);
     if (!f || f.site !== m[1]) throw graphError(404);
     return {
-      id: m[3], name: f.name, size: Buffer.byteLength(f.content), file: { mimeType: 'text/plain' },
+      id: m[3], name: f.name, size: f.noSize ? undefined : Buffer.byteLength(f.content), file: { mimeType: 'text/plain' },
       parentReference: { driveId: f.drive, path: `/drives/${f.drive}/root:${f.path}` },
       webUrl: `https://fabrikam.sharepoint.com/${f.name}`, lastModifiedDateTime: f.modified,
       lastModifiedBy: { user: { displayName: 'Pat' } },
@@ -161,13 +167,22 @@ function fileOf(path: string): DriveFile {
 const graph = {
   api(path: string) {
     let expand = false;
+    let signal: AbortSignal | undefined;
     const failure = (): Promise<never> | null => {
       const key = [...failures.keys()].find((k) => path.startsWith(k));
       const f = key ? failures.get(key) : undefined;
-      if (f === 'hang') return new Promise<never>(() => undefined);
+      // A hung request ends only when it is cancelled, as fetch does.
+      if (f === 'hang') return new Promise<never>((_, reject) => signal?.addEventListener('abort', () => reject(new Error('aborted'))));
       return f ? Promise.reject(graphError(f)) : null;
     };
     const chain = {
+      option: (key: string, value: unknown) => {
+        if (key === 'signal') {
+          signal = value as AbortSignal;
+          requestSignals.push({ path, signal });
+        }
+        return chain;
+      },
       select: () => chain,
       expand: () => {
         expand = true;
@@ -184,7 +199,8 @@ const graph = {
       },
       getStream: async () => {
         await failure();
-        return Readable.from([Buffer.from(fileOf(path).content)]);
+        const f = fileOf(path);
+        return f.stream ? f.stream() : Readable.from([Buffer.from(f.content)]);
       },
     };
     return chain;
@@ -274,6 +290,7 @@ beforeEach(() => {
   fileSearchHits = [];
   reads = [];
   searchPosts = [];
+  requestSignals = [];
   backend = new FakeBackend();
   enrolledMailbox = true;
   enrolledSites = [SITE_A, SITE_B];
@@ -387,6 +404,31 @@ describe('the refusal table, one row at a time', () => {
     expect(ids(answer)).toEqual(['m1']);
     expect(answer.mayBeIncomplete).toBe(true);
     expect(backend.forgets).toEqual([]);
+    // The read given up on is cancelled, not left running beside the next one.
+    const hung = requestSignals.filter((r) => r.path === '/me/messages/m2');
+    expect(hung).toHaveLength(1);
+    expect(hung[0].signal.aborted).toBe(true);
+    expect(requestSignals.find((r) => r.path === '/me/messages/m1')?.signal.aborted).toBe(false);
+  });
+
+  it('a download that stalls past the deadline is cancelled and its stream destroyed', async () => {
+    setLiveReadTimeoutForTests(30);
+    let pulled = 0;
+    let download: Readable | undefined;
+    files.get('f1')!.stream = () => {
+      download = new Readable({
+        read() {
+          // One piece, then nothing more: the server stops sending.
+          if (pulled++ === 0) this.push(Buffer.from('Signed scope'));
+        },
+      });
+      return download;
+    };
+    backendFinds([fileHit(SITE_A, 'f1', 1), mailHit('m1', 2)]);
+    const answer = await ask();
+    expect(ids(answer)).toEqual(['m1']);
+    expect(answer.mayBeIncomplete).toBe(true);
+    expect(download?.destroyed).toBe(true);
   });
 
   it('a label that can\'t be read: not returned, the index keeps it, and the answer may be incomplete', async () => {
@@ -571,6 +613,31 @@ describe('the keyword answer, and why', () => {
     controller.abort();
     expect(await pending).toEqual({ ok: false, fallback: 'deadline' });
   });
+
+  it('when the managed identity doesn\'t answer in time: the deadline covers the token', async () => {
+    process.env.IDENTITY_ENDPOINT = 'http://169.254.0.1/msi/token';
+    process.env.IDENTITY_HEADER = 'h';
+    __resetMeaningBackendForTests();
+    const calls: string[] = [];
+    // The identity endpoint never answers; nothing else may be called.
+    jest.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      calls.push(String(input));
+      return new Promise<Response>(() => undefined);
+    });
+    try {
+      const transport = httpsIndexTransport({ SEARCH_BY_MEANING_INDEX_URL: 'https://index.example.com', SEARCH_BY_MEANING_INDEX_AUDIENCE: 'api://index' });
+      const index = new IndexBackend(transport);
+      const started = Date.now();
+      expect(await index.find({ person: USER, question: QUESTION, partitions: [MAILBOX] }, AbortSignal.timeout(30))).toEqual({ ok: false, fallback: 'deadline' });
+      await index.forget(MAILBOX, [{ source: { kind: 'mail_folder', folderId: 'inbox' }, itemId: 'gone', reason: 'not_in_own_mailbox' }]);
+      expect(Date.now() - started).toBeLessThan(FORGET_TIMEOUT_MS + 1000);
+      expect(calls.every((c) => c.startsWith('http://169.254.0.1/'))).toBe(true);
+    } finally {
+      delete process.env.IDENTITY_ENDPOINT;
+      delete process.env.IDENTITY_HEADER;
+      __resetMeaningBackendForTests();
+    }
+  });
 });
 
 describe('whole-call refusals carry a reason code', () => {
@@ -656,6 +723,37 @@ describe('blending and reading', () => {
     expect(answer.results[0].passage?.text).toContain('identity rollout');
   });
 
+  it('downloads no more than the text limit when Graph leaves out the size, and judges the file by its label', async () => {
+    const piece = Buffer.alloc(64 * 1024, 'a');
+    let pulled = 0;
+    const f1 = files.get('f1')!;
+    f1.noSize = true;
+    // 150 MB on offer, the read tools' cap; the search may take 1,000,000 bytes of plain text.
+    f1.stream = () => Readable.from((function* () {
+      for (let i = 0; i < (150 * 1024 * 1024) / piece.length; i++) {
+        pulled += piece.length;
+        yield piece;
+      }
+    })());
+    backendFinds([fileHit(SITE_A, 'f1', 1)]);
+    const answer = await ask();
+    expect(pulled).toBeLessThanOrEqual(1_000_000 + 2 * piece.length);
+    expect(ids(answer)).toEqual(['f1']);
+    expect(answer.results[0].passage).toBeNull();
+  });
+
+  it('a file too large to cut whose label is blocked is refused, size or no size', async () => {
+    mockLoadLabels.mockResolvedValue(new Set([ADMIN_LABEL]));
+    mockAdminLabels.mockResolvedValue(new Set([ADMIN_LABEL]));
+    const f1 = files.get('f1')!;
+    f1.noSize = true;
+    f1.label = ADMIN_LABEL;
+    f1.stream = () => Readable.from([Buffer.alloc(1_100_000, 'a')]);
+    backendFinds([fileHit(SITE_A, 'f1', 1), mailHit('m1', 2)]);
+    const answer = await ask();
+    expectNoTrace(answer, 'f1');
+  });
+
   it('reports the age of the oldest partition searched', async () => {
     backend.outcome = (input) => ({
       ok: true,
@@ -739,9 +837,19 @@ describe('per-person limits, in shared storage', () => {
     expect(await takeQuestion(TENANT, USER, t + 100)).toBe('limited');
     // Another person is counted apart.
     expect(await takeQuestion(TENANT, OTHER_USER, t)).toBe('ok');
-    // The window slides: just into the next bucket the old count still weighs in full, halfway through half of it does.
+    // The window slides one question at a time: the first two have aged out ten minutes later, the rest haven't.
+    expect(await takeQuestion(TENANT, USER, t + WINDOW_MS + 1)).toBe('ok');
+    expect(await takeQuestion(TENANT, USER, t + WINDOW_MS + 1)).toBe('ok');
     expect(await takeQuestion(TENANT, USER, t + WINDOW_MS + 1)).toBe('limited');
-    expect(await takeQuestion(TENANT, USER, t + WINDOW_MS + WINDOW_MS / 2)).toBe('ok');
+  });
+
+  it('counts a burst at the end of one ten minutes in full in the next', async () => {
+    // 30 at 12:09:59 are all still inside the ten minutes before 12:15, and until 12:19:59.
+    const burst = Date.parse('2026-12-17T12:09:59Z');
+    for (let i = 0; i < QUESTIONS_PER_WINDOW; i++) expect(await takeQuestion(TENANT, USER, burst)).toBe('ok');
+    expect(await takeQuestion(TENANT, USER, Date.parse('2026-12-17T12:15:00Z'))).toBe('limited');
+    expect(await takeQuestion(TENANT, USER, burst + WINDOW_MS - 1)).toBe('limited');
+    expect(await takeQuestion(TENANT, USER, burst + WINDOW_MS)).toBe('ok');
   });
 
   it(`allows ${QUESTIONS_PER_DAY} in a day`, async () => {

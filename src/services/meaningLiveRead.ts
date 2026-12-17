@@ -163,17 +163,46 @@ function isThrottle(status: number | undefined): boolean {
 
 class LiveReadTimeout extends Error {}
 
-/** `work` with a deadline. The work isn't cancelled, but nothing it returns after the deadline is used. */
-async function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+/**
+ * `work` with a deadline. At the deadline the signal handed to `work` is
+ * aborted, which cancels its Graph requests and destroys a file stream
+ * mid-download, so a read given up on stops pulling bytes instead of running
+ * on beside the reads started after it.
+ */
+async function withDeadline<T>(work: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+  const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new LiveReadTimeout()), ms);
+    timer = setTimeout(() => {
+      const timeout = new LiveReadTimeout();
+      controller.abort(timeout);
+      reject(timeout);
+    }, ms);
   });
+  const running = work(controller.signal);
+  // Whatever the abandoned work throws after the deadline is nobody's concern.
+  running.catch(() => undefined);
   try {
-    return await Promise.race([work, deadline]);
+    return await Promise.race([running, deadline]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** A Graph request that the live read's deadline cancels. */
+function cancellable<R extends { option(key: string, value: unknown): R }>(request: R, signal: AbortSignal): R {
+  signal.throwIfAborted();
+  return request.option('signal', signal);
+}
+
+/**
+ * The most bytes the live read downloads for one file: the plain-text limit
+ * the index sync cuts by, or the extractor's input limit. Counted on the bytes
+ * as they stream, so a missing or stale `size` can't raise it to the read
+ * tools' MAX_READ_FILE_BYTES.
+ */
+function searchReadLimit(plain: boolean): number {
+  return plain ? INDEX_ITEM_MAX_INPUT_CHARS : textExtractionLimits().maxInputBytes;
 }
 
 function validId(id: string): boolean {
@@ -206,7 +235,7 @@ export class LiveReader {
 
   async read(target: ReadTarget, timeoutMs: number = readTimeoutMs): Promise<LiveRead> {
     try {
-      return await withDeadline(target.type === 'message' ? this.readMessage(target.messageId) : this.readFile(target), timeoutMs);
+      return await withDeadline((signal) => (target.type === 'message' ? this.readMessage(target.messageId, signal) : this.readFile(target, signal)), timeoutMs);
     } catch (err) {
       if (err instanceof LiveReadTimeout) return fail('read_timed_out');
       console.warn('[searchByMeaning] Live read failed:', err instanceof Error ? err.name : 'error');
@@ -239,7 +268,7 @@ export class LiveReader {
     return fail('read_failed');
   }
 
-  private async readMessage(messageId: string): Promise<LiveRead> {
+  private async readMessage(messageId: string, signal: AbortSignal): Promise<LiveRead> {
     if (!this.ctx.mailAllowed) return fail('key_or_personal_rule');
     if (!validId(messageId)) return fail('not_in_own_mailbox');
     const path = `/me/messages/${messageId}`;
@@ -247,7 +276,7 @@ export class LiveReader {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let msg: any;
     try {
-      const req = this.ctx.graph.api(path).select('id,parentFolderId,subject,from,receivedDateTime,webLink,conversationId,body');
+      const req = cancellable(this.ctx.graph.api(path), signal).select('id,parentFolderId,subject,from,receivedDateTime,webLink,conversationId,body');
       msg = await (labelsOn ? req.expand(LABEL_PROPERTIES_EXPAND) : req).get();
     } catch (err) {
       return this.graphFailure(err, 'not_in_own_mailbox');
@@ -255,6 +284,7 @@ export class LiveReader {
     if (!msg?.id || !msg.receivedDateTime) return fail('not_in_own_mailbox');
 
     let folderName = '';
+    signal.throwIfAborted();
     if (msg.parentFolderId) {
       try {
         folderName = await resolveMailFolderName(this.ctx.graph as Client, msg.parentFolderId, '/me');
@@ -286,7 +316,7 @@ export class LiveReader {
     };
   }
 
-  private async readFile(target: { siteId: string; driveId: string; itemId: string }): Promise<LiveRead> {
+  private async readFile(target: { siteId: string; driveId: string; itemId: string }, signal: AbortSignal): Promise<LiveRead> {
     if (!this.ctx.sitesAllowed) return fail('key_or_personal_rule');
     if (this.ctx.readableSites && !this.ctx.readableSites.has(target.siteId)) return fail('key_or_personal_rule');
     if (!validId(target.siteId) || !validId(target.driveId) || !validId(target.itemId)) return fail('file_unavailable_to_caller');
@@ -294,7 +324,7 @@ export class LiveReader {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let meta: any;
     try {
-      meta = await this.ctx.graph.api(path).select('id,name,size,file,parentReference,webUrl,lastModifiedDateTime,lastModifiedBy').get();
+      meta = await cancellable(this.ctx.graph.api(path), signal).select('id,name,size,file,parentReference,webUrl,lastModifiedDateTime,lastModifiedBy').get();
     } catch (err) {
       return this.graphFailure(err, 'file_unavailable_to_caller');
     }
@@ -307,7 +337,8 @@ export class LiveReader {
     const mimeType: string = meta.file.mimeType ?? '';
     const format = textFormatOf(meta.name, mimeType);
     const plain = !format && /^(text\/|application\/(json|xml|javascript))/.test(mimeType);
-    const fits = size === undefined || size <= (plain ? INDEX_ITEM_MAX_INPUT_CHARS : textExtractionLimits().maxInputBytes);
+    const limit = searchReadLimit(plain);
+    const fits = size === undefined || size <= limit;
     const item: FileItem = {
       type: 'file',
       siteId: target.siteId,
@@ -320,22 +351,27 @@ export class LiveReader {
       chunks: null,
     };
 
-    if (!(format || plain) || !fits) {
-      // Nothing to cut: the label alone decides, judged as a listing judges a file.
+    // Nothing to cut: the label alone decides, judged as a listing judges a file.
+    const withoutText = async (): Promise<LiveRead> => {
+      signal.throwIfAborted();
       const label = await this.gate.driveItemVerdict(this.ctx.graph, path, meta.name, size);
       if (label.kind === 'blocked') return fail(await this.labelBlockCode(label.labelId));
       if (label.kind === 'unreadable') return fail('label_unreadable');
       return { ok: true, item };
-    }
+    };
+    if (!(format || plain) || !fits) return withoutText();
 
     let bytes: Buffer;
     try {
-      bytes = await this.gate.readDriveFile(this.ctx.graph, path, { name: meta.name, size });
+      bytes = await this.gate.readDriveFile(this.ctx.graph, path, { name: meta.name, size }, { limit, signal });
     } catch (err) {
+      if (signal.aborted) throw err;
       if (err instanceof SensitivityLabelBlockedError) return fail(err.labelId ? await this.labelBlockCode(err.labelId) : 'label_unreadable');
-      if (err instanceof FileTooLargeError) return { ok: true, item };
+      // Larger than `size` said: the download stopped at the limit, and the file is judged as one too large to cut.
+      if (err instanceof FileTooLargeError) return withoutText();
       return this.graphFailure(err, 'file_unavailable_to_caller');
     }
+    signal.throwIfAborted();
     let text: string | null = null;
     if (format) {
       try {
