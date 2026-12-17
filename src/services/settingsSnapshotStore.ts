@@ -9,9 +9,11 @@ import type { SnapshotReason } from './settingsSnapshot.js';
  * Where settings snapshots are kept. Production is a Blob container in a
  * storage account of its own (infra/settings-backup.bicep): Entra sign-in
  * only, versioned, with a locked time-based retention policy and a delete
- * lock, so neither the app nor anyone holding its identity can rewrite or
- * remove a snapshot before retention ends. A directory serves local
- * development and the restore command when it is handed a downloaded copy.
+ * lock, so neither the app nor anyone holding its identity can remove what was
+ * first written under a name before retention ends. Writing over a name adds a
+ * version and leaves the first one, which is the one read back. A directory
+ * serves local development and the restore command when it is handed a
+ * downloaded copy.
  *
  *   SETTINGS_BACKUP_BLOB_ENDPOINT  https://<account>.blob.core.windows.net
  *   SETTINGS_BACKUP_CONTAINER      container name, default settings-snapshots
@@ -84,6 +86,10 @@ function xmlUnescape(s: string): string {
   return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
 }
 
+function blobName(blobXml: string): string {
+  return xmlUnescape(/<Name>([^<]*)<\/Name>/.exec(blobXml)?.[1] ?? '');
+}
+
 export class BlobSnapshotStore implements SnapshotStore {
   readonly location: string;
   private readonly base: string;
@@ -114,28 +120,56 @@ export class BlobSnapshotStore implements SnapshotStore {
   }
 
   async list(): Promise<string[]> {
-    const names: string[] = [];
+    return (await this.listBlobs(SNAPSHOT_PREFIX)).map(blobName).filter((n) => n !== '');
+  }
+
+  /** The <Blob> elements of a container listing, every page. */
+  private async listBlobs(prefix: string, include?: 'versions'): Promise<string[]> {
+    const blobs: string[] = [];
     let marker = '';
     do {
       const url = new URL(this.base);
       url.searchParams.set('restype', 'container');
       url.searchParams.set('comp', 'list');
-      url.searchParams.set('prefix', SNAPSHOT_PREFIX);
+      url.searchParams.set('prefix', prefix);
+      if (include) url.searchParams.set('include', include);
       if (marker) url.searchParams.set('marker', marker);
       const res = await fetch(url, { headers: await this.headers() });
       if (!res.ok) throw new Error(`Snapshot listing failed: HTTP ${res.status}`);
       const xml = await res.text();
-      for (const m of xml.matchAll(/<Name>([^<]*)<\/Name>/g)) names.push(xmlUnescape(m[1]));
+      for (const m of xml.matchAll(/<Blob>(.*?)<\/Blob>/gs)) blobs.push(m[1]);
       marker = xmlUnescape(/<NextMarker>([^<]*)<\/NextMarker>/.exec(xml)?.[1] ?? '');
     } while (marker);
-    return names;
+    return blobs;
   }
 
+  /**
+   * The snapshot as it was first written. Retention stops anyone deleting a
+   * version, but on a versioned account an unconditional PUT still succeeds:
+   * it leaves the original in place as an older version and becomes the
+   * current one, which a plain GET would return. So read the oldest version.
+   */
   async get(name: string): Promise<string> {
     if (!parseSnapshotName(name)) throw new Error('Not a snapshot name');
-    const res = await fetch(`${this.base}/${name}`, { headers: await this.headers() });
+    const versions = await this.versionsOf(name);
+    if (versions.length > 1) {
+      console.warn(`[settingsBackup] ${name} was written ${versions.length} times; reading the original. Something other than this server wrote to the snapshot container.`);
+    }
+    const url = new URL(`${this.base}/${name}`);
+    if (versions.length > 0) url.searchParams.set('versionid', versions[0]);
+    const res = await fetch(url, { headers: await this.headers() });
     if (!res.ok) throw new Error(`Snapshot download failed: HTTP ${res.status}`);
     return res.text();
+  }
+
+  /** Version ids of one blob, oldest first. They are timestamps, so they sort by time. Empty when the account is not versioned. */
+  private async versionsOf(name: string): Promise<string[]> {
+    const ids: string[] = [];
+    for (const blob of await this.listBlobs(name, 'versions')) {
+      const id = /<VersionId>([^<]*)<\/VersionId>/.exec(blob)?.[1];
+      if (id && blobName(blob) === name) ids.push(xmlUnescape(id));
+    }
+    return ids.sort();
   }
 }
 

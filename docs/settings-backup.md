@@ -142,8 +142,12 @@ A storage account of its own (`infra/settings-backup.bicep`), container
 - **Entra sign-in only.** Shared-key access is off, so no account key, connection
   string or key-signed SAS works.
 - **Versioned, with a time-based retention policy** of `settingsBackupRetentionDays`
-  (default 90). Until a snapshot is that old nobody can change or delete it,
-  including the app and a subscription Owner. The policy is created Unlocked,
+  (default 90). Until a snapshot is that old nobody can change or delete what
+  was written, including the app and a subscription Owner. Someone holding a
+  write role on the container can still write over a snapshot's name: Azure
+  accepts that and keeps both, the original as the older version. A restore
+  reads the version written first, and logs a warning when there is more than
+  one. The policy is created Unlocked,
   because Azure allows nothing else, and locked at go-live; once Locked it can be
   lengthened and never shortened or removed.
 - **A `CanNotDelete` lock** on the account.
@@ -172,9 +176,11 @@ old, or when a change has no snapshot after it.
 **The alert.** When a change is left without a snapshot the server logs
 `[settingsBackup] ALERT settings change has no snapshot` and writes an audit row
 with operation `settings.backup` and result `denied`. The templates create a
-Log Analytics alert rule on that row, `<account>-change-without-snapshot`;
-attach an action group with `settingsBackupAlertActionGroupId` so it reaches
-someone. The change marker it is checked against lives in the
+Log Analytics alert rule on that row, `<account>-change-without-snapshot`. It
+runs every 15 minutes, so expect it 5 to 25 minutes after the change. Attach an
+action group with `settingsBackupAlertActionGroupId` so it reaches someone; an
+email address in it receives nothing until its owner confirms it ([runbook:
+the alert](operations-runbook.md#who-the-alert-reaches)). The change marker it is checked against lives in the
 `settingsBackupState` table, which is status, not a setting.
 
 ## Restoring

@@ -34,7 +34,9 @@ forward on its image alone.
   deny lists, `serviceSettings`, per-user service overrides, mail settings,
   the draft-mode policy and the outbound policy, with a schema version and a
   checksum, to a separate Entra-only storage account that is versioned, under
-  a retention policy (90 days by default) and delete-locked. Sessions, the
+  a retention policy (90 days by default) and delete-locked. A restore reads
+  each snapshot as it was first written, even if something else has since
+  written over its name. Sessions, the
   MSAL cache, install nonces and agent keys are never included, so a restore
   cannot bring back a revoked key or a signed-out session. A failed snapshot
   never blocks the change; it raises an alert and is retried. Each change's
