@@ -136,6 +136,7 @@ the field that control needs comes from at each step.
 | Mail folder deny-list | Folder name on the call | Delta runs per folder, so the folder is checked by name before delta is called, and a denied folder is refused whole. Messages carry their folder, so nothing per item is needed. | The message is read (`id`, `parentFolderId` only). Not found, or now in a denied folder: reported gone. |
 | Sensitivity-label block | `LabelGate` drops the item, name and all | `LabelGate` on each surviving item, fail-closed. A blocked or unreadable label drops it. | Same gate. Blocked or unreadable now: reported gone. |
 | Access the user has lost | Graph refuses the read | Graph does not return it | The read fails: reported gone |
+| Key permission surface | The key's `services` and `readOnlyServices`, checked per tool | The call is refused unless it comes on an agent key that holds `changes`, and every service on that key, the source's included, is read-only (below). | Same |
 | Source continuity across pages | One call, one source, no cursor | The cursor is bound to the caller, the agent key and the exact source, and the stored Graph link is checked against that source before it is followed (below). A mismatch is refused before any Graph call. | No cursor: each call names its source and ids |
 
 A changed item the server cannot check is dropped, never reported with less
@@ -173,11 +174,30 @@ checking. The cost is one Graph read per changed drive item, twenty to a
 
 ### Both tools
 
-- are one service on agent keys, `changes`, so a user can mint a key for an
-  indexer that can read the feed, reconcile and read items, and do nothing
-  else. A key without `changes` gets neither. A key with `changes` still needs
-  the source's own service (`mail`, `sharepoint` or `onedrive`), so a key
-  narrowed to mail learns nothing about drives;
+- are one service on agent keys, `changes`. A key without `changes` gets
+  neither. A key with `changes` still needs the source's own service (`mail`,
+  `sharepoint` or `onedrive`), so a key narrowed to mail learns nothing about
+  drives;
+- run only on a key that cannot write to the sources it reads. Agent keys
+  narrow by service, not by tool (`services` and `readOnlyServices` in
+  [agent API keys](agent-api-keys.md)), so holding `mail` would otherwise
+  bring `send_mail`, `delete_message` and the rest of the mail family with it.
+  Both tools therefore refuse a call, before any Graph request, unless every
+  service the key holds is in the key's effective `readOnlyServices`, the
+  sources and any other service alike. That is checked per call against
+  `effectiveAgentKeyPolicy`, so a key edited to writable after minting stops
+  working as a feed key at once. Minting a key with `changes` and any writable
+  service is refused too, but the call-time check is the guarantee;
+- do not narrow a key below service granularity. A read-only `mail` key also
+  calls `list_mailboxes`, `list_folders_mail`, `search_mail`,
+  `list_messages`, `read_message` and `get_attachments`; a read-only
+  `sharepoint` key calls `list_sites`, `list_folders`, `search_sharepoint`,
+  `read_file` and the list-item reads; a read-only `onedrive` key calls
+  `list_onedrive` and `read_onedrive_file`. So an indexer key reads
+  everything the same user could read through the services it holds, under
+  every control in the matrix, and writes nothing. It is not limited to the feed,
+  `reconcile` and the read-back. Tool-level narrowing for keys would close
+  that gap and is a separate proposal (open question 4);
 - keep nothing between calls. What has to survive between pages travels in
   the cursor, and the index's own state is the index's.
 
@@ -257,3 +277,6 @@ session and agent-key narrowing, and none stores anything.
    mail and files to start.
 3. How the admin console shows that an instance has issued change-feed keys,
    since a deployment's reviewers will want to know an outside index exists.
+4. Whether agent keys should gain tool-level narrowing, so an indexer key can
+   be held to `list_changes`, `reconcile` and the read tools, or whether the
+   read-only service surface described under "Both tools" is enough.
