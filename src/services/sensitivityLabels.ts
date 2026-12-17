@@ -71,10 +71,22 @@ export interface LabelGateContext {
   subject: DenySubject;
   /** The audit operation: the tool name on MCP, `<service>.<method>` on REST. */
   operation: string;
-  source: 'mcp' | 'http';
+  /** `sync` for the server's own index sync, which acts for a grant's owner with no request. */
+  source: 'mcp' | 'http' | 'sync';
 }
 
 type Policy = { ok: true; blocked: ReadonlySet<string> } | { ok: false };
+
+/**
+ * A label verdict that keeps "blocked" apart from "can't tell". A read tool
+ * refuses both the same way. The index sync can't: a blocked item is deleted
+ * from the index, and one whose label can't be read now is asked about again
+ * later, never allowed and never deleted on that account.
+ */
+export type LabelVerdict =
+  | { kind: 'allowed' }
+  | { kind: 'blocked'; labelId: string }
+  | { kind: 'unreadable'; detail: string };
 
 /** A verdict: null when the item may be returned. */
 type Refusal = { labelId: string | null; detail: string } | null;
@@ -264,6 +276,31 @@ export class LabelGate {
   private refuse(resource: string, refusal: NonNullable<Refusal>): never {
     this.audit(resource, refusal);
     throw new SensitivityLabelBlockedError(refusal.labelId, refusal.detail);
+  }
+
+  private verdictOf(resource: string, refusal: Refusal): LabelVerdict {
+    if (!refusal) return { kind: 'allowed' };
+    this.audit(resource, refusal);
+    return refusal.labelId ? { kind: 'blocked', labelId: refusal.labelId } : { kind: 'unreadable', detail: refusal.detail };
+  }
+
+  /**
+   * The verdict on a drive item, by what Graph reports and, where that can't
+   * settle it, the item's own bytes (bounded), exactly as filterDriveItems
+   * judges a listed file. A refusal is audited.
+   */
+  async driveItemVerdict(graph: GraphLike, itemPath: string, name: string | undefined, size?: number): Promise<LabelVerdict> {
+    if (!(await this.active())) return { kind: 'allowed' };
+    return this.verdictOf(itemPath, await this.judgeDriveItem(graph, itemPath, name, undefined, undefined, size));
+  }
+
+  /**
+   * The verdict on a message or event already read with LABEL_PROPERTIES_EXPAND,
+   * so the label costs no call of its own. A refusal is audited under `resource`.
+   */
+  async outlookItemVerdict(resource: string, item: { singleValueExtendedProperties?: ExtendedProperty[] }): Promise<LabelVerdict> {
+    if (!(await this.active())) return { kind: 'allowed' };
+    return this.verdictOf(resource, await this.judgeOutlookItem(item));
   }
 
   // ── Files ──

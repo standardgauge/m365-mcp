@@ -389,6 +389,29 @@ export async function isPathDenied(
 }
 
 /**
+ * The deny-list verdict for `path`, telling a denied path from storage that
+ * could not be read. isPathDenied folds the two together, failing closed, which
+ * is right for a read that returns content. A caller that has to tell "never
+ * allowed" from "ask again later" (the index sync, where a denial deletes the
+ * item from the index) uses this instead and treats `unavailable` as neither.
+ */
+export async function denyListVerdict(
+  tenantId: string,
+  subject: DenySubject,
+  type: DenyListType,
+  path: string,
+): Promise<'denied' | 'allowed' | 'unavailable'> {
+  let allDenied: string[];
+  try {
+    allDenied = await loadDeniedPaths(tenantId, subject, type);
+  } catch (err: unknown) {
+    console.error('[denyList] Storage unavailable — no verdict:', err instanceof Error ? err.message : String(err));
+    return 'unavailable';
+  }
+  return matchesDenyList(path, allDenied) ? 'denied' : 'allowed';
+}
+
+/**
  * True if `path` sits inside a folder that a deny entry names — either by
  * prefix / exact match (the ordinary {@link matchesDenyList} rule) or by a
  * denied folder appearing as an *ancestor segment* anywhere in the path.

@@ -1,6 +1,9 @@
 # Retrieval: what this server offers an index, and what it keeps out
 
-Status: proposal. Nothing here is built.
+Status: proposal. Nothing here is built, with one exception: the batch read
+and batch check an index's sync needs now exist as internal functions, off by
+default, rather than as the `reconcile` tool section 2 proposes. They are not
+tools and have no route ([index batch read and check](index-batch.md)).
 
 This server keeps no tenant content. Every Graph call uses the signed-in
 user's delegated token, and nothing a tool returns is stored

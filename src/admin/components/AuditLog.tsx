@@ -8,7 +8,7 @@ interface AuditEntry {
   resource?: string;
   result: 'allowed' | 'denied';
   reason?: string;
-  source: 'http' | 'mcp';
+  source: 'http' | 'mcp' | 'sync';
   ip?: string;
   before?: string;
   after?: string;
