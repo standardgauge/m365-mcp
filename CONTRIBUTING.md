@@ -26,6 +26,17 @@ which appends a trailer naming you:
 Signed-off-by: Your Name <you@example.com>
 ```
 
+A merge commit needs one too, since resolving a conflict writes new lines. If
+you merge `main` into your branch rather than rebasing, sign the merge:
+
+```bash
+git merge --signoff origin/main
+```
+
+The trailer has to be a real one, in the last paragraph of the message. A
+`Signed-off-by` line followed by another paragraph is prose, and the check
+does not count it.
+
 The address has to match the commit author. By adding it you certify the
 [Developer Certificate of Origin 1.1](https://developercertificate.org/): that
 you wrote the change, or otherwise have the right to submit it under this
@@ -45,8 +56,8 @@ permission to send it.** Some employers restrict contributing to AGPL projects
 specifically. Find that out before you write the change rather than after.
 
 An unsigned commit is a mechanical problem with a mechanical fix: `git commit
---amend -s` for the last one, or rebase and sign the range. It is not a
-judgement about the change.
+--amend -s` for the last one (a merge commit included), or rebase and sign the
+range. It is not a judgement about the change.
 
 ### How a change lands
 
