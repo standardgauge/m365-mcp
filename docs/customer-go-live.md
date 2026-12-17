@@ -775,6 +775,9 @@ checks the whole item.
       retention can only grow, and the account cannot be deleted until its
       last snapshot is that old. From now on pass
       `settingsBackupRetentionState=Locked` to every template deployment.
+      Use **Test action group** in the portal and see the alert's test mail
+      arrive: an address nobody has confirmed gets no alerts ([runbook: who
+      the alert reaches](operations-runbook.md#who-the-alert-reaches)).
       Finally, preview a restore to a time before item 8 started: the
       preview should list item 8's changes, the ones that would undo a
       restriction marked **Loosens access**. Do not confirm it.

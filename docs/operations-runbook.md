@@ -530,6 +530,10 @@ az storage blob list --auth-mode login --account-name stm365mcpbak -c settings-s
 #   M365McpAudit_CL | where Operation == "settings.backup" and Result == "denied"
 ```
 
+Listing the blobs needs a blob data role on the container. Owner of the
+subscription is not one, so grant yourself Storage Blob Data Reader there first
+if the command answers that you lack permission.
+
 The admin console's Settings Backup section shows the same thing: the age of
 the last snapshot, and **Attention** when backup is off, the newest snapshot is
 over two hours old, or a change has none.
@@ -546,12 +550,14 @@ APP=m365-mcp
 ACCOUNT=stm365mcpbak            # globally unique, 3-24 lowercase letters and digits
 RUNTIME_PRINCIPAL=$(az identity show -g "$RG" -n "$APP-runtime" --query principalId -o tsv)
 WORKSPACE_ID=$(az monitor log-analytics workspace show -g "$RG" -n "$APP-logs" --query id -o tsv)
+ACTION_GROUP_ID=$(az monitor action-group show -g "$RG" -n "<action group>" --query id -o tsv)
 
 # 1. The account, container, retention policy (Unlocked), delete lock,
 #    lifecycle rule, the runtime identity's role on the container, and the alert.
 az deployment group create -g "$RG" --template-file infra/settings-backup.bicep \
   --parameters accountName="$ACCOUNT" runtimePrincipalId="$RUNTIME_PRINCIPAL" \
-               logAnalyticsWorkspaceId="$WORKSPACE_ID" retentionDays=90
+               logAnalyticsWorkspaceId="$WORKSPACE_ID" retentionDays=90 \
+               alertActionGroupId="$ACTION_GROUP_ID"
 
 # 2. Point the app at it. This creates a new revision.
 az containerapp update -n "$APP" -g "$RG" --set-env-vars \
@@ -559,6 +565,13 @@ az containerapp update -n "$APP" -g "$RG" --set-env-vars \
   SETTINGS_BACKUP_CONTAINER=settings-snapshots \
   SETTINGS_BACKUP_RETENTION_DAYS=90
 ```
+
+The names above are the ones `infra/main.bicep` gives. An instance set up by
+hand may use others, so look each one up before running this, and never run
+`main.bicep` against it: deploy this module on its own. The workspace has to be
+the one that receives the audit trail ([audit trail in Log
+Analytics](#audit-trail-in-log-analytics)); it may be in another region. The
+module is safe to run again.
 
 An instance whose app has no `$APP-runtime` identity (one that predates the
 user-assigned runtime identity) reaches storage some other way; give that
@@ -580,6 +593,15 @@ and raise the alert; the hourly check catches up once it has.
    `settingsBackupRetentionState=Locked` (or `retentionPolicyState=Locked` to
    the module on its own). Passing `Unlocked` against a locked account fails the
    deployment rather than unlocking anything.
+
+### Who the alert reaches
+
+Without an action group the alert only shows under **Alerts** in the portal.
+Azure sends each email address in an action group a message titled "Verify your
+email for Azure Monitor action group", and sends it no alerts until its owner
+follows the link. Confirm the address, then use **Test action group** in the
+portal and see the test mail arrive. An alert that fired before that is not
+sent again.
 
 ### Changing the retention
 
@@ -613,14 +635,31 @@ in the running app or from a workstation. Both are described step by step in
 sessions or agent keys, so it cannot bring back a revoked key or a signed-out
 session; to undo a restore, restore the `pre-restore` snapshot it wrote.
 
+### Changing the identity
+
+The delete lock covers everything under the account, so it also refuses the
+removal of a role assignment on the container (`ScopeLocked`). To take the role
+away from an identity the app no longer uses, remove the lock, delete the
+assignment, and run the module again with the new `runtimePrincipalId`, which
+puts the lock back.
+
 ### Decommissioning
 
-The account cannot be deleted until its delete lock is removed and every
-snapshot is past retention. That is the point of both. Remove the lock
-(`az lock delete --name "$ACCOUNT-no-delete" -g "$RG" --resource "$ACCOUNT"
---resource-type Microsoft.Storage/storageAccounts`) only when the instance is
-being retired, and expect the account to refuse deletion until the last
-snapshot is `retentionDays` old.
+Only when the instance is being retired. Azure refuses each step until the one
+before it is done:
+
+1. Stop the app, so no more snapshots are written.
+2. Wait for the lifecycle rule to empty the container: `retentionDays` plus a
+   day or two after the last snapshot. With the policy locked there is no
+   shorter way. While it is still Unlocked, someone with Storage Blob Data
+   Owner on the container can remove the policy from each version and delete it.
+3. Remove the lock: `az lock delete --name "$ACCOUNT-no-delete" -g "$RG"
+   --resource "$ACCOUNT" --resource-type Microsoft.Storage/storageAccounts`.
+4. Delete the container: `az storage container-rm delete --storage-account
+   "$ACCOUNT" -g "$RG" -n settings-snapshots`. It answers
+   `ContainerProtectedFromDeletion` while it still holds a snapshot.
+5. Delete the account. It answers `AccountProtectedFromDeletion` while the
+   container exists, even an empty one.
 
 * * *
 
