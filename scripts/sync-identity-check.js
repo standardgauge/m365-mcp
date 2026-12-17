@@ -49,12 +49,32 @@
  *      then covers a nested module the same as a root template: a grant
  *      passed down a module chain is still a grant in a checked file.
  *
- * It reads Bicep source, with comments and string contents taken into account,
- * not compiled ARM, so it needs no Bicep CLI. The checks are a function over
- * file contents, so src/__tests__/syncIdentityCheck.test.ts can run them
- * against deliberately broken copies of the templates as well as the real ones.
+ * Those rules read Bicep source, with comments and string contents taken into
+ * account. A source reader has to be right about every way Bicep can spell
+ * the same deployment, and three review rounds each found one it missed (a
+ * symbol renamed by a condition, a grant in a nested module, a resource type
+ * in lower case). So the same property is also checked on what the templates
+ * evaluate to, where Bicep itself has resolved every name, module, condition
+ * and expression:
  *
- *   node scripts/sync-identity-check.js            # checks every .bicep file under infra/
+ *   7. infra/snapshots/ holds each entry template evaluated offline by
+ *      `bicep snapshot` with every option at its default and with syncCopy on
+ *      (scripts/bicep-snapshots.sh; CI's Template Snapshots job fails when a
+ *      template no longer evaluates to its snapshot). For each template, the
+ *      sync-copy snapshot must be the default one plus exactly two resources,
+ *      the sync app and its own identity, with every default resource
+ *      unchanged. The sync identity's resource id, read from what the sync
+ *      app carries, appears in no other resource at all, so nothing else holds
+ *      it, is granted to it or reads it. No snapshot holds a Microsoft Graph or
+ *      Microsoft.Resources resource or an app role assignment. Types, keys and
+ *      ids are compared without regard to case, as Azure compares them.
+ *
+ * Both halves are functions over file contents, so
+ * src/__tests__/syncIdentityCheck.test.ts can run them against deliberately
+ * broken copies of the templates and snapshots as well as the real ones. The
+ * check itself needs no Bicep CLI; the snapshots are committed.
+ *
+ *   node scripts/sync-identity-check.js   # every .bicep file under infra/, and infra/snapshots/
  */
 'use strict';
 
@@ -213,9 +233,19 @@ function declarations(src) {
   return { code, found };
 }
 
+/**
+ * Whether a declaration is a resource of `type`. Azure resource types are
+ * case-insensitive, and Bicep compiles `microsoft.app/containerapps` as
+ * readily as `Microsoft.App/containerApps`, so every type comparison here goes
+ * through this rather than `===`.
+ */
+function isType(decl, type) {
+  return typeof decl.type === 'string' && decl.type.toLowerCase() === type.toLowerCase();
+}
+
 /** The `identity: { ... }` object at the top level of a resource body, as source. */
 function identityBlock(decl) {
-  const at = decl.code.search(/\n\s*identity:\s*\{/);
+  const at = decl.code.search(/\n\s*identity\s*:\s*\{/i);
   if (at === -1) return null;
   const open = decl.code.indexOf('{', at);
   const { start, end } = block(decl.code, open);
@@ -224,7 +254,7 @@ function identityBlock(decl) {
 
 /** Keys of identity.userAssignedIdentities, as written in source. */
 function userIdentityKeys(identity) {
-  const at = identity.code.search(/userAssignedIdentities:\s*\{/);
+  const at = identity.code.search(/\buserAssignedIdentities\s*:\s*\{/i);
   if (at === -1) return [];
   const open = identity.code.indexOf('{', at);
   const { start, end } = block(identity.code, open);
@@ -242,7 +272,7 @@ function userIdentityKeys(identity) {
 
 /** Every `identity: <expr>` that is not the identity object itself. */
 function identityRefs(decl) {
-  return [...decl.code.matchAll(/\bidentity:\s*([^\s{][^\n]*)/g)].map((m) => {
+  return [...decl.code.matchAll(/\bidentity\s*:\s*([^\s{][^\n]*)/gi)].map((m) => {
     const expr = m[1].trimEnd();
     const off = m.index + m[0].indexOf(expr);
     return decl.src.slice(off, off + expr.length);
@@ -273,7 +303,9 @@ function topProps(code, src, open) {
       while (to > from && /\s/.test(code[to - 1])) to -= 1;
       const value = src.slice(from, to);
       // A repeated key is ambiguous; keep every value so a check can refuse it.
-      props.set(m[1], props.has(m[1]) ? [...[].concat(props.get(m[1])), value] : value);
+      // Keys are case-insensitive in ARM, so `Name:` is `name:`.
+      const key = m[1].toLowerCase();
+      props.set(key, props.has(key) ? [...[].concat(props.get(key)), value] : value);
     }
   }
   return props;
@@ -311,7 +343,7 @@ function resolveIdentity(found, symbol, name) {
   const d = decls[0];
   const at = `line ${d.line}: '${symbol}'`;
   const problems = [];
-  if (d.type !== 'Microsoft.ManagedIdentity/userAssignedIdentities') {
+  if (!isType(d, 'Microsoft.ManagedIdentity/userAssignedIdentities')) {
     problems.push(`${at} must be a Microsoft.ManagedIdentity/userAssignedIdentities resource, is ${d.type || `a ${d.kind}`}`);
     return problems;
   }
@@ -342,15 +374,15 @@ function exactKeys(keys, expected, who) {
 }
 
 function identityType(identity) {
-  const m = identity.src.match(/\btype:\s*'([^']*)'/);
+  const m = identity.src.match(/\btype\s*:\s*'([^']*)'/i);
   return m ? m[1] : null;
 }
 
 const GRAPH_PATTERNS = [
-  [/\bMicrosoft\.Graph\//, 'a Microsoft Graph Bicep resource'],
+  [/\bMicrosoft\.Graph\//i, 'a Microsoft Graph Bicep resource'],
   [/\b(extension|provider|import)\s+(microsoftGraph\w*|'(br:mcr\.microsoft\.com\/bicep\/extensions\/)?microsoftgraph)/i, 'the Microsoft Graph Bicep extension'],
   [/appRoleAssign/i, 'an app role assignment'],
-  [/\brequiredResourceAccess\b/, 'required resource access on an app registration'],
+  [/\brequiredResourceAccess\b/i, 'required resource access on an app registration'],
   [new RegExp(GRAPH_APP_ID, 'i'), "Microsoft Graph's app id"],
 ];
 
@@ -457,16 +489,16 @@ function checkTemplates(files) {
       }
     }
     for (const d of found) {
-      if (isSync && d.type && /^Microsoft\.Graph\//.test(d.type)) {
-        const principal = (d.src.match(/\bprincipalId:\s*([^\n]+)/) || [])[1];
+      if (isSync && d.type && /^Microsoft\.Graph\//i.test(d.type)) {
+        const principal = (d.src.match(/\bprincipalId\s*:\s*([^\n]+)/i) || [])[1];
         if (!principal || principal.trim() !== `${SYNC_IDENTITY_SYMBOL}.properties.principalId`) {
           fail(file, `line ${d.line}: Graph resource '${d.symbol}' is not granted to ${SYNC_IDENTITY_SYMBOL}`);
         }
       }
     }
 
-    const identities = found.filter((d) => d.type === 'Microsoft.ManagedIdentity/userAssignedIdentities');
-    const apps = found.filter((d) => d.type === 'Microsoft.App/containerApps');
+    const identities = found.filter((d) => isType(d, 'Microsoft.ManagedIdentity/userAssignedIdentities'));
+    const apps = found.filter((d) => isType(d, 'Microsoft.App/containerApps'));
 
     if (isSync) {
       // 1 and 4, on the module itself.
@@ -478,8 +510,8 @@ function checkTemplates(files) {
         continue;
       }
       const app = apps[0];
-      if (/\bingress\s*:/.test(app.code)) fail(file, 'the sync app has an ingress; it must have no address');
-      if (/\bsecrets\s*:|\bsecretRef\s*:|\bkeyVaultUrl\s*:/.test(app.code)) fail(file, 'the sync app carries secrets; it needs none');
+      if (/\bingress\s*:/i.test(app.code)) fail(file, 'the sync app has an ingress; it must have no address');
+      if (/\bsecrets\s*:|\bsecretRef\s*:|\bkeyVaultUrl\s*:/i.test(app.code)) fail(file, 'the sync app carries secrets; it needs none');
       if (!/name:\s*'MCP_RUN_MODE',\s*value:\s*'sync'/.test(app.src)) fail(file, "the sync app does not set MCP_RUN_MODE to 'sync'");
       if (!/name:\s*'AzureWebJobsDisableHomepage',\s*value:\s*'true'/.test(app.src)) fail(file, "the sync app does not turn off the host's landing page");
       const id = identityBlock(app);
@@ -514,8 +546,8 @@ function checkTemplates(files) {
     for (const mod of syncModules) {
       if (mod.condition !== 'syncCopy') fail(file, `line ${mod.line}: the sync copy is deployed without 'if (syncCopy)'`);
       if (!/^param syncCopy bool = false$/m.test(src)) fail(file, "deploys the sync copy but 'param syncCopy bool = false' is missing");
-      const at = mod.code.search(/\n\s*params:\s*\{/);
-      const passed = at === -1 ? undefined : topProps(mod.code, mod.src, mod.code.indexOf('{', at)).get(SYNC_PULL_PARAM);
+      const at = mod.code.search(/\n\s*params\s*:\s*\{/i);
+      const passed = at === -1 ? undefined : topProps(mod.code, mod.src, mod.code.indexOf('{', at)).get(SYNC_PULL_PARAM.toLowerCase());
       if (passed !== SYNC_PULL_VALUE) {
         fail(file, `line ${mod.line}: the sync copy is passed ${SYNC_PULL_PARAM}: ${passed || '(nothing)'}, expected exactly ${SYNC_PULL_VALUE}`);
       }
@@ -602,9 +634,163 @@ function readInfra(dir) {
   return files;
 }
 
+// ── Point 7: what the templates evaluate to ────────────────────────────────
+
+// The entry templates whose sync-copy snapshot must equal the default one plus
+// the sync app and its identity. Each needs both snapshots.
+const SNAPSHOT_TEMPLATES = ['main', 'container-app'];
+const CONTAINER_APP_TYPE = 'microsoft.app/containerapps';
+const IDENTITY_TYPE = 'microsoft.managedidentity/userassignedidentities';
+const FORBIDDEN_SNAPSHOT_TYPES = [
+  [/^microsoft\.graph\//i, 'a Microsoft Graph resource'],
+  [/approleassign/i, 'an app role assignment'],
+  [/^microsoft\.resources\//i, 'a Microsoft.Resources resource (nested deployment, template spec, stack or script)'],
+];
+
+/** A value's own property `key`, matched without regard to case as ARM does. */
+function prop(obj, key) {
+  if (!obj || typeof obj !== 'object') return undefined;
+  const k = Object.keys(obj).find((x) => x.toLowerCase() === key.toLowerCase());
+  return k === undefined ? undefined : obj[k];
+}
+
+/** JSON with object keys sorted, so two resources compare by value alone. */
+function canonical(value) {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+const lower = (x) => (typeof x === 'string' ? x.toLowerCase() : '');
+
+/** Whether a Container App runs as the sync copy: MCP_RUN_MODE is exactly 'sync'. */
+function isSyncApp(res) {
+  const containers = prop(prop(prop(res, 'properties'), 'template'), 'containers') || [];
+  return containers.some((c) => (prop(c, 'env') || []).some((e) => prop(e, 'name') === 'MCP_RUN_MODE' && prop(e, 'value') === 'sync'));
+}
+
+/**
+ * Check the evaluated templates. `snapshots` maps a snapshot's base name
+ * (`main.default`, `main.sync-copy`, ...) to its parsed JSON. Returns
+ * violations, each `snapshots/<name>: <message>`.
+ */
+function checkSnapshots(snapshots) {
+  const problems = [];
+  const fail = (name, msg) => problems.push(`snapshots/${name}.snapshot.json: ${msg}`);
+  const resourcesOf = (name) => {
+    const list = prop(snapshots[name], 'predictedResources');
+    return Array.isArray(list) ? list : null;
+  };
+
+  for (const name of Object.keys(snapshots).sort()) {
+    const resources = resourcesOf(name);
+    if (!resources) {
+      fail(name, 'has no predictedResources list');
+      continue;
+    }
+    const ids = new Set();
+    for (const res of resources) {
+      const type = prop(res, 'type');
+      for (const [re, what] of FORBIDDEN_SNAPSHOT_TYPES) {
+        if (re.test(type || '')) fail(name, `deploys ${what}: ${type} '${prop(res, 'name')}'`);
+      }
+      const id = lower(prop(res, 'id'));
+      if (ids.has(id)) fail(name, `deploys '${prop(res, 'id')}' more than once`);
+      ids.add(id);
+    }
+    const syncApps = resources.filter((r) => lower(prop(r, 'type')) === CONTAINER_APP_TYPE && isSyncApp(r));
+    if (!name.endsWith('.sync-copy') && syncApps.length) {
+      fail(name, `deploys a sync app ('${prop(syncApps[0], 'name')}') with syncCopy off`);
+    }
+  }
+
+  for (const template of SNAPSHOT_TEMPLATES) {
+    const base = `${template}.default`;
+    const sync = `${template}.sync-copy`;
+    const baseRes = resourcesOf(base);
+    const syncRes = resourcesOf(sync);
+    if (!baseRes || !syncRes) {
+      for (const n of [base, sync]) if (!snapshots[n]) fail(n, 'missing; the evaluated check has nothing to compare');
+      continue;
+    }
+
+    // The sync app, and the identity that is its own: everything it carries
+    // except what it pulls images with.
+    const syncApps = syncRes.filter((r) => lower(prop(r, 'type')) === CONTAINER_APP_TYPE && isSyncApp(r));
+    if (syncApps.length !== 1) {
+      fail(sync, `must deploy exactly one Container App with MCP_RUN_MODE=sync, found ${syncApps.length}`);
+      continue;
+    }
+    const app = syncApps[0];
+    const config = prop(prop(app, 'properties'), 'configuration');
+    const identity = prop(app, 'identity');
+    const carried = Object.keys(prop(identity, 'userAssignedIdentities') || {}).map(lower);
+    const pull = (prop(config, 'registries') || []).map((r) => lower(prop(r, 'identity')));
+    const own = carried.filter((id) => !pull.includes(id));
+    if (lower(prop(identity, 'type')) !== 'userassigned') {
+      fail(sync, `the sync app's identity type is '${prop(identity, 'type')}', expected 'UserAssigned'`);
+    }
+    if (own.length !== 1) {
+      fail(sync, `the sync app must carry exactly one identity of its own besides its image-pull identity, carries ${own.length}`);
+      continue;
+    }
+    const syncId = own[0];
+    if (prop(config, 'ingress')) fail(sync, 'the sync app has an ingress; it must have no address');
+    const secrets = prop(config, 'secrets');
+    if (Array.isArray(secrets) ? secrets.length : secrets) fail(sync, 'the sync app carries secrets; it needs none');
+    const homepage = (prop(prop(prop(app, 'properties'), 'template'), 'containers') || []).some((c) =>
+      (prop(c, 'env') || []).some((e) => prop(e, 'name') === 'AzureWebJobsDisableHomepage' && prop(e, 'value') === 'true'),
+    );
+    if (!homepage) fail(sync, "the sync app does not turn off the host's landing page");
+
+    // Turning syncCopy on adds the sync app and its identity, and changes
+    // nothing else: every default resource is there, unchanged.
+    const key = (r) => `${lower(prop(r, 'type'))} ${lower(prop(r, 'id'))}`;
+    const before = new Map(baseRes.map((r) => [key(r), canonical(r)]));
+    const after = new Map(syncRes.map((r) => [key(r), r]));
+    for (const [k, value] of before) {
+      if (!after.has(k)) fail(sync, `drops '${k}', which the default deploys`);
+      else if (canonical(after.get(k)) !== value) fail(sync, `changes '${k}' from what the default deploys`);
+    }
+    const expected = new Set([key(app), `${IDENTITY_TYPE} ${syncId}`]);
+    for (const k of after.keys()) {
+      if (!before.has(k) && !expected.has(k)) fail(sync, `adds '${k}'; the sync copy may add only its app and its own identity`);
+    }
+    for (const k of expected) {
+      if (!after.has(k)) fail(sync, `does not deploy '${k}'`);
+      else if (before.has(k)) fail(sync, `'${k}' is deployed with syncCopy off too`);
+    }
+
+    // The sync identity's id appears in no other resource: nothing else
+    // carries it, is granted to it or reads it.
+    for (const r of syncRes) {
+      if (r === app || expected.has(key(r))) continue;
+      if (canonical(r).toLowerCase().includes(syncId)) {
+        fail(sync, `${prop(r, 'type')} '${prop(r, 'name')}' refers to the sync identity '${syncId}'`);
+      }
+    }
+  }
+  return problems;
+}
+
+/** Every infra/snapshots/*.snapshot.json, parsed, keyed by base name. */
+function readSnapshots(dir) {
+  const out = {};
+  if (!fs.existsSync(dir)) return out;
+  for (const f of fs.readdirSync(dir)) {
+    if (f.endsWith('.snapshot.json')) out[f.slice(0, -'.snapshot.json'.length)] = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+  }
+  return out;
+}
+
 if (require.main === module) {
   const dir = path.join(__dirname, '..', 'infra');
-  const problems = checkTemplates(readInfra(dir));
+  const problems = [...checkTemplates(readInfra(dir)), ...checkSnapshots(readSnapshots(path.join(dir, 'snapshots')))];
   if (problems.length) {
     for (const p of problems) console.error(`::error::infra/${p}`);
     console.error(`sync identity check: ${problems.length} problem(s)`);
@@ -613,4 +799,4 @@ if (require.main === module) {
   console.log('sync identity check: the answering app carries no sync identity and no Graph application permission');
 }
 
-module.exports = { checkTemplates, readInfra, lex, distinct };
+module.exports = { checkTemplates, checkSnapshots, readInfra, readSnapshots, lex, distinct };

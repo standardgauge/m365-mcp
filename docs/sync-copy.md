@@ -95,10 +95,20 @@ It costs one always-on replica at 0.5 vCPU and 1 GiB.
 | No template outside the sync module grants or declares a Microsoft Graph application permission (a Graph Bicep resource, an app role assignment, required resource access, Graph's app id), and no template runs a deployment script. In the sync module a Graph resource is allowed only if it is granted to the sync identity. | the same check |
 | The check covers everything the templates deploy. It reads every `.bicep` file under `infra/`, at any depth, and fails on a module that isn't one of them (a registry, template-spec, JSON or out-of-tree module), on a `Microsoft.Resources` nested deployment, template spec or deployment stack, on an import from outside them, and on any Bicep extension outside the sync module. A grant passed down a module chain lands in a file it checks. | the same check |
 | The sync app has no ingress and no secrets, sets `MCP_RUN_MODE=sync` and turns the host's landing page off. It is deployed only behind `syncCopy`, which defaults to `false`. | the same check |
+| The same holds in what the templates evaluate to, not only in how they're written. `infra/snapshots/` has `main` and `container-app` evaluated offline by `bicep snapshot` with every option at its default and with `syncCopy` on. Turning `syncCopy` on must add exactly the sync app and its own identity and leave every other resource unchanged, and the sync identity's resource id must appear in no other resource: nothing else carries it, grants to it or reads it. No snapshot may hold a Graph or `Microsoft.Resources` resource or an app role assignment. Bicep has already resolved every symbol, condition, module and `resourceId()` there, and types, keys and ids are compared without regard to case, so this half doesn't depend on reading Bicep source correctly. | the same check, on `infra/snapshots/*.snapshot.json`; CI's *Template Snapshots* job fails when a template no longer evaluates to its committed snapshot |
 
 `src/__tests__/syncIdentityCheck.test.ts` runs the check against copies of the
-templates broken in each of those ways, so a check that had stopped failing
-would show up there.
+templates and snapshots broken in each of those ways, so a check that had
+stopped failing would show up there.
+
+Why both halves: the source check reads Bicep text, so each way of writing the
+same deployment that it doesn't know about is a way past it. Review found three
+(a symbol renamed by a condition, a grant in a nested module, a resource type
+written in lower case). The source check now handles each, and the snapshot
+half closes the class, because Bicep does the reading there. A template change
+that alters what `syncCopy` deploys has to regenerate the snapshots
+(`infra/snapshots/README.md`), and the change in what gets deployed shows in the
+pull request's diff.
 
 The check reads the templates in this repository. It can't see a change made
 outside them: someone with rights on the resource group can still attach the

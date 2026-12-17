@@ -11,6 +11,7 @@ subscription, resource group and secrets in them are placeholders.
 | `main.default`, `container-app.default` | Every option at its default |
 | `main.zone-redundant`, `container-app.zone-redundant` | `zoneRedundant` |
 | `main.companion-subnets`, `container-app.companion-subnets` | `zoneRedundant` and `companionSubnets` |
+| `main.sync-copy`, `container-app.sync-copy` | `syncCopy` ([sync-only copy](../../docs/sync-copy.md)) |
 | `companion-subnets` | `infra/companion-subnets.bicep` alone, with the values the templates pass it. A template's snapshot does not carry a module's outputs; this one does. |
 
 CI's Template Snapshots job evaluates every parameters file again and fails if
@@ -28,7 +29,9 @@ another release can evaluate the same template differently. Overwrite mode
 also needs `jq`.
 
 `src/__tests__/companionSubnetsInvariant.test.ts` reads the snapshots
-([docs/zone-redundancy.md](../../docs/zone-redundancy.md#how-it-is-tested)).
+([docs/zone-redundancy.md](../../docs/zone-redundancy.md#how-it-is-tested)), and
+`scripts/sync-identity-check.js` holds the sync identity off everything but the
+sync app in them ([docs/sync-copy.md](../../docs/sync-copy.md#what-keeps-the-two-apart)).
 A snapshot is evidence of what the templates ask Azure for, not of what Azure
 does with it: a value Azure only knows at deployment, such as an app's
 hostname, stays an unevaluated expression.

@@ -68,7 +68,10 @@ forward on its image alone.
   including by renaming one of the answering app's own identities to it or
   through a nested module. It reads every template under `infra/` and fails
   on any module, nested deployment, import or Bicep extension whose source it
-  cannot read.
+  cannot read. It also checks the templates as Bicep evaluates them: two new
+  snapshots under `infra/snapshots/` with `syncCopy` on must equal the
+  defaults plus the sync app and its identity, and that identity's id must
+  appear in no other resource.
   With the option off, routes, tools and template output are unchanged. The
   Functions worker's entry point is now `dist/startup/main.js`, which loads
   the same function files the old glob did.

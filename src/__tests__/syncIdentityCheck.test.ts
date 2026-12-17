@@ -13,11 +13,19 @@ import { join } from 'path';
 
 interface Check {
   checkTemplates: (files: Record<string, string>) => string[];
+  checkSnapshots: (snapshots: Record<string, Snapshot>) => string[];
   readInfra: (dir: string) => Record<string, string>;
+  readSnapshots: (dir: string) => Record<string, Snapshot>;
   distinct: (a: string, b: string) => boolean;
 }
+// A snapshot is Bicep's JSON, edited freely below.
+type Resource = Record<string, any>;
+interface Snapshot {
+  predictedResources: Resource[];
+  [key: string]: unknown;
+}
 
-const { checkTemplates, readInfra, distinct } = require('../../scripts/sync-identity-check.js') as Check;
+const { checkTemplates, checkSnapshots, readInfra, readSnapshots, distinct } = require('../../scripts/sync-identity-check.js') as Check;
 
 const root = join(__dirname, '..', '..');
 const real = readInfra(join(root, 'infra'));
@@ -82,6 +90,25 @@ describe('sync identity check', () => {
       const problems = checkTemplates(files);
       expect(problems.some((p) => p.includes("declares or references the sync identity ('borrowed')"))).toBe(true);
       expect(problems.some((p) => p.includes("carries identity '${borrowed.id}'"))).toBe(true);
+    });
+
+    it('declares the answering app with a resource type in another case', () => {
+      // Azure types are case-insensitive and Bicep compiles this; the review
+      // repro, which an exact type comparison skipped entirely.
+      const lowered = withEdit(file, /'Microsoft\.App\/containerApps@/, "'microsoft.app/containerapps@");
+      const files = {
+        ...lowered,
+        [file]: lowered[file].replace(ANSWERING_IDENTITIES, `$1\n      '\${resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '\${appName}-sync')}': {}`),
+      };
+      expect(files[file]).not.toBe(lowered[file]);
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/carries identity '\$\{resourceId\(/)]);
+    });
+
+    it('spells a property key in another case', () => {
+      const files = withEdit(file, ANSWERING_IDENTITIES, `$1\n      '\${someOtherIdentity.id}': {}`);
+      const upper = { ...files, [file]: files[file].replace(/(\n\s*)userAssignedIdentities: \{\n\s*'\$\{acrPullIdentity/, '$1UserAssignedIdentities: {\n      \'${acrPullIdentity') };
+      expect(upper[file]).not.toBe(files[file]);
+      expect(checkTemplates(upper)).toEqual([expect.stringMatching(/carries identity '\$\{someOtherIdentity\.id\}'/)]);
     });
 
     it('attaches any identity beyond the two it has', () => {
@@ -383,6 +410,107 @@ module grant '${target}' = {
     // Anything but a literal suffix proves nothing.
     expect(distinct("syncCopy ? '${appName}-sync' : '${appName}-runtime'", "'${appName}-sync'")).toBe(false);
     expect(distinct("'${appName}'", "'${appName}-sync'")).toBe(false);
+  });
+
+  describe('on what the templates evaluate to', () => {
+    const realSnapshots = readSnapshots(join(root, 'infra', 'snapshots'));
+    const SYNC_ID = /\/userAssignedIdentities\/m365-mcp-sync$/i;
+    const copy = (): Record<string, Snapshot> => JSON.parse(JSON.stringify(realSnapshots)) as Record<string, Snapshot>;
+    const isApp = (r: Resource, name: string): boolean => /^microsoft\.app\/containerapps$/i.test(r.type) && r.name === name;
+    const syncIdOf = (snap: Snapshot): string =>
+      Object.keys(snap.predictedResources.find((r) => isApp(r, 'm365-mcp-sync'))!.identity.userAssignedIdentities).find((k) => SYNC_ID.test(k))!;
+
+    it('passes on the snapshots in infra/snapshots/', () => {
+      expect(checkSnapshots(realSnapshots)).toEqual([]);
+    });
+
+    it('has a default and a sync-copy snapshot for both entry templates', () => {
+      expect(Object.keys(realSnapshots)).toEqual(
+        expect.arrayContaining(['main.default', 'main.sync-copy', 'container-app.default', 'container-app.sync-copy']),
+      );
+    });
+
+    describe.each(['main', 'container-app'])('fails when %s', (template) => {
+      const name = `${template}.sync-copy`;
+
+      it('attaches the sync identity to the answering app, however it was spelled in source', () => {
+        const snaps = copy();
+        const app = snaps[name].predictedResources.find((r) => isApp(r, 'm365-mcp'))!;
+        // As Bicep evaluates the lowercase-type repro: the resolved id, lower case.
+        app.identity.userAssignedIdentities[syncIdOf(snaps[name]).toLowerCase()] = {};
+        const problems = checkSnapshots(snaps);
+        expect(problems).toEqual(
+          expect.arrayContaining([
+            expect.stringMatching(new RegExp(`^snapshots/${name}\\.snapshot\\.json: changes 'microsoft\\.app/containerapps `)),
+            expect.stringMatching(/Microsoft\.App\/containerApps 'm365-mcp' refers to the sync identity/),
+          ]),
+        );
+      });
+
+      it('grants the sync identity a role', () => {
+        const snaps = copy();
+        const id = syncIdOf(snaps[name]);
+        snaps[name].predictedResources.push({
+          type: 'Microsoft.Authorization/roleAssignments',
+          name: 'granted',
+          id: `${id}/providers/Microsoft.Authorization/roleAssignments/granted`,
+          properties: { principalId: `[reference('${id}', '2023-01-31').principalId]` },
+        });
+        const problems = checkSnapshots(snaps);
+        expect(problems.some((p) => p.includes("adds 'microsoft.authorization/roleassignments"))).toBe(true);
+        expect(problems.some((p) => p.includes("roleAssignments 'granted' refers to the sync identity"))).toBe(true);
+      });
+
+      it('changes any resource the default deploys', () => {
+        const snaps = copy();
+        const app = snaps[name].predictedResources.find((r) => isApp(r, 'm365-mcp'))!;
+        app.identity.type = 'SystemAssigned';
+        expect(checkSnapshots(snaps)).toEqual([expect.stringMatching(/changes 'microsoft\.app\/containerapps .*\/m365-mcp'/)]);
+      });
+
+      it('deploys a Graph resource, an app role assignment or a nested deployment', () => {
+        for (const type of ['Microsoft.Graph/appRoleAssignedTo', 'microsoft.graph/applications', 'Microsoft.Resources/deployments', 'Microsoft.Resources/deploymentScripts']) {
+          const snaps = copy();
+          snaps[name].predictedResources.push({ type, name: 'extra', id: `/x/${type}/extra` });
+          const problems = checkSnapshots(snaps);
+          expect(problems.some((p) => p.startsWith(`snapshots/${name}.snapshot.json: deploys a`))).toBe(true);
+          expect(problems.some((p) => p.includes('adds'))).toBe(true);
+        }
+      });
+
+      it('drops the sync identity from the sync app', () => {
+        const snaps = copy();
+        const app = snaps[name].predictedResources.find((r) => isApp(r, 'm365-mcp-sync'))!;
+        delete app.identity.userAssignedIdentities[syncIdOf(snaps[name])];
+        expect(checkSnapshots(snaps)).toEqual(
+          expect.arrayContaining([expect.stringMatching(/must carry exactly one identity of its own besides its image-pull identity, carries 0/)]),
+        );
+      });
+
+      it('gives the sync app an ingress or secrets', () => {
+        const snaps = copy();
+        const app = snaps[name].predictedResources.find((r) => isApp(r, 'm365-mcp-sync'))!;
+        app.properties.configuration.Ingress = { external: false, targetPort: 80 };
+        app.properties.configuration.secrets = [{ name: 's', value: 'x' }];
+        const problems = checkSnapshots(snaps);
+        expect(problems).toEqual(expect.arrayContaining([expect.stringMatching(/has an ingress/), expect.stringMatching(/carries secrets/)]));
+      });
+
+      it('has no sync app, or the snapshot is missing', () => {
+        const snaps = copy();
+        snaps[name].predictedResources = snaps[name].predictedResources.filter((r) => !isApp(r, 'm365-mcp-sync'));
+        expect(checkSnapshots(snaps)).toEqual([expect.stringMatching(/must deploy exactly one Container App with MCP_RUN_MODE=sync, found 0/)]);
+        const missing = copy();
+        delete missing[name];
+        expect(checkSnapshots(missing)).toEqual([expect.stringMatching(new RegExp(`^snapshots/${name}\\.snapshot\\.json: missing`))]);
+      });
+
+      it('deploys a sync app with syncCopy off', () => {
+        const snaps = copy();
+        snaps[`${template}.default`] = snaps[name];
+        expect(checkSnapshots(snaps).some((p) => p.includes(`${template}.default.snapshot.json: deploys a sync app`))).toBe(true);
+      });
+    });
   });
 
   it('runs in CI', () => {
