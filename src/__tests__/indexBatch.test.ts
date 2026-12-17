@@ -20,7 +20,10 @@
  *     is `removed`;
  *   - Graph throttling is `try_again`, and the items not yet started in that
  *     batch wait without a Graph call;
- *   - more than 20 ids is refused.
+ *   - more than 20 ids is refused;
+ *   - output is bounded: an oversized message or text file is `changed` with
+ *     no chunks and `tooLarge`, and a batch holds no more than
+ *     INDEX_BATCH_MAX_CHARS of chunk text, the rest `try_again` (`batch_full`).
  */
 
 import { jest } from '@jest/globals';
@@ -53,7 +56,10 @@ process.env.AZURE_STORAGE_CONNECTION_STRING =
 import { memoryTables } from './fixtures/memoryTables';
 import { msipLabelsHeader } from './fixtures/labelledFiles.js';
 import { MSIP_LABELS_PROPERTY_ID, MESSAGE_CLASS_PROPERTY_ID } from '../services/sensitivityLabels.js';
-import { batchCheck, batchRead, IndexSyncDisabledError, INDEX_BATCH_MAX_ITEMS, type IndexBatchContext, type IndexSource } from '../services/indexBatch.js';
+import {
+  batchCheck, batchRead, IndexSyncDisabledError, INDEX_BATCH_MAX_CHARS, INDEX_BATCH_MAX_ITEMS, INDEX_ITEM_MAX_CHARS,
+  INDEX_ITEM_MAX_INPUT_CHARS, type IndexBatchContext, type IndexSource, type ReadOutcome,
+} from '../services/indexBatch.js';
 
 const BLOCKED = '5feba255-812e-446a-ac59-a7044ef827b5';
 const OTHER_LABEL = 'fa781fdf-68c8-43ec-ae08-c4813deb2144';
@@ -407,5 +413,67 @@ describe('the source', () => {
     await expect(batchRead(ctx, INBOX, ids)).rejects.toThrow(/At most 20/);
     await expect(batchCheck(ctx, { kind: 'mail_folder', folderId: 'a/b' }, ['m1'])).rejects.toThrow(/folderId/);
     expect(calls).toEqual([]);
+  });
+});
+
+describe('output is bounded', () => {
+  /** Plain text of about `chars` characters, in paragraphs, so it cuts into many chunks. */
+  const prose = (chars: number): string => Array.from({ length: Math.ceil(chars / 1000) }, (_v, i) => `Paragraph ${i}. ${'word '.repeat(196)}`).join('\n\n');
+  const held = (out: ReadOutcome[]): number => out.reduce((n, o) => n + (o.outcome === 'changed' ? o.chunks.reduce((m, c) => m + c.text.length, 0) : 0), 0);
+
+  it('a message whose raw body is over the input limit is too large, and is never cut', async () => {
+    messages.set('huge', { parentFolderId: 'inbox-id', subject: 'Big', receivedDateTime: '2026-11-01T09:00:00Z', body: { contentType: 'html', content: `<div>${'a'.repeat(INDEX_ITEM_MAX_INPUT_CHARS)}</div>` } });
+    const [out] = await batchRead(ctx, INBOX, ['huge']);
+    expect(out).toEqual(expect.objectContaining({ itemId: 'huge', outcome: 'changed', chunks: [], tooLarge: true, names: { subject: 'Big' } }));
+    expect(await batchRead(ctx, INBOX, ['huge'])).toEqual([out]);
+  });
+
+  it('a message whose clean text is over the item limit is too large', async () => {
+    messages.set('long', { parentFolderId: 'inbox-id', subject: 'Long', receivedDateTime: '2026-11-01T09:00:00Z', body: { contentType: 'text', content: prose(INDEX_ITEM_MAX_CHARS + 50_000) } });
+    const [out] = await batchRead(ctx, INBOX, ['long']);
+    expect(out).toEqual(expect.objectContaining({ outcome: 'changed', chunks: [], tooLarge: true }));
+  });
+
+  it('a message under the limits is read whole, with no tooLarge', async () => {
+    messages.set('fits', { parentFolderId: 'inbox-id', subject: 'Fits', receivedDateTime: '2026-11-01T09:00:00Z', body: { contentType: 'text', content: prose(INDEX_ITEM_MAX_CHARS - 10_000) } });
+    const [out] = await batchRead(ctx, INBOX, ['fits']);
+    expect(out.outcome).toBe('changed');
+    expect(out).not.toHaveProperty('tooLarge');
+    expect(held([out])).toBeGreaterThan(INDEX_ITEM_MAX_CHARS - 20_000);
+  });
+
+  it('a text file over the input limit is too large, and is not downloaded', async () => {
+    files.set('big', { driveId: 'drive-1', name: 'dump.txt', path: '/Projects', mimeType: 'text/plain', content: 'b'.repeat(INDEX_ITEM_MAX_INPUT_CHARS + 1) });
+    const [out] = await batchRead(ctx, DRIVE, ['big']);
+    expect(out).toEqual(expect.objectContaining({ itemId: 'big', outcome: 'changed', chunks: [], tooLarge: true, names: { title: 'dump.txt', path: '/Projects/dump.txt' } }));
+    expect(bodyReads()).toEqual([]);
+  });
+
+  it('a text file whose chunks are over the item limit is too large', async () => {
+    files.set('long', { driveId: 'drive-1', name: 'long.txt', path: '/Projects', mimeType: 'text/plain', content: prose(INDEX_ITEM_MAX_CHARS + 50_000) });
+    const [out] = await batchRead(ctx, DRIVE, ['long']);
+    expect(out).toEqual(expect.objectContaining({ outcome: 'changed', chunks: [], tooLarge: true }));
+  });
+
+  it('a batch holds no more than its budget; the rest wait without a body read', async () => {
+    const each = INDEX_ITEM_MAX_CHARS - 10_000;
+    const ids = Array.from({ length: INDEX_BATCH_MAX_ITEMS }, (_v, i) => `big${i}`);
+    for (const id of ids) messages.set(id, { parentFolderId: 'inbox-id', subject: id, receivedDateTime: '2026-11-01T09:00:00Z', body: { contentType: 'text', content: prose(each) } });
+    const out = await batchRead(ctx, INBOX, ids);
+    expect(held(out)).toBeLessThanOrEqual(INDEX_BATCH_MAX_CHARS);
+    const read = out.filter((o) => o.outcome === 'changed');
+    const waiting = out.filter((o) => o.outcome === 'try_again');
+    expect(read.length).toBeGreaterThan(0);
+    expect(read.length + waiting.length).toBe(ids.length);
+    expect(waiting.length).toBeGreaterThan(0);
+    expect(waiting.every((o) => o.outcome === 'try_again' && o.reason === 'batch_full')).toBe(true);
+    // At most one item per worker is read after the budget fills.
+    expect(bodyReads().length).toBeLessThanOrEqual(read.length + 2);
+  });
+
+  it('a check is not held to the budget', async () => {
+    const ids = Array.from({ length: INDEX_BATCH_MAX_ITEMS }, (_v, i) => `big${i}`);
+    for (const id of ids) messages.set(id, { parentFolderId: 'inbox-id', subject: id, receivedDateTime: '2026-11-01T09:00:00Z', body: { contentType: 'text', content: prose(INDEX_ITEM_MAX_CHARS) } });
+    expect((await batchCheck(ctx, INBOX, ids)).every((o) => o.outcome === 'allowed')).toBe(true);
   });
 });

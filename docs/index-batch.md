@@ -80,9 +80,17 @@ deletes anything that stays unconfirmed.
 Once Graph throttles a batch, the items not yet started come back `try_again`
 without a call. At most two Graph requests are in flight per batch.
 
-An allowed file with no text to take (a format the server can't extract, one
-over the extraction size limit, or an encrypted one the label gate let
-through) is `changed` with no chunks, so the index keeps it confirmed without
+A batch read holds a bounded amount of text. A message body or text file over
+1,000,000 characters is never cleaned or cut, and such a text file isn't
+downloaded. An item like that, a file over the extraction size limit, one
+whose extraction was cut short, or one whose chunks come to over 200,000
+characters is `changed` with no chunks and `tooLarge: true`. A whole batch returns at most 2,000,000 characters of
+chunks: the item that would pass that is `try_again` with reason
+`batch_full`, and so is every item not yet started. Ask for those again in the
+next batch.
+
+An allowed file with no text to take (a format the server can't extract, or
+an encrypted one the label gate let through) is `changed` with no chunks, so the index keeps it confirmed without
 storing anything for it. With label blocking on, an encrypted file whose label
 can't be read is `try_again`, as above.
 
@@ -119,7 +127,8 @@ text, so the same text gives the same chunks on any replica on any day:
    overlap.
 
 Chunks are numbered 0, 1, 2 in reading order. The content version is the rules'
-version (`c1`) and a SHA-256 of the chunks, so it changes whenever the text
+version (`c2`) and a SHA-256 of the chunks, each framed by its number and
+byte length so text can't pass for a chunk boundary, so it changes whenever the text
 does and whenever the rules do. Change the rules only together with
 `CHUNKER_VERSION`, so an index re-embeds instead of mixing chunks cut two ways.
 

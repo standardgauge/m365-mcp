@@ -110,4 +110,18 @@ describe('contentVersionOf', () => {
     expect(contentVersionOf(cutChunks(DOCUMENT.replace('w3x0', 'w3x0!')))).not.toBe(v);
     expect(contentVersionOf([])).toBe(contentVersionOf([]));
   });
+
+  it('frames chunks so text holding NUL cannot pass for a chunk boundary', () => {
+    // Codex's repro on #163: one chunk of X, NUL, "1", NUL, Y against chunks 0 and 1 of X and Y.
+    const x = 'x'.repeat(1000);
+    const y = 'y'.repeat(700);
+    const one = cutChunks(`${x}\u00001\u0000${y}`);
+    const two = cutChunks(`${x}\n\n${'z'.repeat(CHUNK_TARGET_CHARS)}`).slice(0, 1).concat([{ number: 1, text: y }]);
+    expect(one).toEqual([{ number: 0, text: `${x}\u00001\u0000${y}` }]);
+    expect(two).toEqual([{ number: 0, text: x }, { number: 1, text: y }]);
+    expect(contentVersionOf(one)).not.toBe(contentVersionOf(two));
+    // Moving text across a boundary changes the version too.
+    expect(contentVersionOf([{ number: 0, text: 'ab' }, { number: 1, text: 'c' }]))
+      .not.toBe(contentVersionOf([{ number: 0, text: 'a' }, { number: 1, text: 'bc' }]));
+  });
 });

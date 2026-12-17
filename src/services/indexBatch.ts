@@ -62,6 +62,24 @@ export const INDEX_BATCH_MAX_ITEMS = 20;
 /** Graph requests in flight at once for one batch, all against one mailbox or one site. */
 export const INDEX_BATCH_CONCURRENCY = 2;
 
+/**
+ * Most characters of source text one item is read from: a message body as
+ * Graph returns it, or a text file's bytes. A larger item is `changed` with
+ * no chunks and `tooLarge`, and nothing past this is cleaned or cut.
+ */
+export const INDEX_ITEM_MAX_INPUT_CHARS = 1_000_000;
+
+/** Most characters of chunk text one item returns. A larger item is `changed` with no chunks and `tooLarge`. */
+export const INDEX_ITEM_MAX_CHARS = 200_000;
+
+/**
+ * Most characters of chunk text one batch returns. An item that would take the
+ * batch past it is `try_again` (`batch_full`), and so is every item not yet
+ * started, so a batch never holds more than this. One item always fits, since
+ * INDEX_ITEM_MAX_CHARS is smaller.
+ */
+export const INDEX_BATCH_MAX_CHARS = 2_000_000;
+
 /** True when INDEX_SYNC_ENABLED is `true`. Read on every call, so turning it off takes effect at once. */
 export function indexSyncEnabled(): boolean {
   return (process.env.INDEX_SYNC_ENABLED ?? '').trim().toLowerCase() === 'true';
@@ -89,7 +107,7 @@ export interface IndexBatchContext {
 }
 
 /** Why an item has no verdict yet. A code, never content. */
-export type TryAgainReason = 'throttled' | 'graph_error' | 'policy_unavailable' | 'label_unreadable' | 'extraction_failed';
+export type TryAgainReason = 'throttled' | 'graph_error' | 'policy_unavailable' | 'label_unreadable' | 'extraction_failed' | 'batch_full';
 
 export type ReadOutcome =
   | {
@@ -103,6 +121,8 @@ export type ReadOutcome =
       names: { subject?: string; title?: string; path?: string };
       /** Numbered 0, 1, 2 and so on. Empty for an allowed item with no text to index. */
       chunks: TextChunk[];
+      /** Set when the item is over a size limit, so its chunks are empty. */
+      tooLarge?: true;
     }
   | { itemId: string; outcome: 'removed' }
   | { itemId: string; outcome: 'try_again'; reason: TryAgainReason };
@@ -188,8 +208,27 @@ const TEXT_MIME_PREFIXES = ['text/', 'application/json', 'application/xml', 'app
 /** Extraction failures that may pass on their own. Any other leaves the file with no text to index. */
 const PASSING_FAILURES: ReadonlySet<TextExtractionFailure> = new Set(['timeout', 'memory', 'busy', 'unavailable', 'internal']);
 
-function changed(itemId: string, chunks: TextChunk[], itemDate: string, names: { subject?: string; title?: string; path?: string }): ReadOutcome {
+type Names = { subject?: string; title?: string; path?: string };
+
+function changed(itemId: string, chunks: TextChunk[], itemDate: string, names: Names): ReadOutcome {
   return { itemId, outcome: 'changed', contentVersion: contentVersionOf(chunks), itemDate, names, chunks };
+}
+
+/** An allowed item over a size limit: confirmed, with nothing to index. */
+function tooLarge(itemId: string, itemDate: string, names: Names): ReadOutcome {
+  return { itemId, outcome: 'changed', contentVersion: contentVersionOf([]), itemDate, names, chunks: [], tooLarge: true };
+}
+
+function chunkChars(chunks: readonly TextChunk[]): number {
+  return chunks.reduce((n, c) => n + c.text.length, 0);
+}
+
+/** `text` cut into chunks, or the too-large outcome when the text or its chunks are over the item limits. */
+function chunked(itemId: string, text: string, itemDate: string, names: Names): ReadOutcome {
+  if (text.length > INDEX_ITEM_MAX_INPUT_CHARS) return tooLarge(itemId, itemDate, names);
+  const chunks = cutChunks(text);
+  if (chunkChars(chunks) > INDEX_ITEM_MAX_CHARS) return tooLarge(itemId, itemDate, names);
+  return changed(itemId, chunks, itemDate, names);
 }
 
 // ── Mail ──
@@ -250,7 +289,10 @@ async function mailRun(ctx: IndexBatchContext, folderId: string, mode: Mode, gat
       // Moved between the two reads: the new folder hasn't been checked, so nothing from it is returned.
       if (message.parentFolderId !== folderCanonicalId) return { itemId, ...REMOVED };
       if (!message.receivedDateTime) return { itemId, ...tryAgain('graph_error') };
-      return changed(itemId, cutChunks(cleanMailBody(message.body)), message.receivedDateTime, { subject: message.subject ?? '' });
+      const names = { subject: message.subject ?? '' };
+      // The raw body is capped before cleaning, so an oversized message is never parsed.
+      if ((message.body?.content?.length ?? 0) > INDEX_ITEM_MAX_INPUT_CHARS) return tooLarge(itemId, message.receivedDateTime, names);
+      return chunked(itemId, cleanMailBody(message.body), message.receivedDateTime, names);
     },
   };
 }
@@ -306,8 +348,10 @@ async function driveRun(ctx: IndexBatchContext, siteId: string, driveId: string,
       const mimeType = meta.file.mimeType ?? '';
       const format = textFormatOf(meta.name, mimeType);
       const plain = !format && TEXT_MIME_PREFIXES.some((p) => mimeType.startsWith(p));
-      const fits = size === undefined || size <= textExtractionLimits().maxInputBytes;
-      const readable = (format !== null || plain) && fits;
+      // A text file is decoded whole, so it is held to the item's input limit; an extracted format to the extractor's.
+      const fits = size === undefined || size <= (plain ? INDEX_ITEM_MAX_INPUT_CHARS : textExtractionLimits().maxInputBytes);
+      const extractable = format !== null || plain;
+      const readable = extractable && fits;
 
       // A check, or a file with no text to take: the label alone decides.
       if (mode === 'check' || !readable) {
@@ -318,7 +362,7 @@ async function driveRun(ctx: IndexBatchContext, siteId: string, driveId: string,
       const itemDate = meta.lastModifiedDateTime;
       if (!itemDate) return { itemId, ...tryAgain('graph_error') };
       const names = { title: meta.name ?? '', path: `${canonicalizePath(parent)}/${meta.name ?? ''}`.replace(/^\/\//, '/') };
-      if (!readable) return changed(itemId, [], itemDate, names);
+      if (!readable) return extractable ? tooLarge(itemId, itemDate, names) : changed(itemId, [], itemDate, names);
 
       // The label gate's read: Graph's label before the download, the file's own label after it.
       let bytes: Buffer;
@@ -326,21 +370,27 @@ async function driveRun(ctx: IndexBatchContext, siteId: string, driveId: string,
         bytes = await gate.readDriveFile(ctx.graph, path, { name: meta.name, size });
       } catch (err) {
         if (err instanceof SensitivityLabelBlockedError) return { itemId, ...(err.labelId ? REMOVED : tryAgain('label_unreadable')) };
-        if (err instanceof FileTooLargeError) return changed(itemId, [], itemDate, names);
+        if (err instanceof FileTooLargeError) return tooLarge(itemId, itemDate, names);
         return { itemId, ...graphFailure(err, throttle) };
       }
       let text: string;
       if (format) {
         try {
-          text = (await extractText(bytes, format, meta.name)).text;
+          const extracted = await extractText(bytes, format, meta.name);
+          // Cut short by the extractor's own limit: what is left isn't the file's text.
+          if (extracted.truncated) return tooLarge(itemId, itemDate, names);
+          text = extracted.text;
         } catch (err) {
+          if (err instanceof TextExtractionError && err.code === 'too-large') return tooLarge(itemId, itemDate, names);
           if (err instanceof TextExtractionError && !PASSING_FAILURES.has(err.code)) return changed(itemId, [], itemDate, names);
           return { itemId, ...tryAgain('extraction_failed') };
         }
       } else {
+        // The size Graph reported may be missing or wrong; the bytes are what is held.
+        if (bytes.length > INDEX_ITEM_MAX_INPUT_CHARS) return tooLarge(itemId, itemDate, names);
         text = bytes.toString('utf8');
       }
-      return changed(itemId, cutChunks(text), itemDate, names);
+      return chunked(itemId, text, itemDate, names);
     },
   };
 }
@@ -372,13 +422,28 @@ async function runBatch<R extends { itemId: string }>(ctx: IndexBatchContext, so
   const throttle = (): void => {
     throttled = true;
   };
+  // Chunk text this batch holds, and whether an item has already been turned away for it.
+  let held = 0;
+  let full = false;
+  const budget = (outcome: ReadOutcome | CheckOutcome): ReadOutcome | CheckOutcome => {
+    if (outcome.outcome !== 'changed') return outcome;
+    const chars = chunkChars(outcome.chunks);
+    if (held + chars > INDEX_BATCH_MAX_CHARS) {
+      full = true;
+      return { itemId: outcome.itemId, ...tryAgain('batch_full') };
+    }
+    held += chars;
+    return outcome;
+  };
   return mapLimit(itemIds, async (itemId): Promise<R> => {
     if (run.verdict) return { itemId, ...run.verdict } as unknown as R;
     if (!validId(itemId)) return { itemId, ...REMOVED } as unknown as R;
     // Back off: once Graph has throttled this batch, the items not yet started wait for the next one.
     if (throttled) return { itemId, ...tryAgain('throttled') } as unknown as R;
+    // Once the batch is full, the items not yet started wait for the next one without a read.
+    if (full) return { itemId, ...tryAgain('batch_full') } as unknown as R;
     try {
-      return (await run.item!(itemId, throttle)) as unknown as R;
+      return budget(await run.item!(itemId, throttle)) as unknown as R;
     } catch (err) {
       // One item's failure is that item's, never the batch's.
       console.warn('[indexBatch] Item check failed:', err instanceof Error ? err.name : 'error');

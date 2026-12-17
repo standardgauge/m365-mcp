@@ -18,7 +18,7 @@
 import { createHash } from 'node:crypto';
 
 /** Bump whenever a rule below changes the chunks any text produces. */
-export const CHUNKER_VERSION = 'c1';
+export const CHUNKER_VERSION = 'c2';
 
 /** A chunk closes once adding the next paragraph would take it past this many characters (about 400 tokens). */
 export const CHUNK_TARGET_CHARS = 1600;
@@ -133,11 +133,18 @@ export function cutChunks(text: string): TextChunk[] {
  * The version of an item's content: CHUNKER_VERSION and a SHA-256 of its
  * chunks. The same chunks always give the same version, and any change to the
  * text or to the rules gives a new one.
+ *
+ * Each chunk is hashed as its number and its text's UTF-8 byte length, then
+ * the text. A delimiter alone would be ambiguous, since text may contain the
+ * delimiter: one chunk holding `X\u00001\u0000Y` would hash like chunks 0 and
+ * 1 holding `X` and `Y`.
  */
 export function contentVersionOf(chunks: readonly TextChunk[]): string {
   const hash = createHash('sha256');
   for (const c of chunks) {
-    hash.update(`${c.number}\u0000${c.text}\u0000`);
+    const text = Buffer.from(c.text, 'utf8');
+    hash.update(`${c.number}:${text.length}:`);
+    hash.update(text);
   }
   return `${CHUNKER_VERSION}:${hash.digest('hex')}`;
 }
