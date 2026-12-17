@@ -35,6 +35,7 @@ for the figure and for what two replicas do to the per-address rate limits.
 | `infrastructureSubnetPrefix` | `10.40.0.0/23` | The environment's subnet, inside `vnetAddressPrefix`. |
 | `environmentName` | `<appName>-env` | Name of the environment. Changed only for the move. |
 | `containerAppName` | `<appName>` | Name of the Container App, its image repository in the registry, and its container. Changed only for the move. |
+| `companionSubnets` | `false` | Adds three subnets for a companion service, with security rules ([below](#subnets-for-a-companion-service)). Needs `zoneRedundant`. |
 
 With `zoneRedundant` true, `minReplicas` of 1 becomes 2; 2 and 3 are kept as
 given. Pass `minReplicas=3` to keep one replica per zone in a three-zone region.
@@ -79,19 +80,135 @@ Expected: `zoneRedundant` true, a subnet ID ending in
 | Range (defaults) | Used by |
 |---|---|
 | `10.40.0.0/23` | `container-apps`, the environment's infrastructure subnet |
-| `10.40.2.0/24` | Free. Kept for a private database subnet, for example a PostgreSQL flexible server delegated to `Microsoft.DBforPostgreSQL/flexibleServers`, for a retrieval index run beside this server |
+| `10.40.2.0/24` | `companion-database`, with `companionSubnets` only; free otherwise |
+| `10.40.3.0/24` | `companion-private-endpoints`, with `companionSubnets` only; free otherwise |
+| `10.40.4.0/23` | `companion-apps`, with `companionSubnets` only; free otherwise |
 | the rest of the `/16` | Free |
 
-The templates create the first row only. They build no database and no private
-endpoint.
+Without `companionSubnets` the templates create the first row only. They build
+no database and no private endpoint either way.
 
 **A subnet added later belongs in the template.** A virtual network's
 deployment sends its whole subnet list, so re-running these templates on a
 network that has gained a subnet they do not declare tries to remove it: Azure
-refuses if something uses the subnet, and deletes it if nothing does. Whoever
-adds the database subnet adds it to the `vnet` resource in both templates,
-behind its own parameter that defaults to off, rather than creating it beside
-them.
+refuses if something uses the subnet, and deletes it if nothing does. A subnet
+something else needs is added to the `vnet` resource in both templates, behind
+its own parameter that defaults to off, rather than created beside them.
+`companionSubnets` is the first of those.
+
+## Subnets for a companion service
+
+A companion service, such as a retrieval index run beside this server, can sit
+in this server's virtual network in a Container Apps environment of its own,
+internal only, with its own database and private connections. The network
+belongs to these templates, for the reason above, so they declare the
+companion's subnets and its security rules too, and the companion's own
+templates take the subnet ids and create no subnet or security rule.
+
+It is off by default. With it off, the templates deploy and output exactly what
+they did before it existed (`infra/snapshots/`, [below](#how-it-is-tested)).
+
+The security group and the subnet ids are in `infra/companion-subnets.bicep`, a
+module both templates deploy, as the deployment `<appName>-companion-subnets`,
+only with the option on. The subnets themselves stay in the templates' `vnet`
+resource, for the reason above. Bicep cannot declare an output only when an
+option is on, so the ids are that module deployment's outputs rather than the
+template's; the template's own outputs are the same with the option on or off.
+
+| Parameter | Default | What it does |
+|---|---|---|
+| `companionSubnets` | `false` | Adds the three subnets and the security group. Needs `zoneRedundant=true`, because the network exists only then; asking for it without fails the deployment with a message saying so. |
+| `companionEnvironmentSubnetPrefix` | `10.40.4.0/23` | The companion's Container Apps environment. Delegated to `Microsoft.App/environments`: a workload profiles environment ([why](#why-a-workload-profiles-environment)). It needs a `/27` or larger; the `/23` leaves room to scale. |
+| `companionDatabaseSubnetPrefix` | `10.40.2.0/24` | Delegated to `Microsoft.DBforPostgreSQL/flexibleServers`, for a PostgreSQL flexible server with private access. |
+| `companionPrivateEndpointSubnetPrefix` | `10.40.3.0/24` | The companion's private endpoints: its storage, its registry, its models. |
+
+The module deployment outputs `environmentSubnetId`, `databaseSubnetId`,
+`privateEndpointSubnetId` and `networkSecurityGroupId`. The companion's own
+deployment reads them:
+
+```bash
+az deployment group show -g "$RG" -n m365-mcp-companion-subnets \
+  --query properties.outputs
+```
+
+With the option off there is no such deployment.
+
+### Why a workload profiles environment
+
+Azure documents different outbound dependencies for the two environment types
+([Securing a virtual network](https://learn.microsoft.com/azure/container-apps/firewall-integration#outbound)).
+A workload profiles environment needs the Microsoft registry and its Front Door
+dependency, Entra for managed identity, Azure Monitor for logs and Azure DNS:
+the outbound allows below, and nothing more. A Consumption-only environment,
+like this server's, also needs `AzureCloud` on 443, its region's `AzureCloud`
+on UDP 1194 and TCP 9000, its region's Event Hubs on 5671 and 5672, and NTP on
+UDP 123 to anywhere. `AzureCloud` on 443 covers most of Azure's public
+endpoints, so allowing it would undo "no other internet". The companion's
+subnet is therefore delegated, and its environment has to be created with
+workload profiles (the Consumption profile is enough).
+
+### The rules
+
+One network security group, `<appName>-companion-nsg`, on the environment's
+subnet. Azure applies network rules to a whole environment, not to one app,
+which is why the companion has an environment of its own: this server has to
+reach Microsoft Graph, and the companion must not.
+
+| Direction | Priority | Rule |
+|---|---|---|
+| In | 100 | Allow TCP 443 and 31443 from this server's subnet. The one way in: HTTPS to the environment's internal ingress. 31443 is the port of the environment's edge proxy behind its internal load balancer, which is the port the packet carries when the group evaluates it. The HTTP pair, 80 and 31080, stays closed. |
+| In | 110 | Allow anything from the environment's own subnet. The platform's traffic between its own nodes. |
+| In | 120 | Allow TCP 30000-32767 from `AzureLoadBalancer`. The platform's health probes. |
+| In | 4096 | Deny everything else. Without it Azure's default lets the whole network in on any port. |
+| Out | 100 | Deny anything to this server's subnet. First, so no later rule can open a route back. |
+| Out | 110 | Allow anything within the environment's own subnet. |
+| Out | 120 | Allow TCP 5432 to the database subnet. |
+| Out | 130 | Allow TCP 443 to the private endpoint subnet. |
+| Out | 140 | Allow TCP 443 to `AzureActiveDirectory`: managed identity tokens, and Entra's public signing keys, which the companion needs to check a token. |
+| Out | 150 | Allow TCP 443 to `MicrosoftContainerRegistry`, where the platform's own images come from. |
+| Out | 160 | Allow TCP 443 to `AzureFrontDoor.FirstParty`, which that registry depends on. |
+| Out | 170 | Allow TCP 443 to `AzureMonitor`, for the environment's logs. |
+| Out | 180 | Allow port 53 to `168.63.129.16`, Azure DNS. |
+| Out | 4096 | Deny everything else: no other internet, no Microsoft Graph, nothing else in the network. |
+
+This server's own subnet gets no security group, and nothing about this
+server's environment or app changes. The database and private endpoint
+subnets carry no security group either: what reaches them is held by the
+companion's own authentication, and the database by its delegation.
+
+### What only a real deployment proves
+
+The templates are checked offline; none of this has run in Azure yet.
+
+- That the companion's environment starts and stays healthy behind these rules.
+  The platform may need an exception not in the table, which is why the rules
+  name every platform dependency on its own line.
+- That this server's replicas reach the companion's internal ingress on 443
+  from their subnet addresses, and that nothing else does. Azure documents the
+  edge proxy behind the load balancer on 31443; if the group sees another port,
+  rule 100 needs it.
+- That the companion reaches its database, private endpoints and Entra's
+  signing keys, and nothing else on the internet.
+- That the deployment fails, with the message, when `companionSubnets` is set
+  without `zoneRedundant`.
+- That re-running the templates with the option on, after the companion has put
+  its database and endpoints in the subnets, changes nothing.
+
+### How it is tested
+
+`infra/snapshots/` holds the templates evaluated offline by `bicep snapshot`,
+for every option at its default, for `zoneRedundant` alone and for
+`companionSubnets`. CI fails when a template no longer evaluates to its
+snapshot, and `src/__tests__/companionSubnetsInvariant.test.ts` reads them:
+the rules with the option on, every flow above allowed or denied as the table
+says (`AzureCloud`, Event Hubs and NTP among the denied), the environment
+subnet's delegation, and, with it off, no security group, no extra subnet and
+the same output keys as with every option at its default. It also checks that
+taking the option's additions back out of the "on" snapshot leaves the "off"
+one exactly, outputs included. `infra/snapshots/companion-subnets` evaluates the
+module on its own, because a template's snapshot does not carry a module's
+outputs, and the test checks its security group is the one the templates
+deploy and its outputs are the subnet ids.
 
 ## Moving an existing install
 
@@ -383,6 +500,8 @@ built:
 az containerapp delete -n "$NEW_APP" -g "$RG" --yes
 az containerapp env delete -n "$NEW_ENV" -g "$RG" --yes
 az network vnet delete -n m365-mcp-vnet -g "$RG"
+# Only if step 2 also passed companionSubnets=true:
+az network nsg delete -n m365-mcp-companion-nsg -g "$RG"
 ```
 
 After step 4, until step 6, the hostname moves back the same way it came, with
