@@ -29,7 +29,7 @@ export interface AuditEntry {
   resource?: string;       // e.g. siteId/path, messageId, or the target of an admin change
   result: 'allowed' | 'denied';
   reason?: string;         // denial reason if result === 'denied'
-  source: 'http' | 'mcp';
+  source: 'http' | 'mcp' | 'sync';
   ip?: string;             // defaults to the client address of the request being handled
   before?: string;         // policy state before an admin change (auditSnapshot)
   after?: string;          // policy state after it
@@ -346,7 +346,7 @@ export async function queryAuditLog(
       resource: entity.resource as string | undefined || undefined,
       result: entity.result as 'allowed' | 'denied',
       reason: entity.reason as string | undefined || undefined,
-      source: entity.source as 'http' | 'mcp',
+      source: entity.source as 'http' | 'mcp' | 'sync',
       ip: entity.ip as string | undefined || undefined,
       before: entity.before as string | undefined || undefined,
       after: entity.after as string | undefined || undefined,

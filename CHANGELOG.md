@@ -28,6 +28,19 @@ forward on its image alone.
 
 ### Added
 
+- Batch read and batch check for an outside retrieval index's sync, off by
+  default (`INDEX_SYNC_ENABLED`) and not yet called by anything
+  ([docs/index-batch.md](docs/index-batch.md)). The read returns up to 20
+  messages or site files as clean text cut into numbered chunks, the same way
+  every time, with mail's quoted replies, signatures and footers removed. The
+  check says `allowed`, `removed` or `try_again` for each and returns no
+  content. Both apply the service switches, the site allow-list, the deny-list
+  and blocked labels before reading anything, and a label that can't be read
+  is `try_again`, never allowed. A batch read is bounded in what it holds: an
+  oversized item comes back with no chunks and `tooLarge`, and a batch past
+  2,000,000 characters of chunks answers the rest `try_again` (`batch_full`).
+  Neither is a tool or a route. Audit rows gain the source `sync`.
+
 - Automatic settings backup with point-in-time restore
   ([docs/settings-backup.md](docs/settings-backup.md)). After every settings
   change, at startup and hourly, the server writes a full JSON snapshot of the

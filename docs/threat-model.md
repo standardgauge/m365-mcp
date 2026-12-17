@@ -48,6 +48,7 @@ defence in depth, accuracy of a documented claim, or bounded nuisance.
 - [11. Supply chain and deployment](#11-supply-chain-and-deployment)
 - [12. Text extraction from untrusted files](#12-text-extraction-from-untrusted-files)
 - [13. The Work IQ probe](#13-the-work-iq-probe)
+- [14. Index batch read and check](#14-index-batch-read-and-check)
 - [Gap register](#gap-register)
 - [Penetration test scope](#penetration-test-scope)
 - [Keeping this document current](#keeping-this-document-current)
@@ -561,6 +562,34 @@ sees their mail in memory.
 
 ---
 
+## 14. Index batch read and check
+
+[`src/services/indexBatch.ts`](../src/services/indexBatch.ts) reads a batch of
+mail or site files as clean, numbered chunks for an outside retrieval index,
+and checks whether items an index already holds are still allowed
+([index batch read and check](index-batch.md)). They are internal functions
+for a sync loop, off by default (`INDEX_SYNC_ENABLED`), and nothing calls them
+yet. What they add is a path that reads content for someone who isn't making a
+request, to send it to another system, and a verdict that other system acts on
+by deleting or keeping what it holds. The sync loop that would call them, and
+the grant it would read under, act for people who aren't present; that needs
+its own review when it is built, and is not covered here.
+
+| # | STRIDE | Threat | Current mitigation | Gap |
+|---|---|---|---|---|
+| 14.1 | I, E | The batch read becomes reachable from outside, so a caller reads another person's mail or a site's files through it. | Neither function is a tool or a route. They live under `services/`, outside the Functions entry points, register nothing with the host, and no route, tool, admin, CLI or startup module imports them; `indexBatchSurface.test.ts` fails if any of that changes, and checks the tool list is the same with the setting on and off. They read with a Graph client holding the owner's own delegated token, so a read is never wider than the owner's own access. Off by default. | None known. |
+| 14.2 | I | Content an index holds outlives a control: a deny entry, a blocked label, a service switched off, a site taken off the allow-list, or the owner switching their mail off. | The check applies every one of those before it answers, and answers `removed`, which the index acts on by deleting. The batch read applies them before any body or file is read, so nothing refused is ever sent. A refusal and a deletion give the same answer, so neither the index nor its operator learns that a deny entry or a label exists. | How soon a change reaches the index depends on how often the sync checks, which the sync loop decides. |
+| 14.3 | I, D | A failure is read as a verdict. Storage that can't be read taken as "denied" would empty an index during an outage; a label that can't be read taken as "allowed" would index what policy may refuse. | Three outcomes, not two. Graph failure, unreadable policy storage, an unreadable label and a passing extraction failure are all `try_again`, never `allowed` and never `removed`. The deny-list gives these callers a verdict that keeps "denied" apart from "storage down" (`denyListVerdict`), and the label gate one that keeps "blocked" apart from "can't tell" (`LabelGate.driveItemVerdict`, `outlookItemVerdict`). Tests cover each case. | An index that never gets a verdict keeps the item until its own deadline deletes it. |
+| 14.4 | E | An empty site allow-list, which a read tool treats as every site, widens the index to every site the owner can open. | The site must be on the allow-list by id. Removing the last site removes every site's files, rather than allowing all of them. | None known. |
+| 14.5 | I | An item from another folder or drive is read under the checks for the source the batch names. | The folder or drive is resolved first and must exist. Each message's folder and each file's drive must match it, and files are read through the site's own path, as `read_file` reads them. A message is checked again after its body is read, so one moved between the reads returns nothing. | None known. |
+| 14.6 | I | Text leaks through logs or the audit trail. | Outcomes carry ids, codes and chunks only; chunks go back to the caller and nowhere else. Label refusals are audited as on the read tools, with source `sync`, the resource path and the label id. A failed item logs the error's class name only. A test checks no message text reaches the audit rows. | Bodies and chunks are in the process's memory while a batch runs. |
+| 14.7 | T | Mail HTML built to confuse the cleaner, so quoted or hidden text survives into the chunks, or the sender's own text is dropped. | The cleaner is a scanner, not tag-stripping regexes, so a malformed tag can't leave half of itself; scripts, styles and comments are dropped. Anything it keeps came from a message the owner can read, and every hit is read again live as the person asking before it is returned, so a mis-cut chunk misranks a result and can't widen what anyone sees. Its regular expressions pass the unsafe-regex lint. | A signature typed as plain text with no delimiter is kept. |
+| 14.8 | D | Sync reads crowd out people's own requests, or run up Graph throttling for the tenant. | 20 items a batch, two Graph requests in flight, and once Graph throttles a batch the items not yet started wait for the next one. File extraction goes through section 12's single extraction slot per replica, with its limits. | A per-mailbox budget across batches belongs to the sync loop. |
+| 14.9 | T | Two copies of the server, or two releases, cut the same text differently, so a chunk number names different words at ingest and on the live read. | The chunker is a pure function of the text: no clock, locale or randomness, with line ends, Unicode form and spacing normalised first. The content version carries the rules' version, so a change to the rules makes the index re-embed rather than mix chunks. Tests cut the same item twice and compare. Each chunk is hashed with its number and length in front and its text as UTF-16 code units, so neither text holding a delimiter nor lone surrogates (which UTF-8 turns into one replacement character) can make two different sets of chunks share a version; tests hold codex's NUL case and the surrogate case. | None known. |
+| 14.10 | D | Untrusted mail or file content large enough that one batch's results exhaust the replica's memory. | Limits on what a batch read holds, not only on how many items it has. A message body or text file over 1,000,000 characters is never cleaned or cut, and a text file that size is not downloaded; an item whose chunks come to over 200,000 characters, or whose extraction was cut short, is `changed` with no chunks and `tooLarge`. A batch holds at most 2,000,000 characters of chunk text: an item that would pass that is `try_again` (`batch_full`), and so is every item not yet started. `indexBatch.test.ts` covers oversized mail, oversized text files and a full batch. | A file is still downloaded whole, up to the extraction size limit, before it is extracted (section 12). |
+
+---
+
 ## Gap register
 
 Gaps found by this review. Each has a tracker item that links back to its row
@@ -616,6 +645,11 @@ line names the rows it exercises.
    slow. Check that a blocked label still refuses, that the replica stays up
    and other users' calls are served, and whether anything inside the child
    can reach the server's environment, files or network (12.1 to 12.8).
+10. **Index batch read and check.** With `INDEX_SYNC_ENABLED` on, confirm
+    that nothing reachable from outside runs them: no route, no tool, and no
+    change to `tools/list` (14.1). If a sync loop is deployed, check that a
+    deny entry, a blocked label and a site removed from the allow-list each
+    turn into a removal, and that a storage outage doesn't (14.2 to 14.4).
 
 Out of scope: Microsoft Graph and Entra ID themselves, and any instance the
 tester's client does not own (see [SECURITY.md](../SECURITY.md)).
