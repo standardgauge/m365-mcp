@@ -16,7 +16,8 @@ two things from this server, and this page describes them.
   chunks, and cuts the same way on the live read, so a chunk number means the
   same words at both ends.
 - **A batch check** that says, for up to 20 items the index already holds,
-  whether each is still allowed. It returns no content.
+  whether each is still allowed. It returns no content. With a label blocked
+  it may read a file's bytes to check its label, as below.
 
 Neither is a tool or an HTTP route. They live in `src/services/indexBatch.ts`,
 register nothing with the Functions host, and no route, tool, admin or startup
@@ -47,7 +48,7 @@ Both functions apply, in this order, before a body or a file is read:
 | Mail switched on for the owner (the per-user mail switch) | Yes | |
 | Site allow-list | | The site must be on the list by id |
 | Deny-list | The folder's name, as `read_message` checks it | The file's path, as `read_file` checks it |
-| Sensitivity labels | The label Exchange stamps on the message | The label Graph reports, and for a file read, the label inside its bytes |
+| Sensitivity labels | The label Exchange stamps on the message | The label Graph reports, and the label inside the file's bytes (below) |
 
 The allow-list is read more strictly than on the live path. A read tool treats
 an empty allow-list as every site. Here a site has to be on the list, so
@@ -88,6 +89,27 @@ characters is `changed` with no chunks and `tooLarge: true`. A whole batch retur
 chunks: the item that would pass that is `try_again` with reason
 `batch_full`, and so is every item not yet started. Ask for those again in the
 next batch.
+
+### A file Graph reports no label for
+
+Graph's label lookup can answer with an empty list for a file that carries a
+label, for hours after it was labelled
+([sensitivity labels](sensitivity-labels.md#a-label-microsoft-hasnt-registered-yet)).
+So with a label blocked, an empty answer is checked against the label inside
+the file, read within the same inspection bound as a search hit and never
+returned. A read does this on its way to the text. A file it can't check is
+`try_again` (`label_unreadable`), never `allowed`.
+
+To spare a check the download, a read returns `labelCheck` on a file whose
+own bytes it judged: an opaque token, a MAC under the server's session key
+over the file's path, its last-modified time and the blocked-label list.
+Keep it with the item and pass it back to `batchCheck` (`labelChecks`, by
+item id). A check trusts Graph's empty answer only while the token still
+matches. A file changed since that read, or a blocked-label list changed since,
+gives a different value, so its bytes are read again. The token says nothing
+about which labels are blocked. A read that took Graph's word for an allowed
+label, or didn't get the whole file, returns no token, and a later read
+replaces it. With no label blocked, a check makes no label call either way.
 
 An allowed file with no text to take (a format the server can't extract, or
 an encrypted one the label gate let through) is `changed` with no chunks, so the index keeps it confirmed without

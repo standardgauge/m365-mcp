@@ -23,6 +23,7 @@
  */
 
 import { jest } from '@jest/globals';
+import { randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { GraphError } from '@microsoft/microsoft-graph-client';
 
@@ -59,7 +60,7 @@ process.env.AZURE_STORAGE_CONNECTION_STRING =
   'DefaultEndpointsProtocol=https;AccountName=test;AccountKey=dGVzdA==;EndpointSuffix=core.windows.net';
 
 import { memoryTables } from './fixtures/memoryTables';
-import { msipLabelsHeader } from './fixtures/labelledFiles.js';
+import { customXml, msipLabelsHeader, zip } from './fixtures/labelledFiles.js';
 import * as storageClient from '../services/storageClient.js';
 import { getTableClient } from '../services/storageClient.js';
 import { MSIP_LABELS_PROPERTY_ID, MESSAGE_CLASS_PROPERTY_ID } from '../services/sensitivityLabels.js';
@@ -871,6 +872,21 @@ describe('blending and reading', () => {
     f1.stream = () => Readable.from([Buffer.alloc(1_100_000, 'a')]);
     backendFinds([fileHit(SITE_A, 'f1', 1), mailHit('m1', 2)]);
     const answer = await ask();
+    expectNoTrace(answer, 'f1');
+  });
+
+  it('a file Graph reports no label for, whose own blocked label is inside it, is not returned', async () => {
+    mockLoadLabels.mockResolvedValue(new Set([ADMIN_LABEL]));
+    mockAdminLabels.mockResolvedValue(new Set([ADMIN_LABEL]));
+    // Too large to cut, so the live read judges it by its label alone; Graph answers with no label.
+    const f1 = files.get('f1')!;
+    f1.noSize = true;
+    const doc = zip({ '[Content_Types].xml': '<Types/>', 'docProps/custom.xml': customXml(ADMIN_LABEL), 'word/pad.xml': randomBytes(1_500_000).toString('base64') });
+    expect(doc.length).toBeGreaterThan(1_100_000);
+    f1.stream = () => Readable.from([doc]);
+    backendFinds([fileHit(SITE_A, 'f1', 1), mailHit('m1', 2)]);
+    const answer = await ask();
+    expect(ids(answer)).toEqual(['m1']);
     expectNoTrace(answer, 'f1');
   });
 

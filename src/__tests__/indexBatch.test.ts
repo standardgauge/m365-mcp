@@ -10,6 +10,11 @@
  *     mail comes back without its quoted reply or signature;
  *   - the check returns an id and an outcome and nothing else, and reads no
  *     body;
+ *   - an empty label answer from Graph is not taken alone: a file whose own
+ *     bytes carry a blocked label is removed by check and by read, and a check
+ *     trusts the empty answer only with the token from a read of the same
+ *     version under the same policy; with no label blocked nothing extra is
+ *     called;
  *   - controls first: a denied folder, a site off the allow-list (an empty
  *     list included), a service switched off, mail switched off for the owner,
  *     a denied file path and a blocked label are `removed`, and no body is
@@ -54,7 +59,7 @@ process.env.AZURE_STORAGE_CONNECTION_STRING =
   'DefaultEndpointsProtocol=https;AccountName=test;AccountKey=dGVzdA==;EndpointSuffix=core.windows.net';
 
 import { memoryTables } from './fixtures/memoryTables';
-import { msipLabelsHeader } from './fixtures/labelledFiles.js';
+import { labelledDocx, msipLabelsHeader, unlabelledDocx } from './fixtures/labelledFiles.js';
 import { MSIP_LABELS_PROPERTY_ID, MESSAGE_CLASS_PROPERTY_ID } from '../services/sensitivityLabels.js';
 import {
   batchCheck, batchRead, IndexSyncDisabledError, INDEX_BATCH_MAX_CHARS, INDEX_BATCH_MAX_ITEMS, INDEX_ITEM_MAX_CHARS,
@@ -79,8 +84,9 @@ interface DriveFile {
   name: string;
   path: string;
   mimeType: string;
-  content: string;
+  content: string | Buffer;
   label?: string;
+  modified?: string;
 }
 
 let folders: Map<string, { id: string; displayName: string }>;
@@ -130,7 +136,7 @@ function respond(path: string, select: string, expand: boolean): unknown {
     return {
       id: m[2], name: f.name, size: Buffer.byteLength(f.content), file: { mimeType: f.mimeType },
       parentReference: { driveId: f.driveId, path: `/drives/${f.driveId}/root:${f.path}` },
-      lastModifiedDateTime: '2026-11-02T10:00:00Z',
+      lastModifiedDateTime: f.modified ?? '2026-11-02T10:00:00Z',
     };
   }
   throw new Error(`unscripted GET ${path}`);
@@ -475,5 +481,104 @@ describe('output is bounded', () => {
     const ids = Array.from({ length: INDEX_BATCH_MAX_ITEMS }, (_v, i) => `big${i}`);
     for (const id of ids) messages.set(id, { parentFolderId: 'inbox-id', subject: id, receivedDateTime: '2026-11-01T09:00:00Z', body: { contentType: 'text', content: prose(INDEX_ITEM_MAX_CHARS) } });
     expect((await batchCheck(ctx, INBOX, ids)).every((o) => o.outcome === 'allowed')).toBe(true);
+  });
+});
+
+describe('an empty label answer from Graph', () => {
+  const streams = () => calls.filter((c) => c.verb === 'stream').map((c) => c.path);
+  const tokenOf = (o: ReadOutcome): string | undefined => (o.outcome === 'changed' ? o.labelCheck : undefined);
+
+  beforeEach(() => {
+    process.env.MCP_SESSION_HMAC_KEY = 'cd'.repeat(32);
+    mockLoadLabels.mockResolvedValue(new Set([BLOCKED]));
+    // A diagram: label-capable, no text the server takes, so a read judges it by its label alone.
+    files.set('v1', { driveId: 'drive-1', name: 'deal.vsdx', path: '/Projects', mimeType: 'application/vnd.ms-visio.drawing', content: unlabelledDocx() });
+  });
+  afterEach(() => {
+    delete process.env.MCP_SESSION_HMAC_KEY;
+  });
+
+  it('removes a file whose own bytes carry a blocked label, by check and by read', async () => {
+    files.get('v1')!.content = labelledDocx(BLOCKED);
+    expect(await batchCheck(ctx, DRIVE, ['v1'])).toEqual([{ itemId: 'v1', outcome: 'removed' }]);
+    expect(await batchRead(ctx, DRIVE, ['v1'])).toEqual([{ itemId: 'v1', outcome: 'removed' }]);
+    // A text file read in full carries a token; with its label blocked inside it, it is removed.
+    files.set('t1', { driveId: 'drive-1', name: 'notes.txt', path: '/Projects', mimeType: 'text/plain', content: labelledDocx(BLOCKED) });
+    expect(await batchRead(ctx, DRIVE, ['t1'])).toEqual([{ itemId: 't1', outcome: 'removed' }]);
+    expect(streams()).toEqual([
+      '/sites/site-1/drives/drive-1/items/v1/content',
+      '/sites/site-1/drives/drive-1/items/v1/content',
+      '/sites/site-1/drives/drive-1/items/t1/content',
+    ]);
+    expect(mockLogAccess.mock.calls.map((c) => (c[0] as { reason: string }).reason)).toEqual([
+      `sensitivity label ${BLOCKED} blocked`, `sensitivity label ${BLOCKED} blocked`, `sensitivity label ${BLOCKED} blocked`,
+    ]);
+  });
+
+  it('confirms a file on an empty answer only while the file and the policy are those a read judged', async () => {
+    const [read] = await batchRead(ctx, DRIVE, ['v1']);
+    const token = tokenOf(read);
+    expect(token).toMatch(/^[0-9a-f]{64}$/);
+    // A text file read in full is judged by its bytes too, and carries its own token.
+    const [text] = await batchRead(ctx, DRIVE, ['f1']);
+    expect(tokenOf(text)).toMatch(/^[0-9a-f]{64}$/);
+    expect(tokenOf(text)).not.toBe(token);
+    calls = [];
+
+    // Unchanged: Graph's empty answer stands, and nothing is downloaded.
+    expect(await batchCheck(ctx, DRIVE, ['v1'], new Map([['v1', token!]]))).toEqual([{ itemId: 'v1', outcome: 'allowed' }]);
+    expect(streams()).toEqual([]);
+
+    // No token, or one that isn't this file's: the bytes are judged again.
+    expect(await batchCheck(ctx, DRIVE, ['v1'])).toEqual([{ itemId: 'v1', outcome: 'allowed' }]);
+    expect(await batchCheck(ctx, DRIVE, ['v1'], new Map([['v1', tokenOf(text)!]]))).toEqual([{ itemId: 'v1', outcome: 'allowed' }]);
+    expect(streams()).toHaveLength(2);
+    calls = [];
+
+    // The file changed since the read and now carries the label inside it, which Graph hasn't registered.
+    files.get('v1')!.content = labelledDocx(BLOCKED);
+    files.get('v1')!.modified = '2026-12-17T09:00:00Z';
+    expect(await batchCheck(ctx, DRIVE, ['v1'], new Map([['v1', token!]]))).toEqual([{ itemId: 'v1', outcome: 'removed' }]);
+    expect(streams()).toEqual(['/sites/site-1/drives/drive-1/items/v1/content']);
+    calls = [];
+
+    // The blocked-label list changed since the read: the bytes are judged under the new list.
+    files.get('v1')!.content = labelledDocx(OTHER_LABEL);
+    delete files.get('v1')!.modified;
+    mockLoadLabels.mockResolvedValue(new Set([BLOCKED, OTHER_LABEL]));
+    expect(await batchCheck(ctx, DRIVE, ['v1'], new Map([['v1', token!]]))).toEqual([{ itemId: 'v1', outcome: 'removed' }]);
+    expect(streams()).toEqual(['/sites/site-1/drives/drive-1/items/v1/content']);
+  });
+
+  it('gives no token for a file whose bytes were not judged', async () => {
+    // Graph reports an allowed label: the read takes its word, so it can't vouch for the bytes later.
+    files.get('v1')!.label = OTHER_LABEL;
+    const [read] = await batchRead(ctx, DRIVE, ['v1']);
+    expect(read).toEqual(expect.objectContaining({ itemId: 'v1', outcome: 'changed' }));
+    expect(tokenOf(read)).toBeUndefined();
+    expect(streams()).toEqual([]);
+  });
+
+  it('a file too large to check is try_again, never allowed', async () => {
+    process.env.MAX_READ_FILE_BYTES = '64';
+    try {
+      files.get('v1')!.content = Buffer.concat([unlabelledDocx(), Buffer.alloc(64)]);
+      expect(await batchCheck(ctx, DRIVE, ['v1'])).toEqual([{ itemId: 'v1', outcome: 'try_again', reason: 'label_unreadable' }]);
+    } finally {
+      delete process.env.MAX_READ_FILE_BYTES;
+    }
+  });
+
+  it('makes no extra call when no label is blocked', async () => {
+    mockLoadLabels.mockResolvedValue(new Set());
+    files.get('v1')!.content = labelledDocx(BLOCKED);
+    const [read] = await batchRead(ctx, DRIVE, ['v1']);
+    expect(tokenOf(read)).toMatch(/^[0-9a-f]{64}$/);
+    expect(await batchCheck(ctx, DRIVE, ['v1'], new Map([['v1', tokenOf(read)!]]))).toEqual([{ itemId: 'v1', outcome: 'allowed' }]);
+    expect(await batchCheck(ctx, DRIVE, ['v1'])).toEqual([{ itemId: 'v1', outcome: 'allowed' }]);
+    expect(calls.filter((c) => c.verb !== 'get')).toEqual([]);
+    // Blocking a label afterwards invalidates the token: the bytes are judged.
+    mockLoadLabels.mockResolvedValue(new Set([BLOCKED]));
+    expect(await batchCheck(ctx, DRIVE, ['v1'], new Map([['v1', tokenOf(read)!]]))).toEqual([{ itemId: 'v1', outcome: 'removed' }]);
   });
 });
