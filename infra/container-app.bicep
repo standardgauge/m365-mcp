@@ -49,10 +49,10 @@ param vnetAddressPrefix string = '10.40.0.0/16'
 @description('Infrastructure subnet for the environment, inside vnetAddressPrefix. A Consumption-only environment needs a /23 or larger.')
 param infrastructureSubnetPrefix string = '10.40.0.0/23'
 
-@description('Add three subnets for a companion service run beside this server in the same virtual network: one for its own Container Apps environment, one delegated to Azure Database for PostgreSQL flexible server and one for private endpoints, with security rules on the first. Off by default. Needs zoneRedundant, because the virtual network exists only then. The companion service\'s own templates take the subnet ids this template outputs (docs/zone-redundancy.md, Subnets for a companion service).')
+@description('Add three subnets for a companion service run beside this server in the same virtual network: one for its own Container Apps environment, one delegated to Azure Database for PostgreSQL flexible server and one for private endpoints, with security rules on the first. Off by default. Needs zoneRedundant, because the virtual network exists only then. The companion service\'s own templates take the subnet ids the <appName>-companion-subnets deployment outputs (docs/zone-redundancy.md, Subnets for a companion service).')
 param companionSubnets bool = false
 
-@description('The companion service\'s Container Apps environment subnet, inside vnetAddressPrefix. Used only when companionSubnets is true. A Consumption-only environment needs a /23 or larger.')
+@description('The companion service\'s Container Apps environment subnet, inside vnetAddressPrefix. Used only when companionSubnets is true. Delegated to Microsoft.App/environments for a workload profiles environment, which needs a /27 or larger.')
 param companionEnvironmentSubnetPrefix string = '10.40.4.0/23'
 
 @description('The companion service\'s database subnet, delegated to PostgreSQL flexible server, inside vnetAddressPrefix. Used only when companionSubnets is true.')
@@ -253,206 +253,24 @@ resource applicationInsights 'Microsoft.Insights/components@2020-02-02' = {
 }
 
 // ── Companion service subnets (companionSubnets option only) ─────────────────
-// Rules for the companion service's environment subnet. In: one port, 443 on
-// the environment's internal ingress, from this server's subnet. Out: its
-// database on 5432 and its private endpoints on 443, plus the Azure platform
-// services a Container Apps environment needs to run: Entra (managed identity
-// tokens, and the public signing keys a token is checked against), the
-// Microsoft registry the platform's own images come from and its Front Door
-// dependency, Azure Monitor for logs, and Azure DNS. Nothing else on the
-// internet, and nothing to this server's subnet: that deny comes first, so no
-// later rule can open it. The allows inside the subnet and from Azure Load
-// Balancer are the platform's own traffic. Without the deny-all rules Azure's
-// defaults would let anything in the virtual network in on any port and
-// anything out to the internet.
-resource companionNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (companionSubnetsActive) {
-  name: companionNsgName
-  location: location
-  properties: {
-    securityRules: [
-      {
-        name: 'AllowServerSubnetHttpsInbound'
-        properties: {
-          priority: 100
-          direction: 'Inbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: infrastructureSubnetPrefix
-          sourcePortRange: '*'
-          destinationAddressPrefix: companionEnvironmentSubnetPrefix
-          destinationPortRange: '443'
-        }
-      }
-      {
-        name: 'AllowEnvironmentInternalInbound'
-        properties: {
-          priority: 110
-          direction: 'Inbound'
-          access: 'Allow'
-          protocol: '*'
-          sourceAddressPrefix: companionEnvironmentSubnetPrefix
-          sourcePortRange: '*'
-          destinationAddressPrefix: companionEnvironmentSubnetPrefix
-          destinationPortRange: '*'
-        }
-      }
-      {
-        name: 'AllowLoadBalancerProbesInbound'
-        properties: {
-          priority: 120
-          direction: 'Inbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: 'AzureLoadBalancer'
-          sourcePortRange: '*'
-          destinationAddressPrefix: companionEnvironmentSubnetPrefix
-          destinationPortRange: '30000-32767'
-        }
-      }
-      {
-        name: 'DenyAllInbound'
-        properties: {
-          priority: 4096
-          direction: 'Inbound'
-          access: 'Deny'
-          protocol: '*'
-          sourceAddressPrefix: '*'
-          sourcePortRange: '*'
-          destinationAddressPrefix: '*'
-          destinationPortRange: '*'
-        }
-      }
-      {
-        name: 'DenyServerSubnetOutbound'
-        properties: {
-          priority: 100
-          direction: 'Outbound'
-          access: 'Deny'
-          protocol: '*'
-          sourceAddressPrefix: '*'
-          sourcePortRange: '*'
-          destinationAddressPrefix: infrastructureSubnetPrefix
-          destinationPortRange: '*'
-        }
-      }
-      {
-        name: 'AllowEnvironmentInternalOutbound'
-        properties: {
-          priority: 110
-          direction: 'Outbound'
-          access: 'Allow'
-          protocol: '*'
-          sourceAddressPrefix: companionEnvironmentSubnetPrefix
-          sourcePortRange: '*'
-          destinationAddressPrefix: companionEnvironmentSubnetPrefix
-          destinationPortRange: '*'
-        }
-      }
-      {
-        name: 'AllowDatabaseOutbound'
-        properties: {
-          priority: 120
-          direction: 'Outbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: companionEnvironmentSubnetPrefix
-          sourcePortRange: '*'
-          destinationAddressPrefix: companionDatabaseSubnetPrefix
-          destinationPortRange: '5432'
-        }
-      }
-      {
-        name: 'AllowPrivateEndpointsOutbound'
-        properties: {
-          priority: 130
-          direction: 'Outbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: companionEnvironmentSubnetPrefix
-          sourcePortRange: '*'
-          destinationAddressPrefix: companionPrivateEndpointSubnetPrefix
-          destinationPortRange: '443'
-        }
-      }
-      {
-        name: 'AllowEntraOutbound'
-        properties: {
-          priority: 140
-          direction: 'Outbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: companionEnvironmentSubnetPrefix
-          sourcePortRange: '*'
-          destinationAddressPrefix: 'AzureActiveDirectory'
-          destinationPortRange: '443'
-        }
-      }
-      {
-        name: 'AllowMicrosoftContainerRegistryOutbound'
-        properties: {
-          priority: 150
-          direction: 'Outbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: companionEnvironmentSubnetPrefix
-          sourcePortRange: '*'
-          destinationAddressPrefix: 'MicrosoftContainerRegistry'
-          destinationPortRange: '443'
-        }
-      }
-      {
-        name: 'AllowFrontDoorFirstPartyOutbound'
-        properties: {
-          priority: 160
-          direction: 'Outbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: companionEnvironmentSubnetPrefix
-          sourcePortRange: '*'
-          destinationAddressPrefix: 'AzureFrontDoor.FirstParty'
-          destinationPortRange: '443'
-        }
-      }
-      {
-        name: 'AllowAzureMonitorOutbound'
-        properties: {
-          priority: 170
-          direction: 'Outbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: companionEnvironmentSubnetPrefix
-          sourcePortRange: '*'
-          destinationAddressPrefix: 'AzureMonitor'
-          destinationPortRange: '443'
-        }
-      }
-      {
-        name: 'AllowAzureDnsOutbound'
-        properties: {
-          priority: 180
-          direction: 'Outbound'
-          access: 'Allow'
-          protocol: '*'
-          sourceAddressPrefix: companionEnvironmentSubnetPrefix
-          sourcePortRange: '*'
-          destinationAddressPrefix: '168.63.129.16'
-          destinationPortRange: '53'
-        }
-      }
-      {
-        name: 'DenyAllOutbound'
-        properties: {
-          priority: 4096
-          direction: 'Outbound'
-          access: 'Deny'
-          protocol: '*'
-          sourceAddressPrefix: '*'
-          sourcePortRange: '*'
-          destinationAddressPrefix: '*'
-          destinationPortRange: '*'
-        }
-      }
-    ]
+// The security group and the subnet ids are in companion-subnets.bicep, a
+// module deployed only with the option on, so with it off this template's
+// resources and outputs are what they were before the option existed. The ids
+// are that deployment's outputs: az deployment group show -n
+// <appName>-companion-subnets (docs/zone-redundancy.md).
+module companionNetwork 'companion-subnets.bicep' = if (companionSubnetsActive) {
+  name: '${appName}-companion-subnets'
+  params: {
+    location: location
+    nsgName: companionNsgName
+    vnetName: vnetName
+    serverSubnetPrefix: infrastructureSubnetPrefix
+    environmentSubnetName: companionEnvironmentSubnetName
+    environmentSubnetPrefix: companionEnvironmentSubnetPrefix
+    databaseSubnetName: companionDatabaseSubnetName
+    databaseSubnetPrefix: companionDatabaseSubnetPrefix
+    privateEndpointSubnetName: companionPrivateEndpointSubnetName
+    privateEndpointSubnetPrefix: companionPrivateEndpointSubnetPrefix
   }
 }
 
@@ -460,13 +278,22 @@ resource companionNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if 
 // was before the option existed.
 var companionSubnetList = companionSubnetsActive ? [
   {
-    // Not delegated, like this server's: a Consumption-only environment.
+    // Delegated: the companion runs a workload profiles environment, whose
+    // outbound dependencies fit the rules in companion-subnets.bicep.
     name: companionEnvironmentSubnetName
     properties: {
       addressPrefix: companionEnvironmentSubnetPrefix
       networkSecurityGroup: {
         id: resourceId('Microsoft.Network/networkSecurityGroups', companionNsgName)
       }
+      delegations: [
+        {
+          name: 'container-apps-environments'
+          properties: {
+            serviceName: 'Microsoft.App/environments'
+          }
+        }
+      ]
     }
   }
   {
@@ -520,7 +347,7 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = if (zoneRedundant
     ], companionSubnetList)
   }
   dependsOn: [
-    companionNsg
+    companionNetwork
   ]
 }
 
@@ -717,8 +544,3 @@ output applicationInsightsName string = applicationInsights.name
 output auditTableName string = auditIngestion.outputs.tableName
 output auditDataCollectionRuleName string = auditIngestion.outputs.dataCollectionRuleName
 output settingsBackupAccountName string = settingsBackup.outputs.accountName
-// Empty unless companionSubnets is on. The companion service's templates take
-// these as parameters and create no subnet or security rule of their own.
-output companionEnvironmentSubnetId string = companionSubnetsActive ? resourceId('Microsoft.Network/virtualNetworks/subnets', vnetName, companionEnvironmentSubnetName) : ''
-output companionDatabaseSubnetId string = companionSubnetsActive ? resourceId('Microsoft.Network/virtualNetworks/subnets', vnetName, companionDatabaseSubnetName) : ''
-output companionPrivateEndpointSubnetId string = companionSubnetsActive ? resourceId('Microsoft.Network/virtualNetworks/subnets', vnetName, companionPrivateEndpointSubnetName) : ''

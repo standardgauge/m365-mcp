@@ -11,6 +11,7 @@ subscription, resource group and secrets in them are placeholders.
 | `main.default`, `container-app.default` | Every option at its default |
 | `main.zone-redundant`, `container-app.zone-redundant` | `zoneRedundant` |
 | `main.companion-subnets`, `container-app.companion-subnets` | `zoneRedundant` and `companionSubnets` |
+| `companion-subnets` | `infra/companion-subnets.bicep` alone, with the values the templates pass it. A template's snapshot does not carry a module's outputs; this one does. |
 
 CI's Template Snapshots job evaluates every parameters file again and fails if
 the result differs from its snapshot. A template change that alters what any

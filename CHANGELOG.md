@@ -91,12 +91,15 @@ forward on its image alone.
   this server in its virtual network. On, with `zoneRedundant`, it adds three
   subnets (one for the companion's own Container Apps environment, one
   delegated to PostgreSQL flexible server, one for private endpoints) and a
-  security group on the first: in, TCP 443 from this server's subnet only; out,
-  the database and private endpoint subnets and the Azure platform services a
-  container needs, Entra included, with no other internet and no route back to
-  this server. The templates output the three subnet ids, empty when off. Off
-  deploys exactly what the templates deployed before, apart from those three
-  empty outputs ([docs/zone-redundancy.md](docs/zone-redundancy.md#subnets-for-a-companion-service)).
+  security group on the first. The companion's environment subnet is delegated
+  to a workload profiles environment, whose platform dependencies fit the
+  rules: in, HTTPS from this server's subnet only; out, the database and
+  private endpoint subnets and the Azure platform services a container needs,
+  Entra included, with no other internet and no route back to this server. The
+  security group and the subnet ids come from a new module,
+  `infra/companion-subnets.bicep`, deployed only with the option on; the ids
+  are its deployment's outputs. Off deploys and outputs exactly what the
+  templates did before ([docs/zone-redundancy.md](docs/zone-redundancy.md#subnets-for-a-companion-service)).
 - `infra/snapshots/`: the templates evaluated offline by `bicep snapshot` for
   each set of options, checked by a new CI job, Template Snapshots, so a
   change in what a template deploys shows in the diff.

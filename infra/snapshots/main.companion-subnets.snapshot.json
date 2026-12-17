@@ -6,9 +6,6 @@
     "applicationInsightsName": "m365-mcp-insights",
     "auditDataCollectionRuleName": "m365-mcp-audit-dcr",
     "auditTableName": "M365McpAudit_CL",
-    "companionDatabaseSubnetId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Network/virtualNetworks/m365-mcp-vnet/subnets/companion-database",
-    "companionEnvironmentSubnetId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Network/virtualNetworks/m365-mcp-vnet/subnets/companion-apps",
-    "companionPrivateEndpointSubnetId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Network/virtualNetworks/m365-mcp-vnet/subnets/companion-private-endpoints",
     "containerAppFqdn": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.App/containerApps/m365-mcp', '2023-05-01').configuration.ingress.fqdn]",
     "containerAppPrincipalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.App/containerApps/m365-mcp', '2023-05-01', 'full').identity.principalId]",
     "frontendUrl": "[format('https://{0}/admin', format('{0}.{1}', 'm365-mcp', reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.App/managedEnvironments/m365-mcp-env', '2023-05-01').defaultDomain))]",
@@ -166,7 +163,10 @@
             "properties": {
               "access": "Allow",
               "destinationAddressPrefix": "10.40.4.0/23",
-              "destinationPortRange": "443",
+              "destinationPortRanges": [
+                "443",
+                "31443"
+              ],
               "direction": "Inbound",
               "priority": 100,
               "protocol": "Tcp",
@@ -369,6 +369,14 @@
             "name": "companion-apps",
             "properties": {
               "addressPrefix": "10.40.4.0/23",
+              "delegations": [
+                {
+                  "name": "container-apps-environments",
+                  "properties": {
+                    "serviceName": "Microsoft.App/environments"
+                  }
+                }
+              ],
               "networkSecurityGroup": {
                 "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Network/networkSecurityGroups/m365-mcp-companion-nsg"
               }

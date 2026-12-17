@@ -4,9 +4,10 @@
  * With `companionSubnets=true` (and `zoneRedundant=true`, which creates the
  * virtual network) both templates add three subnets for a companion service
  * run beside this server, and security rules on the first of them
- * (docs/zone-redundancy.md, Subnets for a companion service). Off by default,
- * and off must deploy exactly what the templates deployed before the option
- * existed.
+ * (docs/zone-redundancy.md, Subnets for a companion service). The security
+ * group and the subnet ids come from companion-subnets.bicep, a module the
+ * templates deploy only with the option on. Off by default, and off must deploy
+ * and output exactly what the templates did before the option existed.
  *
  * The test reads what the templates would deploy, not their source: the
  * snapshots under infra/snapshots/ are the templates evaluated offline by
@@ -47,7 +48,8 @@ interface Rule {
     sourceAddressPrefix: string;
     sourcePortRange: string;
     destinationAddressPrefix: string;
-    destinationPortRange: string;
+    destinationPortRange?: string;
+    destinationPortRanges?: string[];
   };
 }
 
@@ -56,11 +58,7 @@ const snapshot = (name: string): Snapshot =>
 
 const VNET = 'Microsoft.Network/virtualNetworks';
 const NSG = 'Microsoft.Network/networkSecurityGroups';
-const COMPANION_OUTPUTS = [
-  'companionEnvironmentSubnetId',
-  'companionDatabaseSubnetId',
-  'companionPrivateEndpointSubnetId',
-];
+const MODULE = 'companion-subnets';
 
 const byType = (s: Snapshot, type: string): Resource[] =>
   s.predictedResources.filter((r) => r.type === type);
@@ -137,17 +135,18 @@ function decide(rules: Rule[], vnetSpace: string, flow: Flow): string {
     if (rulePrefix === 'Internet') return address === 'Internet';
     return rulePrefix === address;
   };
-  const portMatches = (spec: string): boolean => {
-    if (spec === '*') return true;
-    const [lo, hi] = spec.split('-').map(Number);
-    return flow.port >= lo && flow.port <= (hi ?? lo);
-  };
+  const portMatches = (r: Rule): boolean =>
+    (r.properties.destinationPortRanges ?? [r.properties.destinationPortRange ?? '']).some((spec) => {
+      if (spec === '*') return true;
+      const [lo, hi] = spec.split('-').map(Number);
+      return flow.port >= lo && flow.port <= (hi ?? lo);
+    });
   const match = [...rules, ...AZURE_DEFAULTS]
     .filter((r) => r.properties.direction === flow.direction)
     .filter((r) => r.properties.protocol === '*' || r.properties.protocol === flow.protocol)
     .filter((r) => addressMatches(r.properties.sourceAddressPrefix, flow.from))
     .filter((r) => addressMatches(r.properties.destinationAddressPrefix, flow.to))
-    .filter((r) => portMatches(r.properties.destinationPortRange))
+    .filter(portMatches)
     .sort((a, b) => a.properties.priority - b.properties.priority)[0];
   return `${match.properties.access} (${match.name})`;
 }
@@ -182,14 +181,23 @@ describe('companion subnets invariant', () => {
       ]);
     });
 
-    it('outputs empty subnet ids', () => {
-      for (const off of ['default', 'zone-redundant']) {
-        const { outputs } = snapshot(`${t}.${off}`);
-        for (const key of COMPANION_OUTPUTS) expect(outputs[key]).toBe('');
-      }
+    it('adds no outputs, and the option on adds none either', () => {
+      // Bicep cannot declare an output conditionally, so the ids are the
+      // module's outputs, not the template's. The template's own output keys
+      // are the same in every case.
+      const keys = (name: string): string[] => Object.keys(snapshot(name).outputs).sort();
+      expect(keys(`${t}.zone-redundant`)).toEqual(keys(`${t}.default`));
+      expect(keys(`${t}.companion-subnets`)).toEqual(keys(`${t}.default`));
+      expect(keys(`${t}.default`).filter((k) => /companion/i.test(k))).toEqual([]);
     });
 
-    it('adds nothing but the security group, three subnets and three outputs when turned on', () => {
+    it('deploys the module only with the option on', () => {
+      expect(read(`infra/${t}.bicep`)).toMatch(
+        /^module companionNetwork 'companion-subnets\.bicep' = if \(companionSubnetsActive\) \{$/m,
+      );
+    });
+
+    it('adds nothing but the security group and three subnets when turned on', () => {
       // Take the option's additions back out of the "on" snapshot: what is left
       // has to be the "off" snapshot, resource for resource and output for
       // output.
@@ -209,9 +217,7 @@ describe('companion subnets invariant', () => {
             : r,
         );
       expect(stripped).toEqual(off.predictedResources);
-      const otherOutputs = (s: Snapshot): Record<string, unknown> =>
-        Object.fromEntries(Object.entries(s.outputs).filter(([k]) => !COMPANION_OUTPUTS.includes(k)));
-      expect(otherOutputs(on)).toEqual(otherOutputs(off));
+      expect(on.outputs).toEqual(off.outputs);
     });
   });
 
@@ -243,8 +249,15 @@ describe('companion subnets invariant', () => {
       expect(db.properties.delegations?.map((d) => d.properties.serviceName)).toEqual([
         'Microsoft.DBforPostgreSQL/flexibleServers',
       ]);
-      expect(env.properties.delegations).toBeUndefined();
       expect(pe.properties.delegations).toBeUndefined();
+    });
+
+    it('delegates the environment subnet to a workload profiles environment', () => {
+      // A Consumption-only environment takes an undelegated subnet and needs
+      // AzureCloud, Event Hubs and NTP outbound, which these rules deny.
+      expect(env.properties.delegations?.map((d) => d.properties.serviceName)).toEqual([
+        'Microsoft.App/environments',
+      ]);
     });
 
     it('puts the security group on the environment subnet', () => {
@@ -258,23 +271,31 @@ describe('companion subnets invariant', () => {
       });
     });
 
-    it('outputs the three subnet ids', () => {
+    it('deploys the module as its own snapshot evaluates it', () => {
+      // The module snapshot carries its outputs; a template snapshot does not.
+      // Same security group here means the template passes the module the
+      // values the module snapshot was taken with.
+      expect(byType(snapshot(MODULE), NSG)).toEqual([nsg]);
+    });
+
+    it('outputs the three subnet ids and the security group from the module', () => {
       const vnetId = byType(s, VNET)[0].id as string;
-      expect(s.outputs.companionEnvironmentSubnetId).toBe(`${vnetId}/subnets/companion-apps`);
-      expect(s.outputs.companionDatabaseSubnetId).toBe(`${vnetId}/subnets/companion-database`);
-      expect(s.outputs.companionPrivateEndpointSubnetId).toBe(
-        `${vnetId}/subnets/companion-private-endpoints`,
-      );
+      expect(snapshot(MODULE).outputs).toEqual({
+        environmentSubnetId: `${vnetId}/subnets/companion-apps`,
+        databaseSubnetId: `${vnetId}/subnets/companion-database`,
+        privateEndpointSubnetId: `${vnetId}/subnets/companion-private-endpoints`,
+        networkSecurityGroupId: nsg.id,
+      });
     });
 
     it('declares exactly these rules', () => {
       const table = rules.map((r) => {
         const p = r.properties;
         return [p.direction, p.priority, p.access, p.protocol, p.sourceAddressPrefix,
-          p.destinationAddressPrefix, p.destinationPortRange].join(' ');
+          p.destinationAddressPrefix, p.destinationPortRanges?.join(',') ?? p.destinationPortRange].join(' ');
       });
       expect(table).toEqual([
-        'Inbound 100 Allow Tcp 10.40.0.0/23 10.40.4.0/23 443',
+        'Inbound 100 Allow Tcp 10.40.0.0/23 10.40.4.0/23 443,31443',
         'Inbound 110 Allow * 10.40.4.0/23 10.40.4.0/23 *',
         'Inbound 120 Allow Tcp AzureLoadBalancer 10.40.4.0/23 30000-32767',
         'Inbound 4096 Deny * * * *',
@@ -302,8 +323,11 @@ describe('companion subnets invariant', () => {
     const flows: [string, Flow, 'Allow' | 'Deny'][] = [
       // In: one port, from this server's subnet.
       ['this server to the environment on 443', { direction: 'Inbound', protocol: 'Tcp', from: serverIp, to: envIp, port: 443 }, 'Allow'],
+      ['this server to the environment\'s edge proxy on 31443', { direction: 'Inbound', protocol: 'Tcp', from: serverIp, to: envIp, port: 31443 }, 'Allow'],
       ['this server to the environment on 80', { direction: 'Inbound', protocol: 'Tcp', from: serverIp, to: envIp, port: 80 }, 'Deny'],
       ['this server to the environment on 5432', { direction: 'Inbound', protocol: 'Tcp', from: serverIp, to: envIp, port: 5432 }, 'Deny'],
+      ['this server to the environment on 31080, the edge proxy\'s HTTP port', { direction: 'Inbound', protocol: 'Tcp', from: serverIp, to: envIp, port: 31080 }, 'Deny'],
+      ['elsewhere in the network to the edge proxy on 31443', { direction: 'Inbound', protocol: 'Tcp', from: elsewhereInVnet, to: envIp, port: 31443 }, 'Deny'],
       ['elsewhere in the network to the environment on 443', { direction: 'Inbound', protocol: 'Tcp', from: elsewhereInVnet, to: envIp, port: 443 }, 'Deny'],
       ['the private endpoint subnet to the environment on 443', { direction: 'Inbound', protocol: 'Tcp', from: peIp, to: envIp, port: 443 }, 'Deny'],
       ['the database subnet to the environment', { direction: 'Inbound', protocol: 'Tcp', from: dbIp, to: envIp, port: 443 }, 'Deny'],
@@ -324,6 +348,9 @@ describe('companion subnets invariant', () => {
       // No other internet.
       ['the environment to the internet on 443', { direction: 'Outbound', protocol: 'Tcp', from: envIp, to: 'Internet', port: 443 }, 'Deny'],
       ['the environment to Microsoft Graph on 443', { direction: 'Outbound', protocol: 'Tcp', from: envIp, to: 'MicrosoftGraph', port: 443 }, 'Deny'],
+      ['the environment to AzureCloud on 443, which only a Consumption-only environment needs', { direction: 'Outbound', protocol: 'Tcp', from: envIp, to: 'AzureCloud', port: 443 }, 'Deny'],
+      ['the environment to NTP on the internet', { direction: 'Outbound', protocol: 'Udp', from: envIp, to: 'Internet', port: 123 }, 'Deny'],
+      ['the environment to Event Hubs', { direction: 'Outbound', protocol: 'Tcp', from: envIp, to: 'EventHub', port: 5671 }, 'Deny'],
       ['the environment to Azure Storage on 443, not through a private endpoint', { direction: 'Outbound', protocol: 'Tcp', from: envIp, to: 'Storage', port: 443 }, 'Deny'],
       ['the environment to elsewhere in the network', { direction: 'Outbound', protocol: 'Tcp', from: envIp, to: elsewhereInVnet, port: 443 }, 'Deny'],
       // No route back to this server, on any port.
