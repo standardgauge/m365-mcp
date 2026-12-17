@@ -9,6 +9,10 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   check and a record entry per item
 - [Threat model](threat-model.md) — assets, trust boundaries, threats with
   current mitigations and gaps, and penetration test scope
+- [Threat review: index grants](index-grants-threat-review.md) — review of a
+  proposal to run a second, non-answering copy of this server that fills a
+  retrieval index from opted-in mail and chosen shared sites while their owners
+  are away; not a pass, with the changes it needs
 - [Entra setup](entra-setup.md) — the app registration, redirect URIs, client
   secret, and the delegated permissions to consent, in order
 - [Operations runbook](operations-runbook.md) — day-two operations: rotating
