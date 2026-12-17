@@ -103,6 +103,7 @@ const accessCheck = require('../../scripts/access-check.js') as {
   CASES: Array<{ id: string; live: boolean }>;
   findTraces(text: string, forbidden: Array<{ label: string; needles: string[] }>): string[];
   validatePlan(plan: unknown): string[];
+  meaningPathMissing(answer: Record<string, unknown>): string | null;
   main(argv: string[], env: Record<string, string>, deps: { fetchImpl: typeof fetch; waitForRemoval: (item: { marker: string }, person: string) => Promise<boolean> }): Promise<number>;
 };
 
@@ -660,6 +661,73 @@ describe('scripts/access-check.js', () => {
     const tooMany = { ...plan, rounds: 5 };
     expect(accessCheck.validatePlan(tooMany).join(' ')).toContain('more than the 30');
     expect(accessCheck.validatePlan(plan)).toEqual([]);
+  });
+
+  it('refuses a plan whose named cases do not hide an item from one of the two', () => {
+    const withItem = (i: number, change: Record<string, unknown>) => ({ ...plan, items: plan.items.map((x, j) => (j === i ? { ...x, ...change } : x)) });
+    // A confidential folder or a one-person share both people can open tests nothing,
+    // even with each person's own mail making the plan look differential.
+    expect(accessCheck.validatePlan(withItem(0, { visibleTo: ['a', 'b'] })).join(' ')).toContain('items[0]: a confidential_folder item is visible to exactly one person');
+    expect(accessCheck.validatePlan(withItem(1, { visibleTo: ['a', 'b'] })).join(' ')).toContain('items[1]: a shared_with_one item is visible to exactly one person');
+    expect(accessCheck.validatePlan(withItem(0, { visibleTo: [] })).join(' ')).toContain('items[0]: a confidential_folder item is visible to exactly one person');
+    expect(accessCheck.validatePlan(withItem(2, { visibleTo: ['a', 'b'] })).join(' ')).toContain('items[2]: a own_mail item is visible to exactly one person');
+    expect(accessCheck.validatePlan(withItem(4, { visibleTo: ['a'] })).join(' ')).toContain('items[4]: a shared item is visible to both people');
+    expect(accessCheck.validatePlan(withItem(4, { visibleTo: ['a', 'a'] })).join(' ')).toContain('items[4].visibleTo must list "a", "b" or both, each once');
+    expect(accessCheck.validatePlan(withItem(5, { visibleTo: ['a', 'b'] })).join(' ')).toContain('items[5]: a access_removed item is visible to exactly one person');
+  });
+
+  it('is inconclusive, not a pass, when the server answers by keyword only', async () => {
+    // The index is down: the server falls back to Graph keyword search, which
+    // trims every hidden item itself, so the live-read barrier is never tested.
+    world.index.call = async () => {
+      throw new Error('index unavailable');
+    };
+    const { code, out } = await run();
+    expect(out).not.toContain('PASS:');
+    expect(out).toContain('keyword-only answer: unavailable; the meaning path did not run');
+    expect(out).not.toMatch(/^PASS/m);
+    expect(code).toBe(3);
+  });
+
+  it('is inconclusive when the person is over the meaning limit', async () => {
+    const { code, out } = await run({
+      fetchImpl: (async (url: string, init: { method?: string; headers: Record<string, string>; body?: string }) => {
+        const res = await (fetchImpl as unknown as (u: string, i: unknown) => Promise<{ status: number; text: () => Promise<string>; json: () => Promise<unknown> }>)(url, init);
+        if (!url.endsWith('/api/mcp') || !String(init.body).includes('tools/call')) return res;
+        const msg = JSON.parse(await res.text()) as { result: { content: Array<{ text: string }> } };
+        const answer = JSON.parse(msg.result.content[0].text) as Record<string, unknown>;
+        delete answer.index;
+        Object.assign(answer, { answeredBy: 'keyword', keywordOnlyReason: 'person_limit' });
+        msg.result.content[0].text = JSON.stringify(answer);
+        const text = JSON.stringify(msg);
+        return { status: res.status, text: async () => text, json: async () => msg };
+      }) as unknown as typeof fetch,
+    });
+    expect(out).toContain('keyword-only answer: person_limit');
+    expect(out).not.toMatch(/^PASS/m);
+    expect(code).toBe(3);
+  });
+
+  it('does not count an answer that claims the meaning path but searched no partition', () => {
+    expect(accessCheck.meaningPathMissing({ answeredBy: 'meaning_and_keyword', results: [], count: 0 })).toBe('the answer searched no index partition');
+    expect(accessCheck.meaningPathMissing({ answeredBy: 'meaning_and_keyword', index: { partitionsSearched: 0 } })).toBe('the answer searched no index partition');
+    expect(accessCheck.meaningPathMissing({ answeredBy: 'keyword', keywordOnlyReason: 'Leaked Title' })).toBe('keyword-only answer; the meaning path did not run');
+    expect(accessCheck.meaningPathMissing({ answeredBy: 'meaning_and_keyword', index: { partitionsSearched: 1 } })).toBeNull();
+  });
+
+  it('does not pass a hidden item the index was never shown to hold', async () => {
+    // The confidential file never reached the index: Blake's questions can't
+    // have been offered it, so not seeing it proves nothing about the live read.
+    world.index.entries.splice(world.index.entries.findIndex((e) => e.itemId === '01CONFIDENTIAL01'), 1);
+    const { code, out } = await run();
+    const lines = out.split('\n');
+    const blakeOnConfidential = lines.filter((l) => new RegExp(`^\\S+ +\\S+ +b +${ITEMS.confidential.marker}\\b`).test(l));
+    expect(blakeOnConfidential.length).toBeGreaterThan(0);
+    expect(blakeOnConfidential.every((l) => l.startsWith('INCONCLUSIVE'))).toBe(true);
+    expect(out).toContain("its owner's question did not find it through the index");
+    expect(out).toMatch(/^INCONCLUSIVE +confidential_folder +a +kestrelvane +\(their own item was found by keyword only/m);
+    expect(lines.some((l) => l.startsWith('PASS') && l.includes(ITEMS.sharedWithOne.marker))).toBe(true);
+    expect(code).toBe(3);
   });
 
   it('fails when an answer carries a trace of an item the asker can\'t open', async () => {

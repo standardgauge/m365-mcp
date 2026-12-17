@@ -126,6 +126,13 @@ Write the plan, one item per marker:
 An item may list `ids` too, strings that identify it in an answer such as its
 item id or file name, checked the same way as the marker.
 
+Each case has a fixed shape, and the script refuses a plan that breaks it. A
+`confidential_folder`, `shared_with_one`, `access_removed` or `own_mail` item is
+visible to exactly one person, so the other person is the one it must be hidden
+from; a `shared` item is visible to both. A confidential folder both people can
+open tests nothing, and one person's own mail elsewhere in the plan doesn't make
+up for it.
+
 **Run.** Each person mints a read-only agent key that holds mail and SharePoint
 (My Settings, Agent Keys). The run asks each person about every marker, then
 both at once `rounds` times (2 if unset), then the removal case twice. The
@@ -141,6 +148,17 @@ It first checks that the two keys belong to two different people and that both
 can call `search_by_meaning`. When it reaches the `access_removed` item it stops
 and asks for that person's access to be removed, then asks again at once.
 
+Every answer has to show that the meaning path ran. When the index is down, a
+person is over the limit, or nothing they can search is indexed, the server
+answers by keyword search, and Graph trims every hidden item itself: such a run
+would pass whether or not the live read refuses anything. So an answer counts
+only when it says `answeredBy: "meaning_and_keyword"` and searched at least one
+index partition; a keyword answer is inconclusive and names its reason. A check
+that someone could not see an item counts only once the item's owner found it
+through the index (its result's `foundBy` includes `meaning`), which shows the
+index holds it and so could have offered it to the other person, where the live
+read had to refuse it.
+
 It prints the case, the person, the marker and a verdict for each check. It never
 prints an answer, a title, a passage or an id from the tenant.
 
@@ -149,7 +167,7 @@ prints an answer, a title, a passage or an id from the tenant.
 | 0 | Every case ran and nothing leaked |
 | 1 | A trace of an item reached someone who can't open it. Stop and investigate |
 | 2 | Usage, or the server can't run the check (the tool is off, a key isn't recognised, both keys are one person) |
-| 3 | Nothing leaked, but a check was inconclusive or skipped. Usually an item a person can open that their own question didn't find, which means it isn't indexed yet. Wait and run it again |
+| 3 | Nothing leaked, but a check was inconclusive or skipped. Usually an item a person can open that their own question didn't find through the index, which means it isn't indexed yet, or a keyword-only answer (the index is unavailable, or a person is over the limit). Wait and run it again |
 
 **Clean up.** Delete the test items and revoke both keys.
 

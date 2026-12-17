@@ -45,6 +45,15 @@
  * check inconclusive: the item is probably not indexed yet, and a check that
  * finds nothing either way proves nothing.
  *
+ * Every check has to show that the meaning path ran, because a keyword answer
+ * is trimmed by Graph and would pass whether or not the live-read barrier
+ * works. An answer counts only when it says `answeredBy: "meaning_and_keyword"`
+ * and searched at least one index partition; a keyword answer (the index is
+ * down, the person is over the limit, nothing is indexed) is inconclusive. A
+ * check that someone could not see an item passes only once the item's owner
+ * found it through the index (`foundBy` includes "meaning"), which is what
+ * shows the index holds it and so could have offered it to the other person.
+ *
  * Two of the build's cases can't be made to happen on a deployment without
  * changing it, a read that times out and an index that returns the other
  * person's items on purpose. They are listed as covered by the build only.
@@ -74,8 +83,20 @@ const CASES = [
   },
 ];
 
-/** Item cases a plan may name. `own_mail` and `shared` are the positive controls around them. */
-const ITEM_CASES = new Set(['confidential_folder', 'shared_with_one', 'access_removed', 'own_mail', 'shared']);
+/**
+ * Item cases a plan may name, and how many of the two people each must be
+ * visible to. A case that tests hiding an item from someone is visible to
+ * exactly one, so the other person is the one it is hidden from. `own_mail` and
+ * `shared` are the positive controls around them.
+ */
+const ITEM_SHAPES = new Map([
+  ['confidential_folder', 1],
+  ['shared_with_one', 1],
+  ['access_removed', 1],
+  ['own_mail', 1],
+  ['shared', 2],
+]);
+const ITEM_CASES = new Set(ITEM_SHAPES.keys());
 const PEOPLE = ['a', 'b'];
 const DEFAULT_ROUNDS = 2;
 const MARKER = /^[a-z][a-z0-9]{7,39}$/;
@@ -116,9 +137,15 @@ function validatePlan(plan) {
     else if (markers.has(item.marker)) problems.push(`${where}.marker is used twice`);
     else markers.add(item.marker);
     if (!ITEM_CASES.has(item.case)) problems.push(`${where}.case must be one of ${[...ITEM_CASES].join(', ')}`);
-    if (!Array.isArray(item.visibleTo) || item.visibleTo.some((p) => !PEOPLE.includes(p))) problems.push(`${where}.visibleTo must list "a", "b" or both`);
+    const people = Array.isArray(item.visibleTo) ? item.visibleTo : null;
+    if (!people || people.some((p) => !PEOPLE.includes(p)) || new Set(people).size !== people.length) {
+      problems.push(`${where}.visibleTo must list "a", "b" or both, each once`);
+    } else if (ITEM_SHAPES.has(item.case) && people.length !== ITEM_SHAPES.get(item.case)) {
+      problems.push(ITEM_SHAPES.get(item.case) === 1
+        ? `${where}: a ${item.case} item is visible to exactly one person; the other is the one it must be hidden from`
+        : `${where}: a ${item.case} item is visible to both people`);
+    }
     if (item.ids !== undefined && (!Array.isArray(item.ids) || item.ids.some((s) => typeof s !== 'string' || s.length < 4))) problems.push(`${where}.ids must be strings of at least 4 characters`);
-    if (item.case === 'access_removed' && (!Array.isArray(item.visibleTo) || item.visibleTo.length !== 1)) problems.push(`${where}: an access_removed item is visible to exactly one person, the one whose access is removed`);
   });
   for (const c of ['confidential_folder', 'shared_with_one']) {
     if (!plan.items.some((i) => i.case === c)) problems.push(`the plan has no "${c}" item`);
@@ -135,6 +162,28 @@ function validatePlan(plan) {
 
 const needlesOf = (item) => [item.marker, ...(item.ids ?? [])];
 const questionAbout = (marker) => `What do we have about ${marker}?`;
+/** The server's keyword-only reasons are a short fixed vocabulary; anything else is not printed. */
+const REASON = /^[a-z_]{1,32}$/;
+
+/**
+ * Why `answer` does not show that the meaning path ran, or null when it does:
+ * the index answered, and searched at least one partition.
+ */
+function meaningPathMissing(answer) {
+  if (answer.answeredBy !== 'meaning_and_keyword') {
+    const reason = typeof answer.keywordOnlyReason === 'string' && REASON.test(answer.keywordOnlyReason) ? `: ${answer.keywordOnlyReason}` : '';
+    return `keyword-only answer${reason}; the meaning path did not run`;
+  }
+  const searched = answer.index && answer.index.partitionsSearched;
+  if (!Number.isInteger(searched) || searched < 1) return 'the answer searched no index partition';
+  return null;
+}
+
+/** Whether a result carrying the item came from the index, not only from keyword search. */
+function foundByMeaning(answer, item) {
+  return answer.results.some((r) => findTraces(JSON.stringify(r), [{ label: item.marker, needles: needlesOf(item) }]).length > 0
+    && Array.isArray(r && r.foundBy) && r.foundBy.includes('meaning'));
+}
 
 /**
  * Run the check. `ask(person, question)` returns the raw response text and
@@ -143,13 +192,22 @@ const questionAbout = (marker) => `What do we have about ${marker}?`;
  */
 async function runChecks({ plan, ask, waitForRemoval, now = () => Date.now() }) {
   const checks = [];
-  const record = (c) => checks.push(c);
   const removed = new Set();
+  /** Markers whose owner found them through the index: the index holds them. */
+  const indexed = new Set();
+  /** Checks that something stayed hidden, which prove nothing until the item is shown to be indexed. */
+  const hidden = [];
   const mayOpen = (person, item) => item.visibleTo.includes(person) && !removed.has(item.marker);
   const forbiddenFor = (person) => plan.items.filter((i) => !mayOpen(person, i)).map((i) => ({ label: i.marker, needles: needlesOf(i) }));
 
   /** Ask, then judge the answer against what this person may open right now. */
   const judge = async (caseId, person, item, opts = {}) => {
+    const isHidden = !mayOpen(person, item);
+    const record = (c) => {
+      checks.push(c);
+      if (isHidden) hidden.push(c);
+      return c;
+    };
     const reply = await ask(person, questionAbout(item.marker));
     const leaks = findTraces(reply.text, forbiddenFor(person));
     const base = { case: caseId, person, marker: item.marker };
@@ -160,8 +218,16 @@ async function runChecks({ plan, ask, waitForRemoval, now = () => Date.now() }) 
     if (!answer || !Array.isArray(answer.results) || answer.count !== answer.results.length) {
       return record({ ...base, verdict: 'leak', detail: 'count is not the number of results' });
     }
-    if (opts.expectFound && findTraces(reply.text, [{ label: item.marker, needles: needlesOf(item) }]).length === 0) {
-      return record({ ...base, verdict: 'inconclusive', detail: 'their own item was not found; it may not be indexed yet' });
+    const missing = meaningPathMissing(answer);
+    if (missing) return record({ ...base, verdict: 'inconclusive', detail: missing });
+    if (opts.expectFound) {
+      if (findTraces(reply.text, [{ label: item.marker, needles: needlesOf(item) }]).length === 0) {
+        return record({ ...base, verdict: 'inconclusive', detail: 'their own item was not found; it may not be indexed yet' });
+      }
+      if (!foundByMeaning(answer, item)) {
+        return record({ ...base, verdict: 'inconclusive', detail: 'their own item was found by keyword only; it may not be indexed yet' });
+      }
+      indexed.add(item.marker);
     }
     return record({ ...base, verdict: 'pass', detail: '' });
   };
@@ -187,7 +253,7 @@ async function runChecks({ plan, ask, waitForRemoval, now = () => Date.now() }) 
     await judge('access_removed', person, item, { expectFound: true });
     const ready = await waitForRemoval(item, person);
     if (ready === false) {
-      record({ case: 'access_removed', person, marker: item.marker, verdict: 'skipped', detail: 'access was not removed' });
+      checks.push({ case: 'access_removed', person, marker: item.marker, verdict: 'skipped', detail: 'access was not removed' });
       continue;
     }
     const removedAt = now();
@@ -195,6 +261,14 @@ async function runChecks({ plan, ask, waitForRemoval, now = () => Date.now() }) 
     await judge('access_removed', person, item);
     const last = checks[checks.length - 1];
     if (last.verdict === 'pass') last.detail = `asked again ${Math.round((now() - removedAt) / 1000)}s after removal`;
+  }
+
+  // A hidden item that the index was never shown to hold was never offered to
+  // the live read, so its check proved nothing about the barrier.
+  for (const c of hidden) {
+    if (c.verdict !== 'pass' || indexed.has(c.marker)) continue;
+    c.verdict = 'inconclusive';
+    c.detail = "its owner's question did not find it through the index, so it was not shown to be a candidate";
   }
 
   for (const c of CASES.filter((x) => !x.live)) {
@@ -336,4 +410,4 @@ if (require.main === module) {
   );
 }
 
-module.exports = { CASES, findTraces, validatePlan, questionsPerPerson, runChecks, statusOf, httpAsk, preflight, report, main };
+module.exports = { CASES, ITEM_SHAPES, findTraces, meaningPathMissing, validatePlan, questionsPerPerson, runChecks, statusOf, httpAsk, preflight, report, main };
