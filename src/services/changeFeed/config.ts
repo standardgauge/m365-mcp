@@ -28,6 +28,9 @@ export function isChangeFeedEnabled(env: NodeJS.ProcessEnv = process.env): boole
  *  - `policy-unavailable`: a policy could not be read, so nothing is judged.
  *  - `resync-required`: Graph no longer recognises the feed's position.
  *    Start the source again with no cursor.
+ *  - `grant-busy`: another server process is reading this grant, or this one
+ *    lost its hold on the grant mid-page (grantLease.ts). Try the same cursor
+ *    later.
  */
 export type ChangeFeedRefusal =
   | 'disabled'
@@ -36,7 +39,8 @@ export type ChangeFeedRefusal =
   | 'link-refused'
   | 'source-refused'
   | 'policy-unavailable'
-  | 'resync-required';
+  | 'resync-required'
+  | 'grant-busy';
 
 export class ChangeFeedRefused extends Error {
   constructor(readonly reason: ChangeFeedRefusal, detail: string) {

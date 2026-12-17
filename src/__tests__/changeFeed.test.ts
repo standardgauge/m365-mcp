@@ -25,6 +25,8 @@ import { CURSOR_RETENTION_MS, mintCursor, deleteGrantCursors } from '../services
 import { checkFeedLink } from '../services/changeFeed/feedLink.js';
 import { IMMUTABLE_ID_PREFERENCE } from '../services/changeFeed/immutableIds.js';
 import { activeGrantLimiters, limitToGrant } from '../services/changeFeed/grantLimiter.js';
+import { GRANT_LEASE_TTL_MS, SEND_MARGIN_MS, heldGrantLeases, holdGrant, setGrantLeaseAttemptsForTests, setGrantLeaseHeartbeatMsForTests } from '../services/changeFeed/grantLease.js';
+import { getTableClient } from '../services/storageClient.js';
 import { getPolicyRevision } from '../services/changeFeed/policyRevision.js';
 import { addGlobalDenyEntry, addUserDenyEntry } from '../services/denyList.js';
 import { setAllowedSites, setEnabledServices, setReadOnlyServices } from '../services/serviceSettings.js';
@@ -145,7 +147,12 @@ beforeEach(() => {
 afterEach(() => {
   memoryTables.beforeGet = null;
   memoryTables.beforeList = null;
+  setGrantLeaseAttemptsForTests();
+  setGrantLeaseHeartbeatMsForTests();
 });
+
+/** A no-op fence for limiter tests that hold no lease. */
+const OPEN_FENCE = { assertCanSend: () => undefined };
 
 afterAll(() => {
   delete process.env[CHANGE_FEED_ENV];
@@ -591,7 +598,7 @@ describe('the grant limiter', () => {
 
   it('holds a slot until a streamed body is read or abandoned', async () => {
     const { graph, peak } = streamingGraph(3);
-    const limited = limitToGrant(graph, 'grant-stream');
+    const limited = limitToGrant(graph, 'grant-stream', OPEN_FENCE);
     const readAll = async (stop?: number) => {
       const stream = (await limited.api('/x').header('a', 'b').getStream()) as AsyncIterable<unknown>;
       let n = 0;
@@ -604,8 +611,103 @@ describe('the grant limiter', () => {
 
   it('frees the slot when a request fails', async () => {
     const graph = { api: () => ({ get: () => Promise.reject(graphError(503)) }) } as unknown as FeedGrant['graph'];
-    const limited = limitToGrant(graph, 'grant-fail');
+    const limited = limitToGrant(graph, 'grant-fail', OPEN_FENCE);
     for (let i = 0; i < 3; i++) await expect(limited.api('/x').get()).rejects.toThrow('Graph 503');
     expect(activeGrantLimiters()).toBe(0);
+  });
+});
+
+describe('the grant lease, across replicas', () => {
+  /** Write the lease row as another replica would, for `grant-1`. */
+  async function otherReplicaHolds(expiresAt: number): Promise<void> {
+    const client = getTableClient('IndexGrantLeases');
+    await client.createTable().catch(() => undefined);
+    await client.upsertEntity({ partitionKey: 'lease', rowKey: 'grant-1', holder: 'replica-b', expiresAt: new Date(expiresAt).toISOString() }, 'Replace');
+  }
+
+  it('refuses a grant another replica is reading as grant-busy, before any Graph request and with no cursor', async () => {
+    setGrantLeaseAttemptsForTests(1);
+    await otherReplicaHolds(Date.now() + GRANT_LEASE_TTL_MS);
+    const calls: Call[] = [];
+    expect((await refusal(readChanges(grant(mailbox({ pages: twoPages }), calls), INBOX, undefined, T0))).reason).toBe('grant-busy');
+    expect(calls).toEqual([]);
+    expect(memoryTables.rows('IndexChangeCursors')).toHaveLength(0);
+    expect(heldGrantLeases()).toBe(0);
+    // Another grant is not held up by it.
+    expect((await readChanges(grant(mailbox({ pages: twoPages }), [], { grantId: 'grant-2' }), INBOX, undefined, T0)).changes).toHaveLength(1);
+  });
+
+  it('takes over a dead replica\'s expired lease, and gives the lease up when the read ends', async () => {
+    await otherReplicaHolds(Date.now() - 1);
+    const page = await readChanges(grant(mailbox({ pages: twoPages }), []), INBOX, undefined, T0);
+    expect(page.changes).toHaveLength(1);
+    expect(memoryTables.rows('IndexGrantLeases')).toHaveLength(0);
+    expect(heldGrantLeases()).toBe(0);
+  });
+
+  it('holds one lease for every concurrent read of a grant in the process', async () => {
+    let peakRows = 0;
+    const route = mailbox({ folders: { inbox1: 'Inbox', archive1: 'Archive' }, pages: twoPages });
+    const { graph } = slowGraph((path) => {
+      peakRows = Math.max(peakRows, memoryTables.rows('IndexGrantLeases').length);
+      return route(path);
+    });
+    const g = grant(() => null, [], { graph });
+    await Promise.all([INBOX, ARCHIVE, INBOX].map((src) => readChanges(g, src, undefined, T0)));
+    expect(peakRows).toBe(1);
+    expect(memoryTables.rows('IndexGrantLeases')).toHaveLength(0);
+  });
+
+  it('stops sending mid-page, and mints no cursor, once another replica has taken the lease', async () => {
+    process.env.DEFAULT_BLOCKED_SENSITIVITY_LABELS = BLOCKED;
+    setGrantLeaseHeartbeatMsForTests(5);
+    const ids = Array.from({ length: 6 }, (_, i) => ({ id: `m${i}` }));
+    const route = mailbox({ pages: { inbox1: [{ value: ids, delta: `${G}/me/mailFolders/inbox1/messages/delta?$deltatoken=1` }] } });
+    const calls: Call[] = [];
+    const inner = fakeGraph(route, calls);
+    // The delta page comes back after the lease has been taken over and a renewal has failed.
+    const graph = {
+      api(path: string) {
+        const chain = inner.api(path) as unknown as Record<string, (...a: unknown[]) => unknown>;
+        const out: Record<string, unknown> = {
+          header: (k: string, v: string) => { chain.header(k, v); return out; },
+          select: () => out,
+          expand: () => out,
+          top: () => out,
+          get: async () => {
+            const res = await chain.get();
+            if (path.includes('/messages/delta')) {
+              await otherReplicaHolds(Date.now() + GRANT_LEASE_TTL_MS);
+              await new Promise((r) => setTimeout(r, 30));
+            }
+            return res;
+          },
+        };
+        return out;
+      },
+    } as unknown as FeedGrant['graph'];
+    expect((await refusal(readChanges(grant(() => null, [], { graph }), INBOX, undefined, T0))).reason).toBe('grant-busy');
+    // No label check went out after the delta page, and the items the label
+    // gate couldn't check were not reported as removed under a new cursor.
+    expect(calls.filter((c) => c.path.startsWith('/me/messages/'))).toEqual([]);
+    expect(memoryTables.rows('IndexChangeCursors')).toHaveLength(0);
+    // The other replica's lease is left alone.
+    expect(memoryTables.rows('IndexGrantLeases')).toEqual([expect.objectContaining({ holder: 'replica-b' })]);
+  });
+
+  it('stops sending when the lease can\'t be confirmed in time, as when storage is down', async () => {
+    setGrantLeaseHeartbeatMsForTests(null);
+    const { fence, release } = await holdGrant('grant-1');
+    expect(() => fence.assertCanSend()).not.toThrow();
+    const now = Date.now();
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(now + GRANT_LEASE_TTL_MS - SEND_MARGIN_MS + 1);
+    try {
+      expect(() => fence.assertCanSend()).toThrow(expect.objectContaining({ reason: 'grant-busy' }));
+    } finally {
+      spy.mockRestore();
+    }
+    // Still refused with the clock back in range: a refusal sticks for the holder.
+    expect(() => fence.assertCanSend()).toThrow(expect.objectContaining({ reason: 'grant-busy' }));
+    await release();
   });
 });

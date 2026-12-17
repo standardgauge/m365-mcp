@@ -12,11 +12,14 @@
  * hand. For a streamed body (a file read for its label), that is until the
  * stream has been read to the end, or the reader stops early.
  *
- * The bound is per server process. The sync loop runs inside the server, so
- * two replicas each syncing the same grant would hold two slots each.
+ * The slots are per server process. The grant lease (grantLease.ts) makes one
+ * process the only one reading a grant across replicas, and every request
+ * checks that fence once it has a slot and before it is sent, so the two
+ * slots are the grant's whole budget.
  */
 
 import type { GraphLike } from './immutableIds.js';
+import type { GrantFence } from './grantLease.js';
 
 /** At most this many Graph requests in flight per grant, to leave the owner's own quota for the owner. */
 export const GRANT_CONCURRENCY = 2;
@@ -75,10 +78,12 @@ async function* holdUntilRead(stream: AsyncIterable<unknown>, release: () => voi
   }
 }
 
-async function send(grantId: string, run: () => unknown, streamed: boolean): Promise<unknown> {
+async function send(grantId: string, fence: GrantFence, run: () => unknown, streamed: boolean): Promise<unknown> {
   const release = await slotsFor(grantId).acquire();
   let result: unknown;
   try {
+    // After the slot: the wait for one can be long, and the lease is checked as of sending.
+    fence.assertCanSend();
     result = await run();
   } catch (err) {
     release();
@@ -89,8 +94,8 @@ async function send(grantId: string, run: () => unknown, streamed: boolean): Pro
   return result;
 }
 
-/** `graph`, with every request it sends held to the grant's shared limit. */
-export function limitToGrant(graph: GraphLike, grantId: string): GraphLike {
+/** `graph`, with every request it sends held to the grant's shared limit and fenced by its lease. */
+export function limitToGrant(graph: GraphLike, grantId: string, fence: GrantFence): GraphLike {
   return {
     api: (path: string) => {
       const request = graph.api(path);
@@ -100,7 +105,7 @@ export function limitToGrant(graph: GraphLike, grantId: string): GraphLike {
           if (typeof value !== 'function') return value;
           const fn = value as (...args: unknown[]) => unknown;
           if (SENDS.has(prop)) {
-            return (...args: unknown[]) => send(grantId, () => fn.apply(target, args), prop === 'getStream');
+            return (...args: unknown[]) => send(grantId, fence, () => fn.apply(target, args), prop === 'getStream');
           }
           // Builder methods return the request for chaining; keep the chain on the proxy.
           return (...args: unknown[]) => {

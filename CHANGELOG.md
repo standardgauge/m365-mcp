@@ -39,9 +39,11 @@ forward on its image alone.
   is used, and the Graph link behind each is checked for host and path before
   it is followed. A policy revision number in `IndexPolicyRevision` rises
   after every settings write that can narrow access. At most two Graph
-  requests per grant are in flight, across every page read for the grant at
-  once. It adds no tool and no route, and with the setting off nothing
-  changes.
+  requests per grant are in flight across every replica: page reads for a
+  grant in one process share two slots, and a lease per grant in
+  `IndexGrantLeases` lets one process read a grant at a time, refusing another
+  as `grant-busy`. It adds no tool and no route, and with the setting off
+  nothing changes.
 
 - The two-person access test for `search_by_meaning`
   ([docs/search-by-meaning-access-test.md](docs/search-by-meaning-access-test.md)).

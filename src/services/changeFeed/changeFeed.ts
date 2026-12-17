@@ -43,6 +43,7 @@ import { checkFeedLink, initialFeedLink, type BoundSource } from './feedLink.js'
 import { preferHeader, withImmutableIds, type GraphLike } from './immutableIds.js';
 import { getPolicyRevision } from './policyRevision.js';
 import { GRANT_CONCURRENCY, limitToGrant } from './grantLimiter.js';
+import { holdGrant } from './grantLease.js';
 
 /**
  * An index grant: a narrowed, read-only session the sync loop acts through for
@@ -268,7 +269,10 @@ async function judgeDrive(grant: FeedGrant, gate: LabelGate, graph: GraphLike, d
     }
   });
   const allowedByPath = located.filter((x): x is GraphItem => x !== null);
-  const kept = new Set((await gate.filterDriveItems(graph, allowedByPath, (it: GraphItem) => `${drivePath}/items/${encodeGraphId(it.id, 'itemId')}`)).map((f) => f.id));
+  // Judged as a listing: the label Graph reports, without reading each file's
+  // bytes. The feed hands back ids only, and the batch read judges the label
+  // inside a file before any of its content reaches the index (index-batch.md).
+  const kept = new Set((await gate.filterDriveItems(graph, allowedByPath, (it: GraphItem) => `${drivePath}/items/${encodeGraphId(it.id, 'itemId')}`, 'listing')).map((f) => f.id));
   for (const f of files) {
     if (kept.has(f.id)) changes.push({ id: f.id, change: 'upsert', lastModified: f.lastModifiedDateTime });
     else changes.push({ id: f.id, change: 'removed' });
@@ -289,46 +293,57 @@ export async function readChanges(grant: FeedGrant, source: FeedSource, cursor?:
   // The cursor first: a substituted cursor is refused before any Graph call.
   const stored = cursor === undefined ? null : await loadCursor(scope, cursor, now);
 
-  // The revision before the rules, so a page never claims a newer one than it was judged by.
-  const policyRevision = await policy('the policy revision', () => getPolicyRevision());
-  // Every Graph request this page sends, from any phase, holds one of the
-  // grant's two slots, shared with every other page read for the grant.
-  const limited = limitToGrant(grant.graph, grant.grantId);
-  const graph = withImmutableIds(limited);
-  const bound = source.kind === 'mailFolder'
-    ? await bindMailFolder(grant, graph, source.folderId)
-    : await bindDrive(grant, graph, source.siteId, source.driveId);
-  // The label policy is read once up front and handed to the gate, so an
-  // unreadable policy refuses the page instead of turning every changed item
-  // into a removal.
-  const blocked = await policy('the blocked-label policy', () => loadBlockedLabelIds(grant.tenantId, grant.ownerId));
-  const gate = labelGate(grant, blocked);
-
-  const raw = stored ? stored.link : initialFeedLink(bound, source.kind === 'mailFolder' ? MAIL_SELECT : DRIVE_SELECT);
-  const link = checkFeedLink(raw, bound);
-  if (!link) throw new ChangeFeedRefused('link-refused', 'the stored link is not this source\'s delta feed on Graph');
-
-  let page: GraphItem;
+  // One process reads a grant at a time, across replicas, before any Graph call.
+  const { fence, release } = await holdGrant(grant.grantId);
   try {
-    page = await limited.api(link).header('Prefer', preferHeader(`odata.maxpagesize=${PAGE_SIZE}`)).get();
-  } catch (err) {
-    const status = graphStatus(err);
-    if (status === 410) throw new ChangeFeedRefused('resync-required', 'Graph no longer recognises this position');
-    throw err;
+    // The revision before the rules, so a page never claims a newer one than it was judged by.
+    const policyRevision = await policy('the policy revision', () => getPolicyRevision());
+    // Every Graph request this page sends, from any phase, holds one of the
+    // grant's two slots, shared with every other page read for the grant, and
+    // goes only while this process holds the grant's lease.
+    const limited = limitToGrant(grant.graph, grant.grantId, fence);
+    const graph = withImmutableIds(limited);
+    const bound = source.kind === 'mailFolder'
+      ? await bindMailFolder(grant, graph, source.folderId)
+      : await bindDrive(grant, graph, source.siteId, source.driveId);
+    // The label policy is read once up front and handed to the gate, so an
+    // unreadable policy refuses the page instead of turning every changed item
+    // into a removal.
+    const blocked = await policy('the blocked-label policy', () => loadBlockedLabelIds(grant.tenantId, grant.ownerId));
+    const gate = labelGate(grant, blocked);
+
+    const raw = stored ? stored.link : initialFeedLink(bound, source.kind === 'mailFolder' ? MAIL_SELECT : DRIVE_SELECT);
+    const link = checkFeedLink(raw, bound);
+    if (!link) throw new ChangeFeedRefused('link-refused', 'the stored link is not this source\'s delta feed on Graph');
+
+    let page: GraphItem;
+    try {
+      page = await limited.api(link).header('Prefer', preferHeader(`odata.maxpagesize=${PAGE_SIZE}`)).get();
+    } catch (err) {
+      const status = graphStatus(err);
+      if (status === 410) throw new ChangeFeedRefused('resync-required', 'Graph no longer recognises this position');
+      throw err;
+    }
+
+    const nextRaw = page?.['@odata.nextLink'] ?? page?.['@odata.deltaLink'];
+    const kind: LinkKind = page?.['@odata.nextLink'] ? 'next' : 'delta';
+    const next = checkFeedLink(nextRaw, bound);
+    if (!next) throw new ChangeFeedRefused('link-refused', 'Graph returned a link that is not this source\'s delta feed');
+
+    const items: GraphItem[] = Array.isArray(page?.value) ? page.value : [];
+    const changes = source.kind === 'mailFolder'
+      ? await judgeMail(grant, gate, graph, items)
+      : await judgeDrive(grant, gate, graph, source.driveId, items);
+
+    // A request the fence held back may have been read as a refused item on
+    // the way (the label gate does that), which would report it removed.
+    // The fence remembers, so the page is refused here instead.
+    fence.assertCanSend();
+    const handle = await mintCursor(scope, next, kind, stored?.handle ?? '', now);
+    if (stored) await noteCursorUsed(scope, stored, now);
+    await purgeExpiredCursors(grant.grantId, now);
+    return { changes, cursor: handle, complete: kind === 'delta', policyRevision };
+  } finally {
+    await release();
   }
-
-  const nextRaw = page?.['@odata.nextLink'] ?? page?.['@odata.deltaLink'];
-  const kind: LinkKind = page?.['@odata.nextLink'] ? 'next' : 'delta';
-  const next = checkFeedLink(nextRaw, bound);
-  if (!next) throw new ChangeFeedRefused('link-refused', 'Graph returned a link that is not this source\'s delta feed');
-
-  const items: GraphItem[] = Array.isArray(page?.value) ? page.value : [];
-  const changes = source.kind === 'mailFolder'
-    ? await judgeMail(grant, gate, graph, items)
-    : await judgeDrive(grant, gate, graph, source.driveId, items);
-
-  const handle = await mintCursor(scope, next, kind, stored?.handle ?? '', now);
-  if (stored) await noteCursorUsed(scope, stored, now);
-  await purgeExpiredCursors(grant.grantId, now);
-  return { changes, cursor: handle, complete: kind === 'delta', policyRevision };
 }

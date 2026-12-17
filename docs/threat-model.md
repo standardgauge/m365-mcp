@@ -649,7 +649,7 @@ exists and nothing above changes.
 in one mail folder or one SharePoint drive, as an index grant's owner, for the
 server's own index sync ([index change feed](index-change-feed.md)). It is off
 unless `MCP_CHANGE_FEED_ENABLED=true`, and it is not a tool or a route. It adds
-two tables (A16, A17) and no outbound destination beyond Graph. It doesn't
+two tables (A16, A17), a lease table that holds only grant ids and expiry times, and no outbound destination beyond Graph. It doesn't
 create the grant or the sync loop that calls it; those carry their own review.
 
 | # | STRIDE | Threat | Current mitigation | Gap |
@@ -661,7 +661,7 @@ create the grant or the sync loop that calls it; those carry their own review.
 | 17.5 | I | An id, or the time an item changed, reaches the index for an item the live tools would refuse. | Whole-source rules (service, owner switch, folder deny list, site allow-list, drive in site) are checked on every page and refuse the call. Each changed item is judged by the label gate, and drive files by the deny list on their path, before any id leaves. A refused item is reported only as `removed`, indistinguishable from a deletion. Mail is the owner's own mailbox only. | A deletion of an item the index never held still names its id. Its folder or site already passed the whole-source rules. |
 | 17.6 | I | A rule changes and the index keeps content it now refuses, because delta never reports rule changes. | The policy revision rises after every settings write that can narrow access, after a restore, and when the environment's defaults change; every page carries the revision read before its rules. A write that can't raise it logs `ALERT policy revision not raised`. | An edit made directly in storage doesn't raise it. The index's own recheck deadline is what removes content then. |
 | 17.7 | S | An old handle is replayed long after the index moved on. | Valid only for its own grant and source, and only until 8 days after its successor is used; then refused and deleted. All of a grant's handles are deleted when it ends. | Within the 8 days a replay re-reads changes the owner may already have read, under every rule in force at replay time. |
-| 17.8 | D | Sync uses up the owner's Graph quota. | 50 items a page, at most two Graph requests in flight per grant, held by a limiter on the grant's Graph client that every page read for the grant in the process shares (`grantLimiter.ts`), and one page per call. | The caller sets the pace between calls. |
+| 17.8 | D | Sync uses up the owner's Graph quota, including by two replicas reading one grant at once. | 50 items a page and one page per call. At most two Graph requests in flight per grant across every replica: a limiter on the grant's Graph client gives every page read for the grant in a process the same two slots (`grantLimiter.ts`), and a lease row per grant in `IndexGrantLeases` lets one process read a grant at a time (`grantLease.ts`). A second replica is refused `grant-busy` before any Graph request. Every request checks the lease's confirmed expiry before it is sent, with a 15-second margin, and a held-back request refuses its page rather than count as a refused item. Tested with a second replica's lease, a dead replica's lease, a lease taken over mid-page and a lease that can't be renewed. | The caller sets the pace between calls. The fence assumes replica clocks within 15 seconds of each other and no single Graph request running past that margin; beyond that, two replicas' requests can overlap for that long. |
 
 ---
 

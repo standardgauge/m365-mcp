@@ -165,18 +165,47 @@ change with no snapshot.
 
 ## Rate
 
-At most two Graph requests per grant are in flight, and Graph is asked for 50
-items a page. The bound is held on the Graph client, not on the phases that use
-it: every request the feed sends for a grant (the source checks, the delta
-page, the drive path reads and the label gate's reads) takes one of two slots
-keyed by the grant's id, and every page read for that grant in the server
-process shares them. Two folders of one mailbox read at once share two slots
-between them. A streamed file body read for its label holds its slot until
-the body has been read. The bound is per server process: two replicas each
-syncing the same grant would have two each. A changed drive file costs
-one extra read for its path, plus the label gate's reads when label blocking
-is on. A changed message costs one read for its label when label blocking is
-on, and none otherwise.
+At most two Graph requests per grant are in flight, however many replicas run,
+and Graph is asked for 50 items a page. Two pieces hold that.
+
+**In a process, a limiter on the Graph client.** Every request the feed sends
+for a grant (the source checks, the delta page, the drive path reads and the
+label gate's reads) takes one of two slots keyed by the grant's id, and every
+page read for that grant in the process shares them. Two folders of one
+mailbox read at once share two slots between them. A streamed file body read
+for its label holds its slot until the body has been read
+(`grantLimiter.ts`).
+
+**Across processes, a lease on the grant.** Only the process holding a
+grant's lease reads it (`grantLease.ts`). The lease is one row per grant in
+table `IndexGrantLeases`. A process takes it for its first page read of a
+grant, shares it with its other page reads of that grant, and deletes it when
+the last one ends. A second replica that finds it held refuses the read as
+`grant-busy` before any Graph request, and its caller tries the same cursor
+later. The lease lasts 60 seconds and its holder renews it every 20, each
+renewal conditional on the row's ETag from the holder's own last write, so a
+renewal that succeeds proves nobody took the lease in between. A replica that
+dies stops renewing, and after 60 seconds another can take the lease over.
+
+The lease is also a fence. Each request, once it has a slot and just before it
+is sent, checks that the lease's last confirmed expiry is more than 15
+seconds away. Nobody else can take the lease over before that expiry, so a
+request sent under the check overlaps another holder's only if it is still
+running 15 seconds later or the replicas' clocks are 15 seconds apart. A
+renewal that fails for any reason, storage down included, never extends the
+confirmed expiry, so a holder that can't reach storage stops sending within 45
+seconds. Once the fence has held a request back, it holds back every later one
+for that lease, and the page checks it once more before it mints a cursor. A
+label check the fence held back would otherwise read as a refused item and be
+reported `removed`; this way the page is refused instead, and the cursor
+doesn't move.
+
+A changed drive file costs one extra read for its path, plus the label gate's
+reads when label blocking is on. The gate takes the label Graph reports and
+does not read the file's bytes, as on a folder listing: the feed returns ids
+only, and the [batch read](index-batch.md) judges the label inside a file
+before any of its content reaches the index. A changed message costs one read
+for its label when label blocking is on, and none otherwise.
 
 ## Refusals
 
@@ -189,3 +218,4 @@ on, and none otherwise.
 | `source-refused` | A whole-source rule refuses it. | Stop syncing the source; the index's recheck drops what it holds. |
 | `policy-unavailable` | A rule couldn't be read. | Try the same cursor later. |
 | `resync-required` | Graph lost the position. | Walk the source again. |
+| `grant-busy` | Another replica is reading the grant, or this one lost its lease mid-page. | Try the same cursor later. |
