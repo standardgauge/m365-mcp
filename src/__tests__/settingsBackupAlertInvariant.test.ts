@@ -32,10 +32,24 @@ describe('settings backup stale-snapshot alert', () => {
     expect(logs).toMatch(/^\s*logAnalyticsDestinationType: 'Dedicated'$/m);
   });
 
+  const query = (src.match(/^var staleSnapshotQuery = '(.*)'$/m) ?? [])[1] ?? '';
+
   it('reads the storage write log, not the app audit table', () => {
-    expect(alert).toMatch(/query: 'StorageBlobLogs \|/);
-    expect(alert).toMatch(/OperationName == "PutBlob"/);
-    expect(alert).not.toMatch(/M365McpAudit_CL/);
+    expect(alert).toMatch(/query: staleSnapshotQuery$/m);
+    expect(query).toMatch(/\(StorageBlobLogs\)/);
+    expect(query).toMatch(/OperationName == "PutBlob"/);
+    expect(query).not.toMatch(/M365McpAudit_CL/);
+  });
+
+  it('still counts 0 before StorageBlobLogs exists, instead of failing', () => {
+    // A query naming a missing table fails to evaluate and never fires. The
+    // fuzzy union with an empty datatable keeps it valid on an install that
+    // has never written a snapshot.
+    expect(query).toMatch(/^union isfuzzy=true \(datatable\(/);
+    for (const col of ['TimeGenerated: datetime', 'AccountName: string', 'OperationName: string', 'StatusCode: string', 'ObjectKey: string']) {
+      expect(query).toContain(col);
+    }
+    expect(query).toMatch(/\) \[\]\), \(StorageBlobLogs\) \| where /);
   });
 
   it('fires on zero snapshots in the window', () => {

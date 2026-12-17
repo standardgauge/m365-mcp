@@ -251,6 +251,14 @@ resource snapshotWriteLogs 'Microsoft.Insights/diagnosticSettings@2021-05-01-pre
   }
 }
 
+// StorageBlobLogs does not exist in the workspace until its first row lands, and
+// a log alert whose query names a missing table fails to evaluate: it neither
+// fires nor resolves, and Azure disables it after a week of failures. That is
+// exactly the install that never writes a snapshot. A fuzzy union with an empty
+// table of the same columns skips the missing table instead of failing, so the
+// query counts 0 and the rule fires.
+var staleSnapshotQuery = 'union isfuzzy=true (datatable(TimeGenerated: datetime, AccountName: string, OperationName: string, StatusCode: string, ObjectKey: string) []), (StorageBlobLogs) | where AccountName == "${accountName}" and OperationName == "PutBlob" and StatusCode == "201" and ObjectKey startswith "/${accountName}/${containerName}/snapshots/"'
+
 // Fires when no snapshot has been stored for staleSnapshotHours, whatever the
 // cause, and resolves on its own once snapshots are logged again. A stateful
 // log alert resolves only after more than one healthy evaluation, so at a
@@ -281,12 +289,13 @@ resource staleSnapshotAlert 'Microsoft.Insights/scheduledQueryRules@2023-03-15-p
     evaluationFrequency: 'PT15M'
     windowSize: 'PT${staleSnapshotHours}H'
     // StorageBlobLogs exists in the workspace only once the first row lands,
-    // so validating the query at deployment would fail on a new install.
+    // so validating the query at deployment could fail on a new install. The
+    // query itself runs either way: see staleSnapshotQuery.
     skipQueryValidation: true
     criteria: {
       allOf: [
         {
-          query: 'StorageBlobLogs | where AccountName == "${accountName}" and OperationName == "PutBlob" and StatusCode == "201" and ObjectKey startswith "/${accountName}/${containerName}/snapshots/"'
+          query: staleSnapshotQuery
           timeAggregation: 'Count'
           operator: 'LessThan'
           threshold: 1

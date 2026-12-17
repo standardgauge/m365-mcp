@@ -202,10 +202,16 @@ the alert](operations-runbook.md#who-the-alert-reaches)).
   window holds two hourly snapshots more than it needs, so that delay cannot
   make it fire while snapshots are being written.
 
+The workspace has no `StorageBlobLogs` table until the first write is logged,
+and a log alert whose query names a missing table fails rather than counting
+zero. The rule's query unions the table with an empty one of the same columns
+(`union isfuzzy=true`), so it still runs and counts 0 before then. An install
+that never writes a snapshot therefore fires it and keeps it firing.
+
 Right after the module is first applied to an existing install the stale rule
 has no write log to read yet, so it fires once and clears after the next
-snapshot. Take one from the console to clear it straight away, which also
-proves the path end to end.
+snapshot is logged. Take one from the console to bring that forward, which
+also proves the path end to end.
 
 ## Restoring
 
