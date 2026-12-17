@@ -1,0 +1,33 @@
+# Template snapshots
+
+What the templates would deploy, evaluated offline. Each `.bicepparam` file
+names a template and a set of options; the `.snapshot.json` beside it is the
+output of `bicep snapshot` for it: every resource with its properties
+resolved, and every output. No Azure subscription is involved, and the
+subscription, resource group and secrets in them are placeholders.
+
+| Parameters | Options |
+|---|---|
+| `main.default`, `container-app.default` | Every option at its default |
+| `main.zone-redundant`, `container-app.zone-redundant` | `zoneRedundant` |
+| `main.companion-subnets`, `container-app.companion-subnets` | `zoneRedundant` and `companionSubnets` |
+
+CI's Template Snapshots job evaluates every parameters file again and fails if
+the result differs from its snapshot. A template change that alters what any
+of these deploys therefore has to regenerate the snapshots, and the change in
+what gets deployed shows in the pull request's diff:
+
+```bash
+BICEP=/path/to/bicep bash scripts/bicep-snapshots.sh overwrite   # regenerate
+BICEP=/path/to/bicep bash scripts/bicep-snapshots.sh             # check
+```
+
+Use the Bicep release CI pins (`BICEP_VERSION` in `.github/workflows/ci.yml`);
+another release can evaluate the same template differently. Overwrite mode
+also needs `jq`.
+
+`src/__tests__/companionSubnetsInvariant.test.ts` reads the snapshots
+([docs/zone-redundancy.md](../../docs/zone-redundancy.md#how-it-is-tested)).
+A snapshot is evidence of what the templates ask Azure for, not of what Azure
+does with it: a value Azure only knows at deployment, such as an app's
+hostname, stays an unevaluated expression.

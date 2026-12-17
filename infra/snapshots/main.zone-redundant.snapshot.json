@@ -1,0 +1,865 @@
+{
+  "diagnostics": [],
+  "outputs": {
+    "acrLoginServer": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ContainerRegistry/registries/m365mcpacr', '2023-07-01').loginServer]",
+    "acrPullIdentityId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-acr-pull",
+    "applicationInsightsName": "m365-mcp-insights",
+    "auditDataCollectionRuleName": "m365-mcp-audit-dcr",
+    "auditTableName": "M365McpAudit_CL",
+    "companionDatabaseSubnetId": "",
+    "companionEnvironmentSubnetId": "",
+    "companionPrivateEndpointSubnetId": "",
+    "containerAppFqdn": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.App/containerApps/m365-mcp', '2023-05-01').configuration.ingress.fqdn]",
+    "containerAppPrincipalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.App/containerApps/m365-mcp', '2023-05-01', 'full').identity.principalId]",
+    "frontendUrl": "[format('https://{0}/admin', format('{0}.{1}', 'm365-mcp', reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.App/managedEnvironments/m365-mcp-env', '2023-05-01').defaultDomain))]",
+    "keyVaultName": "kv-zbmxb4rzbw3je",
+    "logAnalyticsWorkspaceName": "m365-mcp-logs",
+    "oauthRedirectUri": "[format('https://{0}/api/auth/callback', format('{0}.{1}', 'm365-mcp', reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.App/managedEnvironments/m365-mcp-env', '2023-05-01').defaultDomain))]",
+    "runtimeIdentityId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime",
+    "settingsBackupAccountName": "stm365mcpbak",
+    "storageAccountName": "stm365mcp"
+  },
+  "predictedResources": [
+    {
+      "apiVersion": "2023-01-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp",
+      "kind": "StorageV2",
+      "location": "westus3",
+      "name": "stm365mcp",
+      "properties": {
+        "allowBlobPublicAccess": false,
+        "allowSharedKeyAccess": false,
+        "defaultToOAuthAuthentication": true,
+        "minimumTlsVersion": "TLS1_2",
+        "supportsHttpsTrafficOnly": true
+      },
+      "sku": {
+        "name": "Standard_ZRS"
+      },
+      "type": "Microsoft.Storage/storageAccounts"
+    },
+    {
+      "apiVersion": "2023-01-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default",
+      "name": "stm365mcp/default",
+      "type": "Microsoft.Storage/storageAccounts/tableServices"
+    },
+    {
+      "apiVersion": "2023-01-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/mcpSessions",
+      "name": "stm365mcp/default/mcpSessions",
+      "type": "Microsoft.Storage/storageAccounts/tableServices/tables"
+    },
+    {
+      "apiVersion": "2023-01-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/mcpMsalCache",
+      "name": "stm365mcp/default/mcpMsalCache",
+      "type": "Microsoft.Storage/storageAccounts/tableServices/tables"
+    },
+    {
+      "apiVersion": "2023-01-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/GlobalDenyList",
+      "name": "stm365mcp/default/GlobalDenyList",
+      "type": "Microsoft.Storage/storageAccounts/tableServices/tables"
+    },
+    {
+      "apiVersion": "2023-01-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/UserDenyList",
+      "name": "stm365mcp/default/UserDenyList",
+      "type": "Microsoft.Storage/storageAccounts/tableServices/tables"
+    },
+    {
+      "apiVersion": "2023-01-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/serviceSettings",
+      "name": "stm365mcp/default/serviceSettings",
+      "type": "Microsoft.Storage/storageAccounts/tableServices/tables"
+    },
+    {
+      "apiVersion": "2023-01-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/allowedSites",
+      "name": "stm365mcp/default/allowedSites",
+      "type": "Microsoft.Storage/storageAccounts/tableServices/tables"
+    },
+    {
+      "apiVersion": "2023-01-31",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime",
+      "location": "westus3",
+      "name": "m365-mcp-runtime",
+      "type": "Microsoft.ManagedIdentity/userAssignedIdentities"
+    },
+    {
+      "apiVersion": "2022-04-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/providers/Microsoft.Authorization/roleAssignments/d7747d5a-35c0-5656-a77e-e7eefd8f788d",
+      "name": "d7747d5a-35c0-5656-a77e-e7eefd8f788d",
+      "properties": {
+        "principalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime', '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal",
+        "roleDefinitionId": "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3"
+      },
+      "type": "Microsoft.Authorization/roleAssignments"
+    },
+    {
+      "apiVersion": "2023-07-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ContainerRegistry/registries/m365mcpacr",
+      "location": "westus3",
+      "name": "m365mcpacr",
+      "properties": {
+        "adminUserEnabled": false
+      },
+      "sku": {
+        "name": "Standard"
+      },
+      "type": "Microsoft.ContainerRegistry/registries"
+    },
+    {
+      "apiVersion": "2023-01-31",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-acr-pull",
+      "location": "westus3",
+      "name": "m365-mcp-acr-pull",
+      "type": "Microsoft.ManagedIdentity/userAssignedIdentities"
+    },
+    {
+      "apiVersion": "2022-04-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ContainerRegistry/registries/m365mcpacr/providers/Microsoft.Authorization/roleAssignments/50fc1e35-d9a9-54ee-9e1b-dce595a6e9a4",
+      "name": "50fc1e35-d9a9-54ee-9e1b-dce595a6e9a4",
+      "properties": {
+        "principalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-acr-pull', '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal",
+        "roleDefinitionId": "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/7f951dda-4ed3-4680-a7ca-43fe172d538d"
+      },
+      "type": "Microsoft.Authorization/roleAssignments"
+    },
+    {
+      "apiVersion": "2022-10-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.OperationalInsights/workspaces/m365-mcp-logs",
+      "location": "westus3",
+      "name": "m365-mcp-logs",
+      "properties": {
+        "retentionInDays": 90,
+        "sku": {
+          "name": "PerGB2018"
+        }
+      },
+      "type": "Microsoft.OperationalInsights/workspaces"
+    },
+    {
+      "apiVersion": "2020-02-02",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Insights/components/m365-mcp-insights",
+      "kind": "web",
+      "location": "westus3",
+      "name": "m365-mcp-insights",
+      "properties": {
+        "Application_Type": "web",
+        "WorkspaceResourceId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.OperationalInsights/workspaces/m365-mcp-logs"
+      },
+      "type": "Microsoft.Insights/components"
+    },
+    {
+      "apiVersion": "2024-05-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Network/virtualNetworks/m365-mcp-vnet",
+      "location": "westus3",
+      "name": "m365-mcp-vnet",
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "10.40.0.0/16"
+          ]
+        },
+        "subnets": [
+          {
+            "name": "container-apps",
+            "properties": {
+              "addressPrefix": "10.40.0.0/23"
+            }
+          }
+        ]
+      },
+      "type": "Microsoft.Network/virtualNetworks"
+    },
+    {
+      "apiVersion": "2023-05-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.App/managedEnvironments/m365-mcp-env",
+      "location": "westus3",
+      "name": "m365-mcp-env",
+      "properties": {
+        "appLogsConfiguration": {
+          "destination": "log-analytics",
+          "logAnalyticsConfiguration": {
+            "customerId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.OperationalInsights/workspaces/m365-mcp-logs', '2022-10-01').customerId]",
+            "sharedKey": "[listKeys('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.OperationalInsights/workspaces/m365-mcp-logs', '2022-10-01').primarySharedKey]"
+          }
+        },
+        "vnetConfiguration": {
+          "infrastructureSubnetId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Network/virtualNetworks/m365-mcp-vnet/subnets/container-apps",
+          "internal": false
+        },
+        "zoneRedundant": true
+      },
+      "type": "Microsoft.App/managedEnvironments"
+    },
+    {
+      "apiVersion": "2023-07-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je",
+      "location": "westus3",
+      "name": "kv-zbmxb4rzbw3je",
+      "properties": {
+        "enablePurgeProtection": true,
+        "enableRbacAuthorization": true,
+        "enableSoftDelete": true,
+        "networkAcls": {
+          "bypass": "AzureServices",
+          "defaultAction": "Allow"
+        },
+        "publicNetworkAccess": "Enabled",
+        "sku": {
+          "family": "A",
+          "name": "standard"
+        },
+        "softDeleteRetentionInDays": 90,
+        "tenantId": "[tenant().tenantId]"
+      },
+      "type": "Microsoft.KeyVault/vaults"
+    },
+    {
+      "apiVersion": "2023-07-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je/secrets/azure-client-secret",
+      "name": "kv-zbmxb4rzbw3je/azure-client-secret",
+      "properties": {
+        "contentType": "text/plain",
+        "value": "[parameters('azureClientSecret')]"
+      },
+      "type": "Microsoft.KeyVault/vaults/secrets"
+    },
+    {
+      "apiVersion": "2023-07-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je/secrets/mcp-session-hmac-key",
+      "name": "kv-zbmxb4rzbw3je/mcp-session-hmac-key",
+      "properties": {
+        "contentType": "text/plain",
+        "value": "[parameters('mcpSessionHmacKey')]"
+      },
+      "type": "Microsoft.KeyVault/vaults/secrets"
+    },
+    {
+      "apiVersion": "2023-07-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je/secrets/mcp-data-encryption-key",
+      "name": "kv-zbmxb4rzbw3je/mcp-data-encryption-key",
+      "properties": {
+        "contentType": "text/plain",
+        "value": "[parameters('mcpDataEncryptionKey')]"
+      },
+      "type": "Microsoft.KeyVault/vaults/secrets"
+    },
+    {
+      "apiVersion": "2021-05-01-preview",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je/providers/Microsoft.Insights/diagnosticSettings/audit-to-log-analytics",
+      "name": "audit-to-log-analytics",
+      "properties": {
+        "logs": [
+          {
+            "category": "AuditEvent",
+            "enabled": true
+          }
+        ],
+        "workspaceId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.OperationalInsights/workspaces/m365-mcp-logs"
+      },
+      "type": "Microsoft.Insights/diagnosticSettings"
+    },
+    {
+      "apiVersion": "2022-04-01",
+      "id": "[extensionResourceId('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je', 'Microsoft.Authorization/roleAssignments', guid('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je', reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime', '2023-01-31').principalId, '4633458b-17de-408a-b874-0445c86b69e6'))]",
+      "name": "[guid('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je', reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime', '2023-01-31').principalId, '4633458b-17de-408a-b874-0445c86b69e6')]",
+      "properties": {
+        "principalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime', '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal",
+        "roleDefinitionId": "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/4633458b-17de-408a-b874-0445c86b69e6"
+      },
+      "type": "Microsoft.Authorization/roleAssignments"
+    },
+    {
+      "apiVersion": "2022-10-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.OperationalInsights/workspaces/m365-mcp-logs/tables/M365McpAudit_CL",
+      "name": "m365-mcp-logs/M365McpAudit_CL",
+      "properties": {
+        "plan": "Analytics",
+        "retentionInDays": -1,
+        "schema": {
+          "columns": [
+            {
+              "name": "TimeGenerated",
+              "type": "datetime"
+            },
+            {
+              "name": "EventId",
+              "type": "string"
+            },
+            {
+              "name": "EntraTenantId",
+              "type": "string"
+            },
+            {
+              "name": "UserId",
+              "type": "string"
+            },
+            {
+              "name": "UserEmail",
+              "type": "string"
+            },
+            {
+              "name": "DeviceLabel",
+              "type": "string"
+            },
+            {
+              "name": "Operation",
+              "type": "string"
+            },
+            {
+              "name": "TargetResource",
+              "type": "string"
+            },
+            {
+              "name": "Result",
+              "type": "string"
+            },
+            {
+              "name": "Reason",
+              "type": "string"
+            },
+            {
+              "name": "Source",
+              "type": "string"
+            },
+            {
+              "name": "ClientIp",
+              "type": "string"
+            },
+            {
+              "name": "Before",
+              "type": "string"
+            },
+            {
+              "name": "After",
+              "type": "string"
+            }
+          ],
+          "name": "M365McpAudit_CL"
+        },
+        "totalRetentionInDays": -1
+      },
+      "type": "Microsoft.OperationalInsights/workspaces/tables"
+    },
+    {
+      "apiVersion": "2023-03-11",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Insights/dataCollectionRules/m365-mcp-audit-dcr",
+      "kind": "Direct",
+      "location": "westus3",
+      "name": "m365-mcp-audit-dcr",
+      "properties": {
+        "dataFlows": [
+          {
+            "destinations": [
+              "auditWorkspace"
+            ],
+            "outputStream": "Custom-M365McpAudit_CL",
+            "streams": [
+              "Custom-M365McpAudit"
+            ],
+            "transformKql": "source"
+          }
+        ],
+        "destinations": {
+          "logAnalytics": [
+            {
+              "name": "auditWorkspace",
+              "workspaceResourceId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.OperationalInsights/workspaces/m365-mcp-logs"
+            }
+          ]
+        },
+        "streamDeclarations": {
+          "Custom-M365McpAudit": {
+            "columns": [
+              {
+                "name": "TimeGenerated",
+                "type": "datetime"
+              },
+              {
+                "name": "EventId",
+                "type": "string"
+              },
+              {
+                "name": "EntraTenantId",
+                "type": "string"
+              },
+              {
+                "name": "UserId",
+                "type": "string"
+              },
+              {
+                "name": "UserEmail",
+                "type": "string"
+              },
+              {
+                "name": "DeviceLabel",
+                "type": "string"
+              },
+              {
+                "name": "Operation",
+                "type": "string"
+              },
+              {
+                "name": "TargetResource",
+                "type": "string"
+              },
+              {
+                "name": "Result",
+                "type": "string"
+              },
+              {
+                "name": "Reason",
+                "type": "string"
+              },
+              {
+                "name": "Source",
+                "type": "string"
+              },
+              {
+                "name": "ClientIp",
+                "type": "string"
+              },
+              {
+                "name": "Before",
+                "type": "string"
+              },
+              {
+                "name": "After",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      "type": "Microsoft.Insights/dataCollectionRules"
+    },
+    {
+      "apiVersion": "2023-05-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcpbak",
+      "kind": "StorageV2",
+      "location": "westus3",
+      "name": "stm365mcpbak",
+      "properties": {
+        "allowBlobPublicAccess": false,
+        "allowCrossTenantReplication": false,
+        "allowSharedKeyAccess": false,
+        "defaultToOAuthAuthentication": true,
+        "immutableStorageWithVersioning": {
+          "enabled": true,
+          "immutabilityPolicy": {
+            "allowProtectedAppendWrites": false,
+            "immutabilityPeriodSinceCreationInDays": 90,
+            "state": "Unlocked"
+          }
+        },
+        "minimumTlsVersion": "TLS1_2",
+        "supportsHttpsTrafficOnly": true
+      },
+      "sku": {
+        "name": "Standard_ZRS"
+      },
+      "type": "Microsoft.Storage/storageAccounts"
+    },
+    {
+      "apiVersion": "2023-05-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcpbak/blobServices/default",
+      "name": "stm365mcpbak/default",
+      "properties": {
+        "containerDeleteRetentionPolicy": {
+          "days": 7,
+          "enabled": true
+        },
+        "deleteRetentionPolicy": {
+          "days": 7,
+          "enabled": true
+        },
+        "isVersioningEnabled": true
+      },
+      "type": "Microsoft.Storage/storageAccounts/blobServices"
+    },
+    {
+      "apiVersion": "2023-05-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcpbak/blobServices/default/containers/settings-snapshots",
+      "name": "stm365mcpbak/default/settings-snapshots",
+      "properties": {
+        "publicAccess": "None"
+      },
+      "type": "Microsoft.Storage/storageAccounts/blobServices/containers"
+    },
+    {
+      "apiVersion": "2023-05-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcpbak/managementPolicies/default",
+      "name": "stm365mcpbak/default",
+      "properties": {
+        "policy": {
+          "rules": [
+            {
+              "definition": {
+                "actions": {
+                  "baseBlob": {
+                    "delete": {
+                      "daysAfterCreationGreaterThan": 91
+                    }
+                  },
+                  "version": {
+                    "delete": {
+                      "daysAfterCreationGreaterThan": 91
+                    }
+                  }
+                },
+                "filters": {
+                  "blobTypes": [
+                    "blockBlob"
+                  ],
+                  "prefixMatch": [
+                    "settings-snapshots/snapshots/"
+                  ]
+                }
+              },
+              "enabled": true,
+              "name": "expire-snapshots",
+              "type": "Lifecycle"
+            }
+          ]
+        }
+      },
+      "type": "Microsoft.Storage/storageAccounts/managementPolicies"
+    },
+    {
+      "apiVersion": "2020-05-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcpbak/providers/Microsoft.Authorization/locks/stm365mcpbak-no-delete",
+      "name": "stm365mcpbak-no-delete",
+      "properties": {
+        "level": "CanNotDelete",
+        "notes": "Holds the server's settings snapshots. Remove only when decommissioning the instance (docs/settings-backup.md)."
+      },
+      "type": "Microsoft.Authorization/locks"
+    },
+    {
+      "apiVersion": "2022-04-01",
+      "id": "[extensionResourceId('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcpbak/blobServices/default/containers/settings-snapshots', 'Microsoft.Authorization/roleAssignments', guid('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcpbak/blobServices/default/containers/settings-snapshots', reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime', '2023-01-31').principalId, 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'))]",
+      "name": "[guid('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcpbak/blobServices/default/containers/settings-snapshots', reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime', '2023-01-31').principalId, 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')]",
+      "properties": {
+        "principalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime', '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal",
+        "roleDefinitionId": "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/ba92f5b4-2d11-453d-a403-e96b0029c9fe"
+      },
+      "type": "Microsoft.Authorization/roleAssignments"
+    },
+    {
+      "apiVersion": "2023-03-15-preview",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Insights/scheduledQueryRules/stm365mcpbak-change-without-snapshot",
+      "location": "westus3",
+      "name": "stm365mcpbak-change-without-snapshot",
+      "properties": {
+        "actions": {
+          "actionGroups": []
+        },
+        "criteria": {
+          "allOf": [
+            {
+              "failingPeriods": {
+                "minFailingPeriodsToAlert": 1,
+                "numberOfEvaluationPeriods": 1
+              },
+              "operator": "GreaterThan",
+              "query": "M365McpAudit_CL | where Operation == \"settings.backup\" and Result == \"denied\"",
+              "threshold": 0,
+              "timeAggregation": "Count"
+            }
+          ]
+        },
+        "description": "A settings change could not be backed up. See \"Settings backup\" in docs/operations-runbook.md.",
+        "displayName": "Settings change without a snapshot",
+        "enabled": true,
+        "evaluationFrequency": "PT15M",
+        "scopes": [
+          "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.OperationalInsights/workspaces/m365-mcp-logs"
+        ],
+        "severity": 2,
+        "windowSize": "PT30M"
+      },
+      "type": "Microsoft.Insights/scheduledQueryRules"
+    },
+    {
+      "apiVersion": "2021-05-01-preview",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcpbak/blobServices/default/providers/Microsoft.Insights/diagnosticSettings/snapshot-writes",
+      "name": "snapshot-writes",
+      "properties": {
+        "logAnalyticsDestinationType": "Dedicated",
+        "logs": [
+          {
+            "category": "StorageWrite",
+            "enabled": true
+          }
+        ],
+        "workspaceId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.OperationalInsights/workspaces/m365-mcp-logs"
+      },
+      "type": "Microsoft.Insights/diagnosticSettings"
+    },
+    {
+      "apiVersion": "2023-03-15-preview",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Insights/scheduledQueryRules/stm365mcpbak-snapshot-stale",
+      "location": "westus3",
+      "name": "stm365mcpbak-snapshot-stale",
+      "properties": {
+        "actions": {
+          "actionGroups": []
+        },
+        "autoMitigate": true,
+        "criteria": {
+          "allOf": [
+            {
+              "failingPeriods": {
+                "minFailingPeriodsToAlert": 1,
+                "numberOfEvaluationPeriods": 1
+              },
+              "operator": "LessThan",
+              "query": "union isfuzzy=true (datatable(TimeGenerated: datetime, AccountName: string, OperationName: string, StatusCode: string, ObjectKey: string) []), (StorageBlobLogs) | where AccountName == \"stm365mcpbak\" and OperationName == \"PutBlob\" and StatusCode == \"201\" and ObjectKey startswith \"/stm365mcpbak/settings-snapshots/snapshots/\"",
+              "threshold": 1,
+              "timeAggregation": "Count"
+            }
+          ]
+        },
+        "description": "No settings snapshot has been stored for 3 hours. See \"Settings backup\" in docs/operations-runbook.md.",
+        "displayName": "Settings snapshots stopped",
+        "enabled": true,
+        "evaluationFrequency": "PT15M",
+        "scopes": [
+          "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.OperationalInsights/workspaces/m365-mcp-logs"
+        ],
+        "severity": 2,
+        "skipQueryValidation": true,
+        "windowSize": "PT3H"
+      },
+      "type": "Microsoft.Insights/scheduledQueryRules"
+    },
+    {
+      "apiVersion": "2023-05-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.App/containerApps/m365-mcp",
+      "identity": {
+        "type": "SystemAssigned, UserAssigned",
+        "userAssignedIdentities": {
+          "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-acr-pull": {},
+          "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime": {}
+        }
+      },
+      "location": "westus3",
+      "name": "m365-mcp",
+      "properties": {
+        "configuration": {
+          "ingress": {
+            "allowInsecure": false,
+            "external": true,
+            "targetPort": 8080,
+            "transport": "auto"
+          },
+          "registries": [
+            {
+              "identity": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-acr-pull",
+              "server": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ContainerRegistry/registries/m365mcpacr', '2023-07-01').loginServer]"
+            }
+          ],
+          "secrets": [
+            {
+              "name": "azure-client-id",
+              "value": "[parameters('azureClientId')]"
+            },
+            {
+              "identity": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime",
+              "keyVaultUrl": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je/secrets/azure-client-secret', '2023-07-01').secretUriWithVersion]",
+              "name": "azure-client-secret"
+            },
+            {
+              "name": "azure-tenant-id",
+              "value": "[parameters('azureTenantId')]"
+            },
+            {
+              "name": "oauth-redirect-uri",
+              "value": "[format('https://{0}/api/auth/callback', format('{0}.{1}', 'm365-mcp', reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.App/managedEnvironments/m365-mcp-env', '2023-05-01').defaultDomain))]"
+            },
+            {
+              "name": "frontend-url",
+              "value": "[format('https://{0}/admin', format('{0}.{1}', 'm365-mcp', reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.App/managedEnvironments/m365-mcp-env', '2023-05-01').defaultDomain))]"
+            },
+            {
+              "identity": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime",
+              "keyVaultUrl": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je/secrets/mcp-session-hmac-key', '2023-07-01').secretUriWithVersion]",
+              "name": "mcp-session-hmac-key"
+            },
+            {
+              "identity": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime",
+              "keyVaultUrl": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je/secrets/mcp-data-encryption-key', '2023-07-01').secretUriWithVersion]",
+              "name": "mcp-data-encryption-key"
+            },
+            {
+              "name": "appinsights-connection-string",
+              "value": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Insights/components/m365-mcp-insights', '2020-02-02').ConnectionString]"
+            }
+          ]
+        },
+        "managedEnvironmentId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.App/managedEnvironments/m365-mcp-env",
+        "template": {
+          "containers": [
+            {
+              "env": [
+                {
+                  "name": "AZURE_CLIENT_ID",
+                  "secretRef": "azure-client-id"
+                },
+                {
+                  "name": "AZURE_CLIENT_SECRET",
+                  "secretRef": "azure-client-secret"
+                },
+                {
+                  "name": "AZURE_TENANT_ID",
+                  "secretRef": "azure-tenant-id"
+                },
+                {
+                  "name": "OAUTH_REDIRECT_URI",
+                  "secretRef": "oauth-redirect-uri"
+                },
+                {
+                  "name": "FRONTEND_URL",
+                  "secretRef": "frontend-url"
+                },
+                {
+                  "name": "MCP_SESSION_HMAC_KEY",
+                  "secretRef": "mcp-session-hmac-key"
+                },
+                {
+                  "name": "MCP_DATA_ENCRYPTION_KEY",
+                  "secretRef": "mcp-data-encryption-key"
+                },
+                {
+                  "name": "APPLICATIONINSIGHTS_CONNECTION_STRING",
+                  "secretRef": "appinsights-connection-string"
+                },
+                {
+                  "name": "AZURE_STORAGE_TABLE_ENDPOINT",
+                  "value": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp', '2023-01-01').primaryEndpoints.table]"
+                },
+                {
+                  "name": "AZURE_STORAGE_IDENTITY_CLIENT_ID",
+                  "value": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-runtime', '2023-01-31').clientId]"
+                },
+                {
+                  "name": "AUDIT_LOGS_INGESTION_ENDPOINT",
+                  "value": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Insights/dataCollectionRules/m365-mcp-audit-dcr', '2023-03-11').endpoints.logsIngestion]"
+                },
+                {
+                  "name": "AUDIT_DCR_IMMUTABLE_ID",
+                  "value": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Insights/dataCollectionRules/m365-mcp-audit-dcr', '2023-03-11').immutableId]"
+                },
+                {
+                  "name": "AUDIT_DCR_STREAM_NAME",
+                  "value": "Custom-M365McpAudit"
+                },
+                {
+                  "name": "SETTINGS_BACKUP_BLOB_ENDPOINT",
+                  "value": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcpbak', '2023-05-01').primaryEndpoints.blob]"
+                },
+                {
+                  "name": "SETTINGS_BACKUP_CONTAINER",
+                  "value": "settings-snapshots"
+                },
+                {
+                  "name": "SETTINGS_BACKUP_RETENTION_DAYS",
+                  "value": "90"
+                },
+                {
+                  "name": "FUNCTIONS_EXTENSION_VERSION",
+                  "value": "~4"
+                },
+                {
+                  "name": "WEBSITE_NODE_DEFAULT_VERSION",
+                  "value": "~22"
+                },
+                {
+                  "name": "DEFAULT_MAIL_DENY_FOLDERS",
+                  "value": "Finance,HR,Legal,IR,Management"
+                }
+              ],
+              "image": "[format('{0}/{1}:{2}', reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ContainerRegistry/registries/m365mcpacr', '2023-07-01').loginServer, 'm365-mcp', 'latest')]",
+              "name": "m365-mcp",
+              "probes": [
+                {
+                  "failureThreshold": 10,
+                  "httpGet": {
+                    "path": "/health",
+                    "port": 8080,
+                    "scheme": "HTTP"
+                  },
+                  "initialDelaySeconds": 10,
+                  "periodSeconds": 15,
+                  "timeoutSeconds": 5,
+                  "type": "Startup"
+                },
+                {
+                  "failureThreshold": 3,
+                  "httpGet": {
+                    "path": "/health",
+                    "port": 8080,
+                    "scheme": "HTTP"
+                  },
+                  "periodSeconds": 10,
+                  "successThreshold": 1,
+                  "timeoutSeconds": 5,
+                  "type": "Readiness"
+                },
+                {
+                  "failureThreshold": 3,
+                  "httpGet": {
+                    "path": "/health",
+                    "port": 8080,
+                    "scheme": "HTTP"
+                  },
+                  "periodSeconds": 30,
+                  "timeoutSeconds": 5,
+                  "type": "Liveness"
+                }
+              ],
+              "resources": {
+                "cpu": 0.5,
+                "memory": "1Gi"
+              }
+            }
+          ],
+          "scale": {
+            "maxReplicas": 3,
+            "minReplicas": 2,
+            "rules": [
+              {
+                "http": {
+                  "metadata": {
+                    "concurrentRequests": "20"
+                  }
+                },
+                "name": "http-scaling"
+              }
+            ]
+          }
+        }
+      },
+      "type": "Microsoft.App/containerApps"
+    },
+    {
+      "apiVersion": "2022-04-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Insights/dataCollectionRules/m365-mcp-audit-dcr/providers/Microsoft.Authorization/roleAssignments/d008064e-f015-5c65-9eb2-ead68d48a536",
+      "name": "d008064e-f015-5c65-9eb2-ead68d48a536",
+      "properties": {
+        "principalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.App/containerApps/m365-mcp', '2023-05-01', 'full').identity.principalId]",
+        "principalType": "ServicePrincipal",
+        "roleDefinitionId": "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/3913510d-42f4-4e42-8a64-420c390055eb"
+      },
+      "type": "Microsoft.Authorization/roleAssignments"
+    }
+  ]
+}

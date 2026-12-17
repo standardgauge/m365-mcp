@@ -86,6 +86,20 @@ forward on its image alone.
   first. [docs/zone-redundancy.md](docs/zone-redundancy.md) covers the option
   and the move, which keeps the storage account and keys so nobody signs in
   again, and its way back.
+- A `companionSubnets` parameter on `infra/main.bicep` and
+  `infra/container-app.bicep`, default off, for a companion service run beside
+  this server in its virtual network. On, with `zoneRedundant`, it adds three
+  subnets (one for the companion's own Container Apps environment, one
+  delegated to PostgreSQL flexible server, one for private endpoints) and a
+  security group on the first: in, TCP 443 from this server's subnet only; out,
+  the database and private endpoint subnets and the Azure platform services a
+  container needs, Entra included, with no other internet and no route back to
+  this server. The templates output the three subnet ids, empty when off. Off
+  deploys exactly what the templates deployed before, apart from those three
+  empty outputs ([docs/zone-redundancy.md](docs/zone-redundancy.md#subnets-for-a-companion-service)).
+- `infra/snapshots/`: the templates evaluated offline by `bicep snapshot` for
+  each set of options, checked by a new CI job, Template Snapshots, so a
+  change in what a template deploys shows in the diff.
 - `scripts/work-iq-probe.js`, run by hand and never by the server: it calls
   Microsoft Work IQ's `retrieve` for mail, tries each result field as a Graph
   message id through `read_message` with a read-only agent key of the same

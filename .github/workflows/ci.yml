@@ -88,6 +88,31 @@ jobs:
       - name: No deployment-specific identifiers in the tree
         run: bash scripts/identifier-scan.sh
 
+  # Evaluates the Bicep templates offline for each set of options under
+  # infra/snapshots/ and fails when what one would deploy no longer matches its
+  # committed snapshot (infra/snapshots/README.md). The Test job's Jest suite
+  # reads the same snapshots. The Bicep release is pinned by version and
+  # checksum, because a different release can evaluate differently.
+  template-snapshots:
+    name: Template Snapshots
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    env:
+      BICEP_VERSION: v0.48.1
+      BICEP_SHA256: b09ec25a9d376c1f8e33ede6ed22b587f915ad68488d5db77a6f9541748c7f6e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Bicep
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/bicep" \
+            "https://github.com/Azure/bicep/releases/download/${BICEP_VERSION}/bicep-linux-x64"
+          echo "${BICEP_SHA256}  $RUNNER_TEMP/bicep" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bicep"
+
+      - name: Templates deploy what their snapshots say
+        run: BICEP="$RUNNER_TEMP/bicep" bash scripts/bicep-snapshots.sh validate
+
   # A deployment that pins a release pins a tag and reads its CHANGELOG.md
   # section. The script holds the changelog's structure and package.json's
   # version together on every change, so cutting a release never starts with

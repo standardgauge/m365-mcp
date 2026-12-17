@@ -49,7 +49,7 @@ describe('zone-redundancy invariant', () => {
 
   it('both templates declare the option identically', () => {
     const block = (src: string): string => {
-      const from = src.indexOf('// ── Virtual network (zone-redundant option only)');
+      const from = src.indexOf('// ── Companion service subnets (companionSubnets option only)');
       const end = '  properties: union(caeBaseProperties, caeNetworkProperties)\n}\n';
       const to = src.indexOf(end) + end.length;
       expect(from).toBeGreaterThan(0);

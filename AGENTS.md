@@ -14,9 +14,12 @@ npm test                  # Jest, the whole server suite
 npm run test:admin        # Vitest + React Testing Library, the admin UI suite
 bash scripts/identifier-scan.sh   # no deployment-specific names in the tree
 bash scripts/release-check.sh     # CHANGELOG.md structure and package.json version
+bash scripts/bicep-snapshots.sh   # the templates still deploy what infra/snapshots/ says
 ```
 
-Run all of them before opening a pull request. The admin UI's component
+Run all of them before opening a pull request. The snapshot check needs the
+Bicep CLI at the version CI pins; a change under `infra/` that alters what a
+template deploys regenerates the snapshots (`infra/snapshots/README.md`). The admin UI's component
 tests live in `src/admin/__tests__/` and run in jsdom; the server's Jest suite
 in `src/__tests__/` does not see them. CI runs the same set plus a
 dependency audit, a secrets scan, CodeQL, a DCO sign-off check on every commit
