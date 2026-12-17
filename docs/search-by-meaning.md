@@ -79,8 +79,10 @@ because the live read decides what comes back.
 
 5. **Live read.** The best 16 are read live as the caller. If fewer than 8
    pass, the next 16 are read, once, four at a time. A read that takes longer
-   than eight seconds is given up on and cancelled, its Graph requests and any
-   download with it. A file is downloaded only up to the size its text could
+   than eight seconds is given up on and cancelled, every Graph request in it
+   with it: the item, its folder name, its label and any download. Anything in
+   a read that can't be cancelled keeps that read's place among the four until
+   it ends, so a read given up on never runs beside four more. A file is downloaded only up to the size its text could
    be cut from (1,000,000 bytes of plain text, or the extractor's input limit,
    20 MB by default), counted on the bytes as they arrive. A file larger than
    that is judged by its label alone, as a listing judges it, and comes back
@@ -161,7 +163,9 @@ ids and the code, and never the question.
 Each call is a JSON `POST` to `{SEARCH_BY_MEANING_INDEX_URL}/{call}` with a
 bearer token from the managed identity. Every body carries `contract`, the
 protocol version, now `2.0.0`; an answer with another major version is read as
-unavailable. The server makes two calls:
+unavailable. An answer is read to at most 1 MiB, counted on the bytes as they
+arrive and before any of it is parsed; a longer one is cut off there and read
+as unavailable. The server makes two calls:
 
 - `find`: `{ contract, person, question, partitions, dates? }`. A partition is
   `{ kind: "mailbox", owner }` or `{ kind: "site", site }`. The answer is

@@ -45,7 +45,14 @@ jest.mock('../services/mailSearch.js', () => ({
   MAX_MATCH_TERMS: 10,
 }));
 jest.mock('../services/containerResolver.js', () => ({
-  resolveMailFolderName: async (_g: unknown, id: string) => folders.get(id) ?? '',
+  resolveMailFolderName: async (_g: unknown, id: string, _base: string, signal?: AbortSignal) => {
+    if (signal) folderSignals.push({ id, signal });
+    const slow = slowFolders.get(id);
+    // `hang` ends only when cancelled; `stuck` ignores the signal, as a call that can't be cancelled does.
+    if (slow === 'hang') return new Promise<never>((_, reject) => signal?.addEventListener('abort', () => reject(new Error('aborted'))));
+    if (slow === 'stuck') return new Promise<string>((resolve) => unstick.push(() => resolve(folders.get(id) ?? '')));
+    return folders.get(id) ?? '';
+  },
 }));
 
 process.env.AZURE_STORAGE_CONNECTION_STRING =
@@ -61,7 +68,7 @@ import {
   __resetSiteOpenCacheForTests, MeaningRefusal, searchByMeaning, setIndexEnrolment, type MeaningAnswer, type MeaningContext,
 } from '../services/meaningSearch.js';
 import {
-  FORGET_TIMEOUT_MS, httpsIndexTransport, IndexBackend, INDEX_PROTOCOL_VERSION, readFindAnswer, WorkIqBackend, __resetMeaningBackendForTests,
+  FORGET_TIMEOUT_MS, httpsIndexTransport, IndexBackend, INDEX_PROTOCOL_VERSION, MAX_INDEX_ANSWER_BYTES, readFindAnswer, WorkIqBackend, __resetMeaningBackendForTests,
   type Candidate, type FindInput, type FindOutcome, type ForgetItem, type IndexTransport, type MeaningBackend, type Partition,
 } from '../services/meaningBackend.js';
 import { setLiveReadTimeoutForTests, LIVE_READ_RULES } from '../services/meaningLiveRead.js';
@@ -105,6 +112,9 @@ interface DriveFile {
 }
 
 let folders: Map<string, string>;
+let slowFolders: Map<string, 'hang' | 'stuck'>;
+let folderSignals: Array<{ id: string; signal: AbortSignal }>;
+let unstick: Array<() => void>;
 let messages: Map<string, Message>;
 let files: Map<string, DriveFile>;
 let siteStatus: Map<string, number>;
@@ -194,6 +204,8 @@ const graph = {
           searchPosts.push(body);
           return { value: [{ hitsContainers: [{ hits: fileSearchHits.map((h) => ({ resource: { id: h.id, parentReference: { siteId: h.site, driveId: h.drive } } })) }] }] };
         }
+        const failed = failure();
+        if (failed) await failed;
         const f = fileOf(path);
         return { labels: f.label ? [{ sensitivityLabelId: f.label }] : [] };
       },
@@ -277,6 +289,9 @@ beforeEach(() => {
   delete process.env.DEFAULT_MAIL_DENY_FOLDERS;
   delete process.env.DEFAULT_SHAREPOINT_DENY_PATHS;
   folders = new Map([['inbox', 'Inbox'], ['hr', 'HR'], ['mine', 'Personal']]);
+  slowFolders = new Map();
+  folderSignals = [];
+  unstick = [];
   messages = new Map([
     ['m1', { folder: 'inbox', subject: 'Identity', from: 'jo@fabrikam.com', conversationId: 'c1', receivedDateTime: '2026-12-10T09:00:00Z', body: 'We plan the MFA rollout in January.\n\nConditional Access follows.' }],
     ['m2', { folder: 'inbox', subject: 'Lunch', from: 'sam@fabrikam.com', conversationId: 'c2', receivedDateTime: '2026-12-11T09:00:00Z', body: 'Lunch at noon?' }],
@@ -429,6 +444,54 @@ describe('the refusal table, one row at a time', () => {
     expect(ids(answer)).toEqual(['m1']);
     expect(answer.mayBeIncomplete).toBe(true);
     expect(download?.destroyed).toBe(true);
+  });
+
+  it('a label request that stalls past the deadline is cancelled', async () => {
+    setLiveReadTimeoutForTests(30);
+    mockLoadLabels.mockResolvedValue(new Set([ADMIN_LABEL]));
+    const labelPath = `/sites/${SITE_A}/drives/drive-1/items/f1/extractSensitivityLabels`;
+    failures.set(labelPath, 'hang');
+    backendFinds([fileHit(SITE_A, 'f1', 1), mailHit('m1', 2)]);
+    const answer = await ask();
+    expect(ids(answer)).toEqual(['m1']);
+    expect(answer.mayBeIncomplete).toBe(true);
+    expect(backend.forgets).toEqual([]);
+    const hung = requestSignals.filter((r) => r.path === labelPath);
+    expect(hung).toHaveLength(1);
+    expect(hung[0].signal.aborted).toBe(true);
+  });
+
+  it('a mail folder lookup that stalls past the deadline is cancelled', async () => {
+    setLiveReadTimeoutForTests(30);
+    messages.get('m2')!.folder = 'slow';
+    slowFolders.set('slow', 'hang');
+    backendFinds([mailHit('m1', 1), mailHit('m2', 2)]);
+    const answer = await ask();
+    expect(ids(answer)).toEqual(['m1']);
+    expect(answer.mayBeIncomplete).toBe(true);
+    const hung = folderSignals.filter((f) => f.id === 'slow');
+    expect(hung).toHaveLength(1);
+    expect(hung[0].signal.aborted).toBe(true);
+  });
+
+  it('a read whose work can\'t be cancelled keeps its place: never more than four reads in flight', async () => {
+    setLiveReadTimeoutForTests(30);
+    const hits: Candidate[] = [];
+    for (let i = 0; i < 8; i++) {
+      messages.set(`s${i}`, { ...messages.get('m1')!, folder: 'stuck', from: `p${i}@fabrikam.com`, conversationId: `sc-${i}` });
+      hits.push(mailHit(`s${i}`, i + 1, 0, 'stuck'));
+    }
+    slowFolders.set('stuck', 'stuck');
+    backendFinds([...hits, mailHit('m1', 9)]);
+    try {
+      const answer = await ask();
+      // Four reads took the four places and never gave them back; nothing else started, and every read timed out.
+      expect(reads.filter((r) => r.startsWith('/me/messages/'))).toHaveLength(4);
+      expect(answer.results).toEqual([]);
+      expect(answer.mayBeIncomplete).toBe(true);
+    } finally {
+      unstick.forEach((go) => go());
+    }
   });
 
   it('a label that can\'t be read: not returned, the index keeps it, and the answer may be incomplete', async () => {
@@ -637,6 +700,63 @@ describe('the keyword answer, and why', () => {
       delete process.env.IDENTITY_HEADER;
       __resetMeaningBackendForTests();
     }
+  });
+
+  describe('an index answer is read to a bound, before it is parsed', () => {
+    const tokenAnswer = () => new Response(JSON.stringify({ access_token: 't', expires_on: Math.floor(Date.now() / 1000) + 3600 }));
+    let indexAnswer: () => Response;
+
+    beforeEach(() => {
+      process.env.IDENTITY_ENDPOINT = 'http://169.254.0.1/msi/token';
+      process.env.IDENTITY_HEADER = 'h';
+      __resetMeaningBackendForTests();
+      jest.spyOn(globalThis, 'fetch').mockImplementation(async (input) => (String(input).startsWith('http://169.254.0.1/') ? tokenAnswer() : indexAnswer()));
+    });
+    afterEach(() => {
+      delete process.env.IDENTITY_ENDPOINT;
+      delete process.env.IDENTITY_HEADER;
+      __resetMeaningBackendForTests();
+    });
+
+    const find = () => {
+      const transport = httpsIndexTransport({ SEARCH_BY_MEANING_INDEX_URL: 'https://index.example.com', SEARCH_BY_MEANING_INDEX_AUDIENCE: 'api://index' });
+      return new IndexBackend(transport).find({ person: USER, question: QUESTION, partitions: [MAILBOX] }, AbortSignal.timeout(5000));
+    };
+
+    it('an answer within the bound is parsed', async () => {
+      indexAnswer = () => new Response(JSON.stringify({ contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [mailHit('m1', 1)], partitions: [] }));
+      expect(await find()).toEqual({ ok: true, candidates: [mailHit('m1', 1)], partitions: [] });
+    });
+
+    it('a chunked answer that never ends: the read stops at the bound, and the answer is by keyword', async () => {
+      let pulled = 0;
+      let cancelled = false;
+      const piece = new Uint8Array(64 * 1024).fill(0x20);
+      indexAnswer = () => new Response(new ReadableStream<Uint8Array>({
+        pull(c) {
+          pulled += piece.byteLength;
+          c.enqueue(piece);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      }));
+      expect(await find()).toEqual({ ok: false, fallback: 'unavailable' });
+      expect(cancelled).toBe(true);
+      expect(pulled).toBeLessThanOrEqual(MAX_INDEX_ANSWER_BYTES + 4 * piece.byteLength);
+    });
+
+    it('an answer whose declared length is over the bound is not read at all', async () => {
+      let pulled = 0;
+      indexAnswer = () => new Response(new ReadableStream<Uint8Array>({
+        pull(c) {
+          pulled++;
+          c.enqueue(new Uint8Array(16));
+        },
+      }), { headers: { 'content-length': String(MAX_INDEX_ANSWER_BYTES + 1) } });
+      expect(await find()).toEqual({ ok: false, fallback: 'unavailable' });
+      expect(pulled).toBeLessThanOrEqual(1);
+    });
   });
 });
 

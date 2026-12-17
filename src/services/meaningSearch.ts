@@ -41,7 +41,7 @@ import {
   FIND_TIMEOUT_MS, MAX_SITES_PER_QUESTION, QUESTION_MAX_CHARS,
   type Candidate, type FindOutcome, type ForgetItem, type KeywordOnlyReason, type MeaningBackend, type Partition, type PartitionReport,
 } from './meaningBackend.js';
-import { liveReadRule, LiveReader, type LiveItem, type LiveReadCode, type ReadTarget } from './meaningLiveRead.js';
+import { LIVE_READ_CONCURRENCY, liveReadRule, LiveReader, type LiveItem, type LiveReadCode, type ReadTarget } from './meaningLiveRead.js';
 import type { TextChunk } from './meaningLiveRead.js';
 
 type GraphLike = Pick<Client, 'api'>;
@@ -55,7 +55,7 @@ export const READ_PASS = 16;
 /** Most results from one sender, thread or document in the first pass. */
 export const PER_SOURCE_CAP = 3;
 /** Live reads running at once. */
-const READ_CONCURRENCY = 4;
+const READ_CONCURRENCY = LIVE_READ_CONCURRENCY;
 /** Keyword hits taken from each of mail and files. */
 const KEYWORD_HITS = 25;
 /** How long a site's "opens for this caller" answer is kept. */

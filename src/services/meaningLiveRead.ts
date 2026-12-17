@@ -163,13 +163,57 @@ function isThrottle(status: number | undefined): boolean {
 
 class LiveReadTimeout extends Error {}
 
+/** Live reads one search runs at once. */
+export const LIVE_READ_CONCURRENCY = 4;
+
 /**
- * `work` with a deadline. At the deadline the signal handed to `work` is
- * aborted, which cancels its Graph requests and destroys a file stream
- * mid-download, so a read given up on stops pulling bytes instead of running
- * on beside the reads started after it.
+ * Room for LIVE_READ_CONCURRENCY reads. A read holds its place until its work
+ * has actually finished, not until the caller stopped waiting for it, so the
+ * bound counts what is really in flight. Waiting for a place ends when the
+ * signal aborts.
  */
-async function withDeadline<T>(work: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+class InFlight {
+  private readonly waiting: Array<{ grant: () => void }> = [];
+  constructor(private free: number) {}
+
+  acquire(signal: AbortSignal): Promise<() => void> {
+    signal.throwIfAborted();
+    const release = (): void => {
+      const next = this.waiting.shift();
+      if (next) next.grant();
+      else this.free++;
+    };
+    if (this.free > 0) {
+      this.free--;
+      return Promise.resolve(release);
+    }
+    return new Promise((resolve, reject) => {
+      const entry = {
+        grant: (): void => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(release);
+        },
+      };
+      const onAbort = (): void => {
+        const i = this.waiting.indexOf(entry);
+        if (i >= 0) this.waiting.splice(i, 1);
+        reject(signal.reason);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.waiting.push(entry);
+    });
+  }
+}
+
+/**
+ * `work` with a deadline, run in one of `room`'s places. The deadline counts
+ * from the call, waiting for a place included. At the deadline the signal
+ * handed to `work` is aborted, which cancels its Graph requests and destroys a
+ * file stream mid-download. Anything inside `work` that can't be cancelled
+ * keeps its place until it ends, so a read given up on never runs beside more
+ * reads than the bound allows.
+ */
+async function withDeadline<T>(work: (signal: AbortSignal) => Promise<T>, ms: number, room: InFlight): Promise<T> {
   const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<never>((_, reject) => {
@@ -179,7 +223,14 @@ async function withDeadline<T>(work: (signal: AbortSignal) => Promise<T>, ms: nu
       reject(timeout);
     }, ms);
   });
-  const running = work(controller.signal);
+  const running = (async (): Promise<T> => {
+    const release = await room.acquire(controller.signal);
+    try {
+      return await work(controller.signal);
+    } finally {
+      release();
+    }
+  })();
   // Whatever the abandoned work throws after the deadline is nobody's concern.
   running.catch(() => undefined);
   try {
@@ -222,6 +273,7 @@ function validId(id: string): boolean {
 export class LiveReader {
   private readonly gate: LabelGate;
   private adminLabels: Promise<ReadonlySet<string> | null> | undefined;
+  private readonly room = new InFlight(LIVE_READ_CONCURRENCY);
 
   constructor(private readonly ctx: LiveReadContext) {
     this.gate = new LabelGate({
@@ -235,7 +287,7 @@ export class LiveReader {
 
   async read(target: ReadTarget, timeoutMs: number = readTimeoutMs): Promise<LiveRead> {
     try {
-      return await withDeadline((signal) => (target.type === 'message' ? this.readMessage(target.messageId, signal) : this.readFile(target, signal)), timeoutMs);
+      return await withDeadline((signal) => (target.type === 'message' ? this.readMessage(target.messageId, signal) : this.readFile(target, signal)), timeoutMs, this.room);
     } catch (err) {
       if (err instanceof LiveReadTimeout) return fail('read_timed_out');
       console.warn('[searchByMeaning] Live read failed:', err instanceof Error ? err.name : 'error');
@@ -287,11 +339,13 @@ export class LiveReader {
     signal.throwIfAborted();
     if (msg.parentFolderId) {
       try {
-        folderName = await resolveMailFolderName(this.ctx.graph as Client, msg.parentFolderId, '/me');
+        folderName = await resolveMailFolderName(this.ctx.graph as Client, msg.parentFolderId, '/me', signal);
       } catch (err) {
+        if (signal.aborted) throw err;
         return this.graphFailure(err, 'not_in_own_mailbox');
       }
     }
+    signal.throwIfAborted();
     const denied = await this.denyCode('mail', folderName);
     if (denied) return fail(denied);
 
@@ -354,7 +408,7 @@ export class LiveReader {
     // Nothing to cut: the label alone decides, judged as a listing judges a file.
     const withoutText = async (): Promise<LiveRead> => {
       signal.throwIfAborted();
-      const label = await this.gate.driveItemVerdict(this.ctx.graph, path, meta.name, size);
+      const label = await this.gate.driveItemVerdict(this.ctx.graph, path, meta.name, size, signal);
       if (label.kind === 'blocked') return fail(await this.labelBlockCode(label.labelId));
       if (label.kind === 'unreadable') return fail('label_unreadable');
       return { ok: true, item };

@@ -211,10 +211,12 @@ export function outlookLabelProperties(item: { singleValueExtendedProperties?: E
 }
 
 /** Graph's extractSensitivityLabels result, or a reason it can't be trusted. */
-async function extractDriveItemLabels(graph: GraphLike, itemPath: string): Promise<{ labels: string[] } | { unreadable: string }> {
+async function extractDriveItemLabels(graph: GraphLike, itemPath: string, signal?: AbortSignal): Promise<{ labels: string[] } | { unreadable: string }> {
+  signal?.throwIfAborted();
   try {
+    const request = graph.api(`${itemPath}/extractSensitivityLabels`);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const res: any = await graph.api(`${itemPath}/extractSensitivityLabels`).post(undefined);
+    const res: any = await (signal ? request.option('signal', signal) : request).post(undefined);
     const list = res?.value?.labels ?? res?.labels;
     if (!Array.isArray(list)) return { unreadable: 'Microsoft Graph returned no label result for the file' };
     const labels = list
@@ -287,11 +289,15 @@ export class LabelGate {
   /**
    * The verdict on a drive item, by what Graph reports and, where that can't
    * settle it, the item's own bytes (bounded), exactly as filterDriveItems
-   * judges a listed file. A refusal is audited.
+   * judges a listed file. A refusal is audited. `signal` cancels its Graph
+   * calls: the label request and any bounded download of the content.
    */
-  async driveItemVerdict(graph: GraphLike, itemPath: string, name: string | undefined, size?: number): Promise<LabelVerdict> {
+  async driveItemVerdict(graph: GraphLike, itemPath: string, name: string | undefined, size?: number, signal?: AbortSignal): Promise<LabelVerdict> {
     if (!(await this.active())) return { kind: 'allowed' };
-    return this.verdictOf(itemPath, await this.judgeDriveItem(graph, itemPath, name, undefined, undefined, size));
+    const refusal = await this.judgeDriveItem(graph, itemPath, name, undefined, undefined, size, signal);
+    // A verdict reached because the calls were cancelled is no verdict.
+    signal?.throwIfAborted();
+    return this.verdictOf(itemPath, refusal);
   }
 
   /**
@@ -326,15 +332,16 @@ export class LabelGate {
     bytes?: Buffer,
     alreadyReported?: { labels: string[] } | { unreadable: string },
     declaredSize?: number,
+    signal?: AbortSignal,
   ): Promise<Refusal> {
     // A policy that can't be read refuses everything; Graph needn't be asked.
     const unpoliced = await this.judge([]);
     if (unpoliced) return unpoliced;
-    const reported = alreadyReported ?? await extractDriveItemLabels(graph, itemPath);
+    const reported = alreadyReported ?? await extractDriveItemLabels(graph, itemPath, signal);
     const labels = 'labels' in reported ? [...reported.labels] : [];
     let unreadable = 'unreadable' in reported && isLabelCapableFile(name) ? reported.unreadable : undefined;
     if (!bytes && 'unreadable' in reported && !isLabelCapableFile(name)) {
-      const inspected = await this.inspectDriveContent(graph, itemPath, declaredSize);
+      const inspected = await this.inspectDriveContent(graph, itemPath, declaredSize, signal);
       if (inspected.kind === 'bytes') bytes = inspected.bytes;
       else if (inspected.kind === 'unreadable') unreadable = `${reported.unreadable}, and ${inspected.reason}`;
     }
@@ -356,11 +363,28 @@ export class LabelGate {
   }
 
   /** A drive file's content read for a label verdict only, bounded by labelInspectionMaxBytes. */
-  private async inspectDriveContent(graph: GraphLike, itemPath: string, declaredSize?: number): Promise<{ kind: 'plain' } | { kind: 'bytes'; bytes: Buffer } | { kind: 'unreadable'; reason: string }> {
+  private async inspectDriveContent(
+    graph: GraphLike,
+    itemPath: string,
+    declaredSize?: number,
+    signal?: AbortSignal,
+  ): Promise<{ kind: 'plain' } | { kind: 'bytes'; bytes: Buffer } | { kind: 'unreadable'; reason: string }> {
     const limit = labelInspectionMaxBytes();
     try {
-      const r = await this.slots.run(async () =>
-        readForInspection((await graph.api(`${itemPath}/content`).getStream()) as AsyncIterable<unknown>, limit, { plainStops: true, declaredSize }));
+      const r = await this.slots.run(async () => {
+        signal?.throwIfAborted();
+        const request = graph.api(`${itemPath}/content`);
+        const stream = (await (signal ? request.option('signal', signal) : request).getStream()) as AsyncIterable<unknown> & { destroy?: (err?: Error) => void };
+        // An abort mid-download destroys the stream, so the read stops pulling bytes.
+        const onAbort = (): void => stream.destroy?.(signal?.reason instanceof Error ? signal.reason : new Error('aborted'));
+        signal?.addEventListener('abort', onAbort, { once: true });
+        try {
+          signal?.throwIfAborted();
+          return await readForInspection(stream, limit, { plainStops: true, declaredSize });
+        } finally {
+          signal?.removeEventListener('abort', onAbort);
+        }
+      });
       if (r.kind === 'too-large') return { kind: 'unreadable', reason: `its content is over the ${limit}-byte limit for checking a label` };
       return r;
     } catch {
@@ -381,14 +405,15 @@ export class LabelGate {
    * the label inside the bytes after it, before anything is returned. Both are
    * checked for every file, not only those with a label-capable name.
    * `read.limit` narrows the byte cap below MAX_READ_FILE_BYTES, and
-   * `read.signal` cancels the download (readDriveFileContent).
+   * `read.signal` cancels the label request and the download (readDriveFileContent).
    */
   async readDriveFile(graph: GraphLike, itemPath: string, metadata: DriveFileMetadata, read: { limit?: number; signal?: AbortSignal } = {}): Promise<Buffer> {
     const limit = read.limit ?? maxReadFileBytes();
     if (!(await this.active())) return readDriveFileContent(graph, `${itemPath}/content`, metadata, limit, read.signal);
     const unpoliced = await this.judge([]);
     if (unpoliced) this.refuse(itemPath, unpoliced);
-    const reported = await extractDriveItemLabels(graph, itemPath);
+    const reported = await extractDriveItemLabels(graph, itemPath, read.signal);
+    read.signal?.throwIfAborted();
     // A blocked label Graph reports stops the read before a byte is pulled.
     const early = await this.judge('labels' in reported ? reported.labels : []);
     if (early) this.refuse(itemPath, early);

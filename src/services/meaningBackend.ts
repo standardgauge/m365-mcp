@@ -39,6 +39,13 @@ export const FIND_TIMEOUT_MS = 10_000;
 export const FORGET_TIMEOUT_MS = 3_000;
 /** Most items in one forget call. */
 export const MAX_FORGET_ITEMS = 50;
+/**
+ * Most bytes of an index answer this server reads, decompressed. A full find
+ * answer (MAX_CANDIDATES candidates and a report per partition, every id at
+ * its longest) is well under a quarter of it. A longer answer is the index
+ * being unavailable, found while the body streams, before any of it is parsed.
+ */
+export const MAX_INDEX_ANSWER_BYTES = 1024 * 1024;
 
 /** One partition of the index: the caller's own mailbox, or one site. */
 export type Partition = { kind: 'mailbox'; owner: string } | { kind: 'site'; site: string };
@@ -144,9 +151,44 @@ export function httpsIndexTransport(env: NodeJS.ProcessEnv = process.env): Index
       signal,
       redirect: 'error',
     });
-    if (!res.ok) throw new Error(`index answered HTTP ${res.status}`);
-    return res.json();
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(`index answered HTTP ${res.status}`);
+    }
+    return readBoundedJson(res, MAX_INDEX_ANSWER_BYTES);
   };
+}
+
+/** The answer is longer than this server reads. */
+export class IndexAnswerTooLarge extends Error {}
+
+/**
+ * Parse a response's JSON body, reading at most `max` bytes of it. The bytes
+ * are counted as they arrive (after fetch has decompressed them), so neither a
+ * missing or false content-length nor a chunked body can raise the bound; past
+ * it the body is cancelled and nothing is parsed.
+ */
+export async function readBoundedJson(res: Response, max: number): Promise<unknown> {
+  const declared = Number(res.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > max) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new IndexAnswerTooLarge();
+  }
+  if (!res.body) throw new Error('index answered with no body');
+  const reader = res.body.getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => undefined);
+      throw new IndexAnswerTooLarge();
+    }
+    parts.push(value);
+  }
+  return JSON.parse(Buffer.concat(parts, total).toString('utf8')) as unknown;
 }
 
 /**
