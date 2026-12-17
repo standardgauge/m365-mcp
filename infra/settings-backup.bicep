@@ -232,11 +232,16 @@ resource noSnapshotAlert 'Microsoft.Insights/scheduledQueryRules@2023-03-15-prev
 // service's record, not the app's, so the alert below still fires when the app
 // writes nothing at all: stopped, failing before it can audit, or running with
 // SETTINGS_BACKUP_BLOB_ENDPOINT unset.
+//
+// Dedicated sends the rows to the resource-specific StorageBlobLogs table the
+// alert reads. Left unset, the API's default is the AzureDiagnostics table,
+// where the alert would count nothing.
 resource snapshotWriteLogs 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = if (!empty(logAnalyticsWorkspaceId)) {
   scope: blobService
   name: 'snapshot-writes'
   properties: {
     workspaceId: logAnalyticsWorkspaceId
+    logAnalyticsDestinationType: 'Dedicated'
     logs: [
       {
         category: 'StorageWrite'
@@ -247,7 +252,9 @@ resource snapshotWriteLogs 'Microsoft.Insights/diagnosticSettings@2021-05-01-pre
 }
 
 // Fires when no snapshot has been stored for staleSnapshotHours, whatever the
-// cause, and resolves on its own at the first evaluation that finds one.
+// cause, and resolves on its own once snapshots are logged again. A stateful
+// log alert resolves only after more than one healthy evaluation, so at a
+// 15-minute frequency that is about 30 to 45 minutes after the next snapshot.
 // Count of no rows is 0, so a silent app, a missing role or logs that stop
 // arriving all fire it rather than leave it quiet.
 //

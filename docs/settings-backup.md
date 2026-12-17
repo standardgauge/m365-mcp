@@ -188,17 +188,19 @@ the alert](operations-runbook.md#who-the-alert-reaches)).
   expect it 5 to 25 minutes after the change. The change marker it is checked
   against lives in the `settingsBackupState` table, which is status, not a
   setting.
-- `<account>-snapshot-stale`. Fires when no snapshot has been stored for
-  three hours (`staleSnapshotHours`). It reads the storage account's own log
-  of successful blob writes (`StorageBlobLogs`, sent to the workspace by a
-  diagnostic setting on the account), not anything the app reports, so it
-  fires when the app writes nothing at all: stopped, failing before it can
-  audit, unable to reach storage, or running with
-  `SETTINGS_BACKUP_BLOB_ENDPOINT` unset. Logs that stop arriving fire it too.
-  It is evaluated every 15 minutes and resolves on its own at the first
-  evaluation that finds a snapshot. Log rows arrive several minutes after the
-  write; a three-hour window holds two hourly snapshots more than it needs,
-  so that delay cannot make it fire while snapshots are being written.
+- `<account>-snapshot-stale`. Fires when no snapshot has been stored for three
+  hours (`staleSnapshotHours`). It reads the storage account's own log of
+  successful blob writes (`StorageBlobLogs`, sent to the workspace by a
+  diagnostic setting on the account that writes to the resource-specific
+  table), not anything the app reports, so it fires when the app writes
+  nothing at all: stopped, failing before it can audit, unable to reach
+  storage, or running with `SETTINGS_BACKUP_BLOB_ENDPOINT` unset. Logs that
+  stop arriving fire it too. It is evaluated every 15 minutes and resolves on
+  its own once snapshots are logged again. Azure resolves a stateful log alert
+  only after more than one healthy evaluation, so that takes about 30 to 45
+  minutes. Log rows arrive several minutes after the write; a three-hour
+  window holds two hourly snapshots more than it needs, so that delay cannot
+  make it fire while snapshots are being written.
 
 Right after the module is first applied to an existing install the stale rule
 has no write log to read yet, so it fires once and clears after the next

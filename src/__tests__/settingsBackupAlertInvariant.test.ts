@@ -28,6 +28,10 @@ describe('settings backup stale-snapshot alert', () => {
     expect(logs).toMatch(/category: 'StorageWrite'\s*\n\s*enabled: true/);
   });
 
+  it('writes to the StorageBlobLogs table the alert reads, not AzureDiagnostics', () => {
+    expect(logs).toMatch(/^\s*logAnalyticsDestinationType: 'Dedicated'$/m);
+  });
+
   it('reads the storage write log, not the app audit table', () => {
     expect(alert).toMatch(/query: 'StorageBlobLogs \|/);
     expect(alert).toMatch(/OperationName == "PutBlob"/);

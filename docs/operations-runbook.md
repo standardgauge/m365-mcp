@@ -654,8 +654,9 @@ hours. Work down this list:
    setting `snapshot-writes` on the account's blob service is missing or
    pointed elsewhere. Redeploy the module to put it back.
 
-The alert resolves on its own within about 15 minutes of the next snapshot
-being logged. Take one from the console once the cause is fixed.
+The alert resolves on its own about 30 to 45 minutes after the next snapshot
+is logged: Azure resolves a log alert only after more than one healthy
+15-minute evaluation. Take one from the console once the cause is fixed.
 
 ### Restoring
 
