@@ -36,7 +36,8 @@ forward on its image alone.
   with no ingress, no secrets and a managed identity of its own, and the
   optional `SYNC_COPY_APP_NAME` deploy variable rolls it forward with each
   deploy. A new CI check, `scripts/sync-identity-check.js`, fails if the
-  answering app is given that identity or any Graph application permission.
+  answering app is given that identity or any Graph application permission,
+  including by renaming one of the answering app's own identities to it.
   With the option off, routes, tools and template output are unchanged. The
   Functions worker's entry point is now `dist/startup/main.js`, which loads
   the same function files the old glob did.

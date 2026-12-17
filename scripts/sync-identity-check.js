@@ -11,10 +11,16 @@
  *
  *   1. The sync identity is declared in infra/sync-copy.bicep and nowhere else,
  *      and no other template reads its id or principal back from the module.
- *   2. Every other Container App in infra/ (the answering app) carries only the
- *      identities it carried before: the image-pull identity, the runtime
- *      identity and its system-assigned identity. Every `identity:` it names,
- *      on a registry or a Key Vault reference, is one of those.
+ *   2. Every other Container App in infra/ (the answering app) carries exactly
+ *      the identities it carried before, no more and no fewer: the image-pull
+ *      identity, the runtime identity and its system-assigned identity. Every
+ *      `identity:` it names, on a registry or a Key Vault reference, is one of
+ *      those. Matching the symbol text is not enough, since a symbol is only a
+ *      name for a declaration, so each symbol must resolve, in the same file,
+ *      to one unconditional user-assigned identity declared there (not
+ *      `existing`, not in a loop) whose name is exactly the literal it has
+ *      today. Those names and the sync identity's end in different suffixes,
+ *      so no value of appName makes one equal another (see `distinct`).
  *   3. No template other than the sync module grants or declares a Graph
  *      application permission: no Microsoft Graph Bicep resource, app role
  *      assignment, required resource access or Graph app id, and no deployment
@@ -22,7 +28,11 @@
  *      sync module a Graph resource is allowed only if its principal is the
  *      sync identity.
  *   4. The sync app itself has no ingress, no secrets, MCP_RUN_MODE=sync, the
- *      host's landing page off, and only the image-pull identity and its own.
+ *      host's landing page off, and exactly the image-pull identity and its
+ *      own. Its own resolves the same way: one unconditional declaration named
+ *      exactly '${appName}-sync'. The image-pull identity is a parameter, so
+ *      every template deploying the module must pass it the resolved
+ *      acrPullIdentity and nothing else.
  *   5. The templates that deploy it do so only behind `syncCopy`, which
  *      defaults to false.
  *
@@ -42,12 +52,29 @@ const SYNC_MODULE = 'sync-copy.bicep';
 const SYNC_IDENTITY_SYMBOL = 'syncIdentity';
 const SYNC_IDENTITY_OUTPUTS = ['identityPrincipalId', 'identityClientId'];
 
-// What the answering app may carry. Its identities as declared today.
-const ANSWERING_IDENTITY_TYPES = ['SystemAssigned, UserAssigned', 'SystemAssigned', 'UserAssigned'];
+// What the answering app carries: exactly these, as declared today.
+const ANSWERING_IDENTITY_TYPE = 'SystemAssigned, UserAssigned';
 const ANSWERING_USER_IDENTITIES = ['${acrPullIdentity.id}', '${runtimeIdentity.id}'];
 const ANSWERING_IDENTITY_REFS = ['acrPullIdentity.id', 'runtimeIdentity.id', "'system'"];
 
+// What each identity symbol must resolve to: the exact `name:` of the one
+// user-assigned identity it declares. The answering symbols are checked in
+// every template with an answering app or a sync module; the sync symbol in
+// the sync module.
+const ANSWERING_IDENTITY_NAMES = {
+  acrPullIdentity: "'${appName}-acr-pull'",
+  runtimeIdentity: "'${appName}-runtime'",
+};
+const SYNC_IDENTITY_NAME = "'${appName}-sync'";
+
+// What the sync app carries: exactly these.
+const SYNC_IDENTITY_TYPE = 'UserAssigned';
 const SYNC_USER_IDENTITIES = ['${acrPullIdentityId}', '${syncIdentity.id}'];
+const SYNC_IDENTITY_REFS = ['acrPullIdentityId'];
+// The module parameter that names the sync app's image-pull identity, and the
+// only value a deploying template may pass it.
+const SYNC_PULL_PARAM = 'acrPullIdentityId';
+const SYNC_PULL_VALUE = 'acrPullIdentity.id';
 
 const GRAPH_APP_ID = '00000003-0000-0000-c000-000000000000';
 
@@ -163,10 +190,11 @@ function declarations(src) {
       type: m[1] === 'resource' ? target.split('@')[0] : null,
       path: m[1] === 'module' ? target : null,
       existing: /\bexisting\b/.test(head),
+      loop: /\[\s*for\b/.test(head),
       condition: (head.match(/=\s*if\s*\((.*)\)/) || [])[1] || null,
       code: code.slice(start, end),
       src: src.slice(start, end),
-      line: src.slice(0, m.index).split('\n').length + 1,
+      line: src.slice(0, m.index + m[0].indexOf(m[1])).split('\n').length,
     });
   }
   return { code, found };
@@ -208,6 +236,98 @@ function identityRefs(decl) {
   });
 }
 
+/**
+ * The properties at the top level of the object whose `{` is at `open` in the
+ * lexed code, as a map from key to its value in source, trimmed, with any
+ * trailing comment dropped. A value that opens a block is its first line only.
+ * Lexed code and source line up character for character, so offsets found in
+ * one apply to the other.
+ */
+function topProps(code, src, open) {
+  const { end } = block(code, open);
+  const props = new Map();
+  let depth = 0;
+  for (let j = open + 1; j < end - 1; j += 1) {
+    const c = code[j];
+    if (c === '{' || c === '[' || c === '(') depth += 1;
+    else if (c === '}' || c === ']' || c === ')') depth -= 1;
+    else if (c === '\n' && depth === 0) {
+      const m = code.slice(j + 1, end - 1).match(/^[ \t]*(\w+)[ \t]*:[ \t]*/);
+      if (!m) continue;
+      const from = j + 1 + m[0].length;
+      let to = code.indexOf('\n', from);
+      if (to === -1 || to > end - 1) to = end - 1;
+      while (to > from && /\s/.test(code[to - 1])) to -= 1;
+      const value = src.slice(from, to);
+      // A repeated key is ambiguous; keep every value so a check can refuse it.
+      props.set(m[1], props.has(m[1]) ? [...[].concat(props.get(m[1])), value] : value);
+    }
+  }
+  return props;
+}
+
+/** Top-level properties of a declaration's body. */
+function declProps(decl) {
+  return topProps(decl.code, decl.src, 0);
+}
+
+/**
+ * Whether two names `'${<anything>}<a>'` and `'${<anything>}<b>'` can never be
+ * equal, whatever the interpolated prefixes are: true when neither suffix ends
+ * with the other. This is what proves an answering identity is never the sync
+ * identity, rather than trusting that their symbols differ.
+ */
+function distinct(a, b) {
+  const suffix = (name) => {
+    const m = name.match(/^'\$\{\w+\}([^'$]+)'$/);
+    return m ? m[1] : null;
+  };
+  const x = suffix(a);
+  const y = suffix(b);
+  return x !== null && y !== null && !x.endsWith(y) && !y.endsWith(x);
+}
+
+/**
+ * Prove `symbol` in this file resolves to exactly one unconditional
+ * user-assigned identity declared here, named exactly `name`. Returns the
+ * problems, each without the file prefix.
+ */
+function resolveIdentity(found, symbol, name) {
+  const decls = found.filter((d) => d.symbol === symbol);
+  if (decls.length !== 1) return [`'${symbol}' must be declared exactly once in this file, found ${decls.length}`];
+  const d = decls[0];
+  const at = `line ${d.line}: '${symbol}'`;
+  const problems = [];
+  if (d.type !== 'Microsoft.ManagedIdentity/userAssignedIdentities') {
+    problems.push(`${at} must be a Microsoft.ManagedIdentity/userAssignedIdentities resource, is ${d.type || `a ${d.kind}`}`);
+    return problems;
+  }
+  if (d.existing) problems.push(`${at} is an 'existing' reference; it must be declared here so what it names is known`);
+  if (d.condition !== null) problems.push(`${at} is conditional (if (${d.condition})); it must be declared unconditionally`);
+  if (d.loop) problems.push(`${at} is declared in a loop; it must be one identity`);
+  const props = declProps(d);
+  const actual = props.get('name');
+  if (actual !== name) {
+    problems.push(`${at} is named ${Array.isArray(actual) ? actual.join(' and ') : actual || 'nothing'}, expected exactly ${name}; only the exact names prove the answering and sync identities apart`);
+  }
+  if (props.has('scope')) problems.push(`${at} sets a scope; it must be declared in the deployment's own resource group`);
+  return problems;
+}
+
+/** Problems with a list of identity keys that is not exactly `expected`, as a multiset. */
+function exactKeys(keys, expected, who) {
+  const problems = [];
+  for (const k of new Set(keys)) {
+    if (!expected.includes(k)) problems.push(`${who} carries identity '${k}'; it may carry only ${expected.join(' and ')}`);
+  }
+  for (const k of expected) {
+    const count = keys.filter((x) => x === k).length;
+    if (count === 0) problems.push(`${who} does not carry identity '${k}'; it must carry exactly ${expected.join(' and ')}`);
+    if (count > 1) problems.push(`${who} lists identity '${k}' ${count} times`);
+  }
+  return problems;
+}
+
 function identityType(identity) {
   const m = identity.src.match(/\btype:\s*'([^']*)'/);
   return m ? m[1] : null;
@@ -230,6 +350,15 @@ function checkTemplates(files) {
   const problems = [];
   const fail = (file, msg) => problems.push(`${file}: ${msg}`);
   const names = Object.keys(files).filter((f) => f.endsWith('.bicep')).sort();
+
+  // The names are what keeps the identities apart, so prove it on the
+  // constants too: an edit that made two of them collide fails here.
+  const allNames = [...Object.values(ANSWERING_IDENTITY_NAMES), SYNC_IDENTITY_NAME];
+  for (let a = 0; a < allNames.length; a += 1) {
+    for (let b = a + 1; b < allNames.length; b += 1) {
+      if (!distinct(allNames[a], allNames[b])) fail('sync-identity-check.js', `identity names ${allNames[a]} and ${allNames[b]} can resolve to the same identity`);
+    }
+  }
 
   if (!names.includes(SYNC_MODULE)) {
     fail(SYNC_MODULE, 'missing; the check has nothing to hold the identity to');
@@ -285,10 +414,12 @@ function checkTemplates(files) {
         fail(file, 'the sync app has no identity block');
         continue;
       }
-      if (identityType(id) !== 'UserAssigned') fail(file, `the sync app's identity type is '${identityType(id)}', expected 'UserAssigned'`);
-      for (const k of userIdentityKeys(id)) {
-        if (!SYNC_USER_IDENTITIES.includes(k)) fail(file, `the sync app carries identity '${k}'`);
+      if (identityType(id) !== SYNC_IDENTITY_TYPE) fail(file, `the sync app's identity type is '${identityType(id)}', expected '${SYNC_IDENTITY_TYPE}'`);
+      for (const p of exactKeys(userIdentityKeys(id), SYNC_USER_IDENTITIES, 'the sync app')) fail(file, p);
+      for (const ref of identityRefs(app)) {
+        if (!SYNC_IDENTITY_REFS.includes(ref)) fail(file, `the sync app uses identity '${ref}'`);
       }
+      for (const p of resolveIdentity(found, SYNC_IDENTITY_SYMBOL, SYNC_IDENTITY_NAME)) fail(file, p);
       continue;
     }
 
@@ -305,24 +436,35 @@ function checkTemplates(files) {
       }
     }
 
-    // 5. Off by default.
+    // 5. Off by default. And 4: the sync app's image-pull identity is the
+    // resolved acrPullIdentity, not whatever a caller passes.
     for (const mod of syncModules) {
       if (mod.condition !== 'syncCopy') fail(file, `line ${mod.line}: the sync copy is deployed without 'if (syncCopy)'`);
       if (!/^param syncCopy bool = false$/m.test(src)) fail(file, "deploys the sync copy but 'param syncCopy bool = false' is missing");
+      const at = mod.code.search(/\n\s*params:\s*\{/);
+      const passed = at === -1 ? undefined : topProps(mod.code, mod.src, mod.code.indexOf('{', at)).get(SYNC_PULL_PARAM);
+      if (passed !== SYNC_PULL_VALUE) {
+        fail(file, `line ${mod.line}: the sync copy is passed ${SYNC_PULL_PARAM}: ${passed || '(nothing)'}, expected exactly ${SYNC_PULL_VALUE}`);
+      }
     }
 
-    // 2. The answering app keeps its own identities and no others.
-    for (const app of apps) {
-      if (app.existing) continue;
+    // 2. The answering app keeps exactly its own identities, and each symbol
+    // it names resolves to the identity it names today.
+    const answeringApps = apps.filter((app) => !app.existing);
+    if (answeringApps.length || syncModules.length) {
+      for (const [symbol, name] of Object.entries(ANSWERING_IDENTITY_NAMES)) {
+        for (const p of resolveIdentity(found, symbol, name)) fail(file, p);
+      }
+    }
+    for (const app of answeringApps) {
+      const who = `line ${app.line}: Container App '${app.symbol}'`;
       const id = identityBlock(app);
-      if (id) {
+      if (!id) {
+        fail(file, `${who} has no identity block; it must carry exactly ${ANSWERING_USER_IDENTITIES.join(' and ')}`);
+      } else {
         const type = identityType(id);
-        if (!ANSWERING_IDENTITY_TYPES.includes(type)) fail(file, `line ${app.line}: Container App '${app.symbol}' identity type '${type}'`);
-        for (const k of userIdentityKeys(id)) {
-          if (!ANSWERING_USER_IDENTITIES.includes(k)) {
-            fail(file, `line ${app.line}: Container App '${app.symbol}' carries identity '${k}'; the answering app may carry only ${ANSWERING_USER_IDENTITIES.join(' and ')}`);
-          }
-        }
+        if (type !== ANSWERING_IDENTITY_TYPE) fail(file, `${who} identity type '${type}', expected '${ANSWERING_IDENTITY_TYPE}'`);
+        for (const p of exactKeys(userIdentityKeys(id), ANSWERING_USER_IDENTITIES, who)) fail(file, p);
       }
       for (const ref of identityRefs(app)) {
         if (!ANSWERING_IDENTITY_REFS.includes(ref)) {
@@ -392,4 +534,4 @@ if (require.main === module) {
   console.log('sync identity check: the answering app carries no sync identity and no Graph application permission');
 }
 
-module.exports = { checkTemplates, readInfra, lex };
+module.exports = { checkTemplates, readInfra, lex, distinct };

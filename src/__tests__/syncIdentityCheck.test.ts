@@ -13,9 +13,10 @@ import { join } from 'path';
 interface Check {
   checkTemplates: (files: Record<string, string>) => string[];
   readInfra: (dir: string) => Record<string, string>;
+  distinct: (a: string, b: string) => boolean;
 }
 
-const { checkTemplates, readInfra } = require('../../scripts/sync-identity-check.js') as Check;
+const { checkTemplates, readInfra, distinct } = require('../../scripts/sync-identity-check.js') as Check;
 
 const root = join(__dirname, '..', '..');
 const real = readInfra(join(root, 'infra'));
@@ -120,6 +121,71 @@ describe('sync identity check', () => {
       expect(checkTemplates(files)).toEqual([expect.stringMatching(/deployment script 'grant'/)]);
     });
 
+    // The allowed symbols are only names. These prove the check
+    // follows them to what they declare, and holds the set exactly.
+    it('renames the runtime identity to the sync identity when syncCopy is on', () => {
+      const files = withEdit(file, "name: '${appName}-runtime'", "name: syncCopy ? '${appName}-sync' : '${appName}-runtime'");
+      expect(checkTemplates(files)).toEqual([
+        expect.stringMatching(new RegExp(`^${file}: line \\d+: 'runtimeIdentity' is named syncCopy \\? .*expected exactly '\\$\\{appName\\}-runtime'`)),
+      ]);
+    });
+
+    it('names the image-pull identity anything but its own name', () => {
+      const files = withEdit(file, "name: '${appName}-acr-pull'", "name: '${appName}-acr-pull-sync'");
+      expect(checkTemplates(files)).toEqual(
+        expect.arrayContaining([expect.stringMatching(/'acrPullIdentity' is named '\$\{appName\}-acr-pull-sync', expected exactly/)]),
+      );
+    });
+
+    it('declares the runtime identity conditionally, in a loop, or as an existing reference', () => {
+      const decl = "resource runtimeIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' =";
+      expect(checkTemplates(withEdit(file, `${decl} {`, `${decl} if (!syncCopy) {`))).toEqual([expect.stringMatching(/'runtimeIdentity' is conditional/)]);
+      const loop = withEdit(file, `${decl} {`, `${decl} [for i in range(0, 1): {`);
+      loop[file] = loop[file].replace(/(name: '\$\{appName\}-runtime'\n\s*location: location\n)\}/, '$1}]');
+      expect(checkTemplates(loop)).toEqual(expect.arrayContaining([expect.stringMatching(/'runtimeIdentity' is declared in a loop/)]));
+      expect(checkTemplates(withEdit(file, `${decl} {`, `${decl.replace(' =', ' existing =')} {`))).toEqual(
+        expect.arrayContaining([expect.stringMatching(/'runtimeIdentity' is an 'existing' reference/)]),
+      );
+    });
+
+    it('declares the runtime identity in another scope', () => {
+      const files = withEdit(file, "name: '${appName}-runtime'\n  location: location", "name: '${appName}-runtime'\n  scope: resourceGroup('elsewhere')\n  location: location");
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/'runtimeIdentity' sets a scope/)]);
+    });
+
+    it('does not declare the runtime identity it names', () => {
+      const files = withEdit(file, 'resource runtimeIdentity ', 'resource runtimeIdentityRenamed ');
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/'runtimeIdentity' must be declared exactly once in this file, found 0/)]);
+    });
+
+    it('drops one of its own identities', () => {
+      const files = withEdit(file, /\n\s*'\$\{runtimeIdentity\.id\}': \{\}(?=\n\s*\}\n\s*\})/, '');
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/does not carry identity '\$\{runtimeIdentity\.id\}'/)]);
+    });
+
+    it('lists one of its own identities twice', () => {
+      const files = withEdit(file, ANSWERING_IDENTITIES, `$1\n      '\${runtimeIdentity.id}': {}`);
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/lists identity '\$\{runtimeIdentity\.id\}' 2 times/)]);
+    });
+
+    it('has no identity block, or another identity type', () => {
+      expect(checkTemplates(withEdit(file, "type: 'SystemAssigned, UserAssigned'", "type: 'SystemAssigned'"))).toEqual([
+        expect.stringMatching(/identity type 'SystemAssigned', expected 'SystemAssigned, UserAssigned'/),
+      ]);
+      const noBlock = withEdit(file, /\n {2}identity: \{\n\s*type: 'SystemAssigned, UserAssigned'\n\s*userAssignedIdentities: \{\n(\s*'[^']*': \{\}\n)+\s*\}\n\s*\}/, '');
+      expect(checkTemplates(noBlock)).toEqual(expect.arrayContaining([expect.stringMatching(/has no identity block/)]));
+    });
+
+    it('passes the sync copy any image-pull identity but acrPullIdentity', () => {
+      const files = withEdit(file, 'acrPullIdentityId: acrPullIdentity.id', 'acrPullIdentityId: runtimeIdentity.id');
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/the sync copy is passed acrPullIdentityId: runtimeIdentity\.id, expected exactly acrPullIdentity\.id/)]);
+    });
+
+    it('deploys the sync copy without passing the image-pull identity', () => {
+      const files = withEdit(file, /\n\s*acrPullIdentityId: acrPullIdentity\.id/, '');
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/the sync copy is passed acrPullIdentityId: \(nothing\)/)]);
+    });
+
     it('deploys the sync copy without the option, or with it on by default', () => {
       expect(checkTemplates(withEdit(file, "module syncCopyApp 'sync-copy.bicep' = if (syncCopy) {", "module syncCopyApp 'sync-copy.bicep' = {"))).toEqual([
         expect.stringMatching(/deployed without 'if \(syncCopy\)'/),
@@ -168,6 +234,25 @@ describe('sync identity check', () => {
       expect(checkTemplates(files)).toEqual([expect.stringMatching(/landing page/)]);
     });
 
+    it('fails when it does not carry its own identity', () => {
+      const files = withEdit(file, /\n\s*'\$\{syncIdentity\.id\}': \{\}/, '');
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/the sync app does not carry identity '\$\{syncIdentity\.id\}'/)]);
+    });
+
+    it('fails when its identity is named like an answering one, or conditionally', () => {
+      expect(checkTemplates(withEdit(file, "name: '${appName}-sync'", "name: '${appName}-runtime'"))).toEqual([
+        expect.stringMatching(/'syncIdentity' is named '\$\{appName\}-runtime', expected exactly '\$\{appName\}-sync'/),
+      ]);
+      expect(checkTemplates(withEdit(file, "name: '${appName}-sync'", "name: useRuntime ? '${appName}-runtime' : '${appName}-sync'"))).toEqual([
+        expect.stringMatching(/'syncIdentity' is named useRuntime \?/),
+      ]);
+    });
+
+    it('fails when it pulls its image with another identity', () => {
+      const files = withEdit(file, 'identity: acrPullIdentityId', 'identity: syncIdentity.id');
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/the sync app uses identity 'syncIdentity\.id'/)]);
+    });
+
     it('fails when it carries another identity, or a system-assigned one', () => {
       expect(checkTemplates(withEdit(file, "'${syncIdentity.id}': {}", "'${syncIdentity.id}': {}\n      '${runtimeIdentityId}': {}"))).toEqual([
         expect.stringMatching(/the sync app carries identity '\$\{runtimeIdentityId\}'/),
@@ -182,6 +267,18 @@ describe('sync identity check', () => {
       delete files[file];
       expect(checkTemplates(files)).toEqual([expect.stringMatching(/^sync-copy\.bicep: missing/)]);
     });
+  });
+
+  it('proves the identity names apart for any appName', () => {
+    expect(distinct("'${appName}-runtime'", "'${appName}-sync'")).toBe(true);
+    expect(distinct("'${appName}-acr-pull'", "'${appName}-sync'")).toBe(true);
+    expect(distinct("'${appName}-acr-pull'", "'${appName}-runtime'")).toBe(true);
+    // A suffix that ends another can collide: appName 'a-x' gives 'a-x-sync'.
+    expect(distinct("'${appName}-x-sync'", "'${appName}-sync'")).toBe(false);
+    expect(distinct("'${appName}-sync'", "'${appName}-sync'")).toBe(false);
+    // Anything but a literal suffix proves nothing.
+    expect(distinct("syncCopy ? '${appName}-sync' : '${appName}-runtime'", "'${appName}-sync'")).toBe(false);
+    expect(distinct("'${appName}'", "'${appName}-sync'")).toBe(false);
   });
 
   it('runs in CI', () => {
