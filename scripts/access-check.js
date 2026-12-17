@@ -283,9 +283,29 @@ function statusOf(checks) {
   return 0;
 }
 
+const NOT_HTTPS = 'the server URL must be an https:// base URL with no user, query or fragment: both agent keys are sent to it as Bearer credentials';
+
+/**
+ * The server's base URL, without a trailing slash, or null when it is not one
+ * the keys may be sent to. Only https: plaintext would put both agent keys on
+ * the wire, and a user, query or fragment means the URL is not what it looks
+ * like.
+ */
+function httpsBase(baseUrl) {
+  let url;
+  try {
+    url = new URL(String(baseUrl));
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
+  return `${url.origin}${url.pathname}`.replace(/\/+$/, '');
+}
+
 /** An `ask` over HTTP, one agent key per person. */
 function httpAsk({ baseUrl, keys, fetchImpl = fetch }) {
-  const base = baseUrl.replace(/\/+$/, '');
+  const base = httpsBase(baseUrl);
+  if (!base) throw new Error(`access-check: ${NOT_HTTPS}`);
   let rpcId = 0;
   return async (person, question) => {
     const body = { jsonrpc: '2.0', id: ++rpcId, method: 'tools/call', params: { name: 'search_by_meaning', arguments: { question } } };
@@ -319,13 +339,14 @@ function httpAsk({ baseUrl, keys, fetchImpl = fetch }) {
 
 /** Check, before any question, that the two keys are two different people and both can call the tool. */
 async function preflight({ baseUrl, keys, fetchImpl = fetch }) {
-  const base = baseUrl.replace(/\/+$/, '');
+  const base = httpsBase(baseUrl);
+  if (!base) return NOT_HTTPS;
   const owners = new Map();
   for (const person of PEOPLE) {
     const auth = { authorization: `Bearer ${person === 'a' ? keys.a : keys.b}` };
     let me = null;
     try {
-      const res = await fetchImpl(`${base}/api/auth/me`, { headers: auth, signal: AbortSignal.timeout(60_000) });
+      const res = await fetchImpl(`${base}/api/auth/me`, { headers: auth, redirect: 'manual', signal: AbortSignal.timeout(60_000) });
       me = res.status === 200 ? await res.json() : null;
     } catch { me = null; }
     if (!me || typeof me.userId !== 'string') return `the server did not resolve key ${person} to a person (GET /api/auth/me)`;
@@ -336,6 +357,7 @@ async function preflight({ baseUrl, keys, fetchImpl = fetch }) {
         method: 'POST',
         headers: { ...auth, 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+        redirect: 'manual',
         signal: AbortSignal.timeout(60_000),
       });
       tools = res.status === 200 ? (await res.json())?.result?.tools : null;
@@ -372,7 +394,12 @@ async function main(argv, env = process.env, deps = {}) {
   const [baseUrl, planPath] = argv;
   const keys = { a: env.ACCESS_CHECK_KEY_A, b: env.ACCESS_CHECK_KEY_B };
   if (!baseUrl || !planPath || !keys.a || !keys.b) {
-    console.error('usage: ACCESS_CHECK_KEY_A=... ACCESS_CHECK_KEY_B=... node scripts/access-check.js <server-url> <plan.json>');
+    console.error('usage: ACCESS_CHECK_KEY_A=... ACCESS_CHECK_KEY_B=... node scripts/access-check.js <https://server-url> <plan.json>');
+    return 2;
+  }
+  // Before anything is read or sent: the keys go to this URL and nowhere else.
+  if (!httpsBase(baseUrl)) {
+    console.error(`access-check: ${NOT_HTTPS}`);
     return 2;
   }
   let plan;
@@ -410,4 +437,4 @@ if (require.main === module) {
   );
 }
 
-module.exports = { CASES, ITEM_SHAPES, findTraces, meaningPathMissing, validatePlan, questionsPerPerson, runChecks, statusOf, httpAsk, preflight, report, main };
+module.exports = { CASES, ITEM_SHAPES, findTraces, meaningPathMissing, validatePlan, questionsPerPerson, runChecks, statusOf, httpsBase, httpAsk, preflight, report, main };
