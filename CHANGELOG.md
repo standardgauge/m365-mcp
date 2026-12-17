@@ -225,6 +225,20 @@ forward on its image alone.
 
 ### Security
 
+- Search hits and the index's checks no longer take an empty answer from
+  Microsoft's label lookup on its own. `extractSensitivityLabels` can answer
+  with no label for hours after a file is labelled, so with a label blocked a
+  file whose own bytes carried it could come back from `search_sharepoint` and
+  `GET /api/sharepoint/search`, summary included, and be confirmed by the
+  index's check. A hit Microsoft reports no label for is now judged by the
+  label inside the file, read up to the inspection bound, and dropped when that
+  can't be read. The index's check does the same unless the index passes back
+  the `labelCheck` token from the read that last judged the file, and the file
+  and the blocked-label list are unchanged since. Folder listings still take
+  the lookup's answer: a file's name can appear in one while Microsoft hasn't
+  registered its label
+  ([sensitivity labels](docs/sensitivity-labels.md#a-label-microsoft-hasnt-registered-yet)).
+  With no label blocked nothing changes.
 - Lost settings no longer lift every restriction. A settings table that is
   deleted, emptied or recreated read exactly like a new install: empty deny
   lists, no read-only services, outbound policy `allow`, draft mode not

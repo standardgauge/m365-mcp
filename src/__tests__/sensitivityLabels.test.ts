@@ -20,7 +20,10 @@
  *   - list filters (search hits, folder listings, messages, attachment lists)
  *     drop and audit blocked items and keep the rest, folders included;
  *   - a listed file Graph can't label is judged by its content, read within the
- *     inspection bound; an unaddressable file is dropped whatever its name; an
+ *     inspection bound;
+ *   - a search hit Graph answers with an empty label list for is judged by the
+ *     label inside it, within the same bound; a folder listing takes the empty
+ *     answer; the index's check trusts it only with a matching token; an unaddressable file is dropped whatever its name; an
  *     attachment list reads raw `$value` bytes within the bound, refusing one
  *     listed over it before any GET;
  *   - no audit row carries content.
@@ -459,7 +462,7 @@ describe('LabelGate — drive files', () => {
   it('filters search hits: drops and audits blocked hits and every unaddressable file, whatever its name', async () => {
     const { graph } = graphFor({ extract: (p) => (p.includes('/items/b/') ? extracted(BLOCKED)() : extracted()()) });
     const hits = [{ id: 'a', name: 'ok.docx' }, { id: 'b', name: 'deal.docx' }, { id: 'c', name: 'lost.pdf' }, { id: 'd', name: 'readme.txt' }];
-    const kept = await gate().filterDriveItems(graph, hits, (h) => (h.id === 'c' || h.id === 'd' ? null : `/drives/d1/items/${h.id}`));
+    const kept = await gate().filterDriveItems(graph, hits, (h) => (h.id === 'c' || h.id === 'd' ? null : `/drives/d1/items/${h.id}`), 'search');
     expect(kept.map((h) => h.id)).toEqual(['a']);
     expect(auditRows().map((r) => r.resource)).toEqual(['/drives/d1/items/b', 'item:c', 'item:d']);
   });
@@ -477,7 +480,7 @@ describe('LabelGate — drive files', () => {
     ]);
     const { graph, calls } = graphFor({ extract: notSupported, stream: (p) => bodies.get(p.split('/')[4]) });
     const listing = ['z', 'p', 'e', 'u', 'k', 't', 'x'].map((id) => ({ id, name: id === 't' ? 'notes.txt' : `${id}.zip`, type: 'file' }));
-    const kept = await gate().filterDriveItems(graph, listing, (it) => `/drives/d1/items/${it.id}`);
+    const kept = await gate().filterDriveItems(graph, listing, (it) => `/drives/d1/items/${it.id}`, 'listing');
     // A blocked label in the bytes, a label that can't be read, or content that can't be read: dropped.
     expect(kept.map((it) => it.id)).toEqual(['u', 'k', 't']);
     expect(auditRows().map((r) => [r.resource, r.reason])).toEqual([
@@ -501,7 +504,7 @@ describe('LabelGate — drive files', () => {
         { id: 'd', name: 'd.zip', type: 'file', size: 4096 }, // declared over the bound
         { id: 'q', name: 'q.bin', type: 'file', size: 1024 }, // over the bound, but its first bytes are no label-capable format
       ];
-      const kept = await gate().filterDriveItems(graph, listing, (it) => `/drives/d1/items/${it.id}`);
+      const kept = await gate().filterDriveItems(graph, listing, (it) => `/drives/d1/items/${it.id}`, 'listing');
       expect(kept.map((it) => it.id)).toEqual(['q']);
       expect(auditRows().map((r) => r.reason)).toEqual([
         expect.stringMatching(/over the 64-byte limit/),
@@ -533,7 +536,7 @@ describe('LabelGate — drive files', () => {
       { id: 'c', name: 'photo.png', type: 'file' },
       { id: 'z', name: 'renamed.zip', type: 'file' },
     ];
-    const kept = await gate().filterDriveItems(graph, listing, (it) => `/me/drive/items/${it.id}`);
+    const kept = await gate().filterDriveItems(graph, listing, (it) => `/me/drive/items/${it.id}`, 'listing');
     expect(kept.map((it) => it.id)).toEqual(['f', 'a', 'c']);
     // photo.png: Graph can't label it, so its first bytes are read to confirm it is no label-capable format.
     expect(calls).toEqual([
@@ -541,6 +544,110 @@ describe('LabelGate — drive files', () => {
       'STREAM /me/drive/items/c/content',
     ]);
     expect(auditRows().map((r) => r.resource)).toEqual(['/me/drive/items/b', '/me/drive/items/z']);
+  });
+
+  it('judges a search hit Graph reports no label for by the label inside it', async () => {
+    // Graph answers 200 with an empty list for every file but `a`, whose allowed label it reports.
+    const bodies = new Map<string, Buffer | Buffer[] | Error>([
+      ['a', labelledDocx(BLOCKED)],
+      ['b', labelledDocx(BLOCKED)],
+      ['p', labelledPdf(BLOCKED)],
+      ['e', encryptedOfficeFile()],
+      ['u', unlabelledDocx()],
+      ['t', [Buffer.from('plain text head'), Buffer.from('never read')]],
+      ['x', graphError(503, 'serviceNotAvailable')],
+    ]);
+    const { graph, calls } = graphFor({ extract: (p) => (p.includes('/items/a/') ? extracted(ALLOWED)() : extracted()()), stream: (p) => bodies.get(p.split('/')[4]) });
+    const names: Record<string, string> = { a: 'a.docx', b: 'b.docx', p: 'p.pdf', e: 'e.docx', u: 'u.docx', t: 'notes.txt', x: 'x.docx' };
+    const hits = Object.entries(names).map(([id, name]) => ({ id, name, summary: `text of ${id}` }));
+    const kept = await gate().filterDriveItems(graph, hits, (h) => `/drives/d1/items/${h.id}`, 'search');
+    // A label Graph reports settles it; an empty answer is checked against the file's own label.
+    expect(kept.map((h) => h.id)).toEqual(['a', 'u', 't']);
+    expect(calls.filter((c) => c.startsWith('STREAM'))).toEqual(['b', 'p', 'e', 'u', 't', 'x'].map((id) => `STREAM /drives/d1/items/${id}/content`));
+    expect(auditRows().map((r) => [r.resource, r.reason])).toEqual([
+      ['/drives/d1/items/b', `sensitivity label ${BLOCKED} blocked`],
+      ['/drives/d1/items/p', `sensitivity label ${BLOCKED} blocked`],
+      ['/drives/d1/items/e', expect.stringMatching(/^sensitivity label unreadable: /)],
+      ['/drives/d1/items/x', expect.stringMatching(/reported no label for the file, and its content could not be read/)],
+    ]);
+    expect(JSON.stringify(auditRows())).not.toContain('text of');
+  });
+
+  it('drops a search hit Graph reports no label for that is over the inspection bound', async () => {
+    process.env.MAX_READ_FILE_BYTES = '64';
+    try {
+      const bodies = new Map<string, Buffer>([['s', Buffer.concat([unlabelledDocx(), Buffer.alloc(64)])], ['d', unlabelledDocx()]]);
+      const { graph, calls } = graphFor({ extract: extracted(), stream: (p) => bodies.get(p.split('/')[4]) });
+      const hits = [
+        { id: 's', name: 's.docx' },             // streamed past the bound
+        { id: 'd', name: 'd.docx', size: 4096 }, // declared over the bound
+      ];
+      expect(await gate().filterDriveItems(graph, hits, (h) => `/drives/d1/items/${h.id}`, 'search')).toEqual([]);
+      expect(auditRows().map((r) => r.reason)).toEqual([
+        expect.stringMatching(/reported no label for the file, and its content is over the 64-byte limit/),
+        expect.stringMatching(/reported no label for the file, and its content is over the 64-byte limit/),
+      ]);
+      expect(calls.filter((c) => c.startsWith('STREAM'))).toHaveLength(2);
+    } finally {
+      delete process.env.MAX_READ_FILE_BYTES;
+    }
+  });
+
+  it('takes Graph\'s empty answer for a folder listing, which returns names only', async () => {
+    // The documented gap: a file Microsoft hasn't registered a label for is listed by name.
+    const { graph, calls } = graphFor({ extract: extracted(), content: labelledDocx(BLOCKED) });
+    const listing = [{ id: 'b', name: 'b.docx', type: 'file' }];
+    expect((await gate().filterDriveItems(graph, listing, (it) => `/me/drive/items/${it.id}`, 'listing')).map((it) => it.id)).toEqual(['b']);
+    expect(calls).toEqual(['POST /me/drive/items/b/extractSensitivityLabels']);
+  });
+
+  it('makes no call for a search hit or a listed file when no label is blocked', async () => {
+    mockLoad.mockResolvedValue(new Set());
+    const { graph, calls } = graphFor({ extract: extracted(), content: labelledDocx(BLOCKED) });
+    const items = [{ id: 'b', name: 'b.docx' }];
+    for (const kind of ['search', 'listing'] as const) {
+      expect(await gate().filterDriveItems(graph, items, (it) => `/drives/d1/items/${it.id}`, kind)).toEqual(items);
+    }
+    expect(await gate().driveItemVerdict(graph, ITEM, 'b.docx')).toEqual({ kind: 'allowed' });
+    expect(calls).toEqual([]);
+  });
+
+  it('gives a verdict on a file Graph reports no label for by its own bytes, unless told to trust the answer', async () => {
+    const blocked = graphFor({ extract: extracted(), content: labelledDocx(BLOCKED) });
+    expect(await gate().driveItemVerdict(blocked.graph, ITEM, 'deal.docx')).toEqual({ kind: 'blocked', labelId: BLOCKED });
+    expect(blocked.calls).toEqual([`POST ${ITEM}/extractSensitivityLabels`, `STREAM ${ITEM}/content`]);
+    // The caller holds a verdict on these bytes under this policy: Graph's answer stands, nothing is downloaded.
+    const trusted = graphFor({ extract: extracted(), content: labelledDocx(BLOCKED) });
+    expect(await gate().driveItemVerdict(trusted.graph, ITEM, 'deal.docx', undefined, undefined, true)).toEqual({ kind: 'allowed', contentChecked: false });
+    expect(trusted.calls).toEqual([`POST ${ITEM}/extractSensitivityLabels`]);
+    // A clean file is allowed with its bytes checked; one Graph labels is allowed on Graph's word.
+    const clean = graphFor({ extract: extracted(), content: unlabelledDocx() });
+    expect(await gate().driveItemVerdict(clean.graph, ITEM, 'deal.docx')).toEqual({ kind: 'allowed', contentChecked: true });
+    const reported = graphFor({ extract: extracted(ALLOWED), content: labelledDocx(BLOCKED) });
+    expect(await gate().driveItemVerdict(reported.graph, ITEM, 'deal.docx')).toEqual({ kind: 'allowed', contentChecked: false });
+    expect(reported.calls).toEqual([`POST ${ITEM}/extractSensitivityLabels`]);
+  });
+
+  it('names one version of one file under one policy with its label-check token', async () => {
+    const saved = process.env.MCP_SESSION_HMAC_KEY;
+    process.env.MCP_SESSION_HMAC_KEY = 'ab'.repeat(32);
+    try {
+      const t = await gate().labelCheckToken(ITEM, '2026-12-01T00:00:00Z');
+      expect(t).toMatch(/^[0-9a-f]{64}$/);
+      expect(await gate().labelCheckToken(ITEM, '2026-12-01T00:00:00Z')).toBe(t);
+      expect(await gate().labelCheckToken('/me/drive/items/item-2', '2026-12-01T00:00:00Z')).not.toBe(t);
+      expect(await gate().labelCheckToken(ITEM, '2026-12-02T00:00:00Z')).not.toBe(t);
+      mockLoad.mockResolvedValue(new Set([BLOCKED, ALLOWED]));
+      expect(await gate().labelCheckToken(ITEM, '2026-12-01T00:00:00Z')).not.toBe(t);
+      mockLoad.mockRejectedValue(new Error('storage down'));
+      expect(await gate().labelCheckToken(ITEM, '2026-12-01T00:00:00Z')).toBeNull();
+      mockLoad.mockResolvedValue(new Set([BLOCKED]));
+      delete process.env.MCP_SESSION_HMAC_KEY;
+      expect(await gate().labelCheckToken(ITEM, '2026-12-01T00:00:00Z')).toBeNull();
+    } finally {
+      if (saved === undefined) delete process.env.MCP_SESSION_HMAC_KEY;
+      else process.env.MCP_SESSION_HMAC_KEY = saved;
+    }
   });
 
   it('checks bytes already in hand for a mail attachment built from a drive file', async () => {

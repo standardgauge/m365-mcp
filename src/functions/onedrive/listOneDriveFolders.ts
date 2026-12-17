@@ -69,7 +69,7 @@ async function listOneDriveItemsHandler(
   const denied = await filterDeniedPaths(tenantId, userId, 'onedrive', items);
   // A file whose sensitivity label is blocked is dropped, name and all.
   const allowed = await new LabelGate({ tenantId, session: auth.session, subject: userId, operation: 'onedrive.list', source: 'http' })
-    .filterDriveItems(graph, denied, (it) => `/me/drive/items/${it.id}`);
+    .filterDriveItems(graph, denied, (it) => `/me/drive/items/${it.id}`, 'listing');
 
   const folders = allowed.filter(i => i.type === 'folder');
   const files = allowed.filter(i => i.type === 'file');

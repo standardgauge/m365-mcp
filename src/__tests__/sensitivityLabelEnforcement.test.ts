@@ -9,7 +9,7 @@ import { jest } from '@jest/globals';
 import { Readable } from 'node:stream';
 import type { HttpRequest, InvocationContext } from '@azure/functions';
 import type { AuthResult } from '../services/authMiddleware.js';
-import { labelledDocx, msipLabelsHeader, prefixedPdf } from './fixtures/labelledFiles.js';
+import { labelledDocx, msipLabelsHeader, prefixedPdf, unlabelledDocx } from './fixtures/labelledFiles.js';
 
 const TENANT = 'label-tenant';
 const USER = 'user-label';
@@ -27,6 +27,17 @@ let fileName = 'deal.docx';
 let fileContent: Buffer = Buffer.from(SECRET);
 /** Label ids per drive item id, for listings; absent = `fileLabels`. */
 let fileLabelsById: Record<string, string[]> = {};
+/** Bytes per drive item id; absent = `fileContent`. */
+let fileContentById: Record<string, Buffer> = {};
+/** SharePoint search hits, each with a summary drawn from the file's text. */
+const SEARCH_HITS = ['item-1', 'item-3'].map((id) => ({
+  summary: `${SECRET} summary ${id}`,
+  resource: {
+    id, name: `${id}.docx`, size: 10,
+    webUrl: `https://contoso.sharepoint.com/sites/s1/Shared%20Documents/${id}.docx`,
+    parentReference: { siteId: 's1', driveId: 'd1' },
+  },
+}));
 /** Label header per event id; absent = unlabelled, `UNREADABLE` = the label read fails. */
 let eventLabels: Record<string, string> = {};
 const UNREADABLE = 'unreadable';
@@ -64,6 +75,7 @@ function graphApi(path: string) {
         const labels = fileLabelsById[id] ?? fileLabels;
         return { value: { labels: labels.map((sensitivityLabelId) => ({ sensitivityLabelId })) } };
       }
+      if (path === '/search/query') return { value: [{ hitsContainers: [{ hits: SEARCH_HITS, moreResultsAvailable: false }] }] };
       if (path.endsWith('/events')) return { id: 'e-new' };
       // A move gives the message a new id: m1 lands as m1-moved.
       const moved = /\/messages\/([^/]+)\/move$/.exec(path);
@@ -144,7 +156,8 @@ function graphApi(path: string) {
       // An attachment list judges each file by its raw bytes at $value.
       const att = /\/attachments\/([^/]+)\/\$value$/.exec(path);
       if (att) return Readable.from([attachmentFile(att[1])[1]]);
-      return Readable.from([fileContent]);
+      const item = /\/items\/([^/]+)\/content$/.exec(path)?.[1] ?? '';
+      return Readable.from([fileContentById[item] ?? fileContent]);
     },
   };
   return chain;
@@ -185,8 +198,10 @@ jest.mock('../services/auditLog.js', () => ({
   auditActor: (s: { tenantId?: string; userId: string; email: string }) => ({ tenantId: s.tenantId, userId: s.userId, userEmail: s.email }),
 }));
 jest.mock('../services/denyList.js', () => ({
+  canonicalizePath: jest.requireActual<typeof import('../services/denyList.js')>('../services/denyList.js').canonicalizePath,
   isPathDenied: () => Promise.resolve(false),
   filterDeniedPaths: (_t: string, _u: string, _s: string, items: unknown[]) => Promise.resolve(items),
+  filterDeniedSearchHits: (_t: string, _u: string, items: unknown[]) => Promise.resolve(items),
 }));
 jest.mock('../services/mailboxOwner.js', () => ({ resolveDenySubject: async (_g: unknown, userId: string) => userId }));
 jest.mock('../services/containerResolver.js', () => ({
@@ -219,6 +234,7 @@ import '../functions/mail/getAttachment.js';
 import '../functions/mail/moveMessage.js';
 import '../functions/mail/updateMessage.js';
 import '../functions/calendar/updateEvent.js';
+import '../functions/sharepoint/searchSharepoint.js';
 import { LABEL_REFUSAL_PREFIX } from '../services/sensitivityLabels.js';
 
 type Handler = (req: HttpRequest, ctx: InvocationContext) => Promise<{ status: number; jsonBody?: unknown }>;
@@ -257,6 +273,7 @@ beforeEach(() => {
   fileContent = Buffer.from(SECRET);
   fileLabels = [];
   fileLabelsById = {};
+  fileContentById = {};
   messageLabels = {};
   eventLabels = { e1: msipLabelsHeader(BLOCKED) };
   graphCalls.length = 0;
@@ -360,6 +377,47 @@ describe('files', () => {
     expect(res.status).toBe(403);
     expect(JSON.stringify(res.jsonBody)).toContain(LABEL_REFUSAL_PREFIX);
     expect(deniedRows()[0]).toMatchObject({ operation: 'onedrive.get', source: 'http', reason: `sensitivity label ${BLOCKED} blocked` });
+  });
+});
+
+describe('search hits Graph reports no label for', () => {
+  // Graph answers 200 with an empty label list for both hits; item-1 carries a blocked label inside it.
+  beforeEach(() => {
+    fileContentById = { 'item-1': labelledDocx(BLOCKED), 'item-3': unlabelledDocx() };
+  });
+
+  it('MCP search_sharepoint drops a hit whose own bytes carry a blocked label, and audits it', async () => {
+    const r = await callTool('search_sharepoint', { q: 'deal' });
+    expect(r.isError).toBe(false);
+    expect((JSON.parse(r.text) as { results: Array<{ id: string }> }).results.map((h) => h.id)).toEqual(['item-3']);
+    expect(r.text).not.toContain('item-1');
+    expect(graphCalls).toEqual(expect.arrayContaining(['STREAM /drives/d1/items/item-1/content', 'STREAM /drives/d1/items/item-3/content']));
+    expect(deniedRows()).toEqual([expect.objectContaining({ operation: 'search_sharepoint', resource: '/drives/d1/items/item-1', reason: `sensitivity label ${BLOCKED} blocked` })]);
+  });
+
+  it('REST GET /api/sharepoint/search leaves the hit out, summary included', async () => {
+    const req = { ...restRequest({}), query: new URLSearchParams({ q: 'deal' }) } as unknown as HttpRequest;
+    const res = await route('searchSharepoint')(req, ctx);
+    expect(res.status).toBe(200);
+    const body = res.jsonBody as { results: Array<{ id: string; summary: string }> };
+    expect(body.results.map((h) => h.id)).toEqual(['item-3']);
+    expect(JSON.stringify(body)).not.toContain('summary item-1');
+    expect(deniedRows()).toEqual([expect.objectContaining({ operation: 'sharepoint.get', source: 'http', resource: '/drives/d1/items/item-1', reason: `sensitivity label ${BLOCKED} blocked` })]);
+  });
+
+  it('MCP list_onedrive lists a file by name while Microsoft reports no label for it, and reads none of it', async () => {
+    // docs/sensitivity-labels.md: a listing returns names only and takes Graph's empty answer.
+    fileContentById = { 'item-1': labelledDocx(BLOCKED) };
+    const r = await callTool('list_onedrive', {});
+    expect((JSON.parse(r.text) as { items: Array<{ id: string }> }).items.map((i) => i.id)).toEqual(['folder-1', 'item-1', 'item-2']);
+    expect(graphCalls.filter((c) => c.startsWith('STREAM'))).toEqual([]);
+  });
+
+  it('with no label blocked, a search makes no label call', async () => {
+    mockBlocked = new Set();
+    const r = await callTool('search_sharepoint', { q: 'deal' });
+    expect((JSON.parse(r.text) as { results: Array<{ id: string }> }).results.map((h) => h.id)).toEqual(['item-1', 'item-3']);
+    expect(graphCalls).toEqual(['POST /search/query']);
   });
 });
 

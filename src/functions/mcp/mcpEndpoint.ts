@@ -718,7 +718,7 @@ const tools: ToolDef[] = [
       const denied = await filterDeniedPaths(tenantId, session.userId, 'sharepoint', mapped);
       // A file whose sensitivity label is blocked is dropped, name and all. The
       // page can come back short; paging is by Graph offset, so nothing is skipped.
-      const items = await labelGate(session, 'list_folders').filterDriveItems(graph, denied, (it) => (it.id ? `${drivePath}/items/${it.id}` : null));
+      const items = await labelGate(session, 'list_folders').filterDriveItems(graph, denied, (it) => (it.id ? `${drivePath}/items/${it.id}` : null), 'listing');
       // hasMore/nextOffset drive offset paging; truncated/limit mirror them so
       // every list verb carries the same completeness contract.
       return { items, count: items.length, hasMore: page.hasMore, nextOffset: page.nextOffset, limit: maxResults, truncated: page.hasMore };
@@ -805,7 +805,7 @@ const tools: ToolDef[] = [
       // Sensitivity labels last, and only on the hits that can be returned: each
       // check is a Graph call. A hit dropped here can leave the page short.
       const candidates = allowed.slice(0, maxResults + 1);
-      const labelled = await labelGate(session, 'search_sharepoint').filterDriveItems(graph, candidates, (it) => searchHitItemPath(hits, it.id));
+      const labelled = await labelGate(session, 'search_sharepoint').filterDriveItems(graph, candidates, (it) => searchHitItemPath(hits, it.id), 'search');
       const { items, count, limit, truncated } = toEnvelope(labelled, maxResults, moreAvailable || allowed.length > candidates.length);
       return { results: items, count, limit, truncated };
     },
@@ -1694,7 +1694,7 @@ const tools: ToolDef[] = [
       const tenantId = getTenantIdFromSession(session);
       const denied = await filterDeniedPaths(tenantId, session.userId, 'onedrive', mapped);
       // A file whose sensitivity label is blocked is dropped, name and all.
-      const allowed = await labelGate(session, 'list_onedrive').filterDriveItems(graph, denied, (it: { id?: string }) => (it.id ? `/me/drive/items/${it.id}` : null));
+      const allowed = await labelGate(session, 'list_onedrive').filterDriveItems(graph, denied, (it: { id?: string }) => (it.id ? `/me/drive/items/${it.id}` : null), 'listing');
       const { items, count, limit, truncated } = toEnvelope(allowed, 200, graphCollectionHasMore(result));
       return { items, count, limit, truncated };
     },

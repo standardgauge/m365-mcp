@@ -16,12 +16,17 @@
  *     body, a preview, an attachment or a reply draft is produced.
  *   - Mail attachments: the parent message's label, then the label inside the
  *     attachment's own bytes.
- *   - Listings (OneDrive and SharePoint folder listings, events, a message's
- *     attachments): an item whose label is blocked or can't be read is dropped,
- *     so its name, subject, size and dates don't come back either.
+ *   - Listings (OneDrive and SharePoint folder listings, search hits, events, a
+ *     message's attachments): an item whose label is blocked or can't be read is
+ *     dropped, so its name, subject, size and dates don't come back either.
  *     A listed file Graph can't label is judged by its own content, read up to
  *     an inspection bound; an attachment list reads raw bytes within the same
  *     bound and never encodes them.
+ *   - An empty answer from Graph is not proof of no label. Graph can report none
+ *     for hours after a file is labelled, and for files labelled before label
+ *     support was on. A search hit (which carries a summary of the file's text)
+ *     and the index's checks read the file's own label as well, within the same
+ *     bound. A folder listing, which returns names only, takes Graph's answer.
  *
  * It fails closed. A label-capable file whose label can't be read, an encrypted
  * message with no readable label, and every item while the blocked-label policy
@@ -41,6 +46,7 @@ import { loadBlockedLabelIds } from './labelPolicy.js';
 import type { DenySubject } from './denyList.js';
 import { PDF_HEADER_WINDOW, isLabelCapableFile, labelsFromMsipText, readEmbeddedFileLabels, startsLikeLabelCapableFormat } from './embeddedLabels.js';
 import { maxReadFileBytes, readDriveFileContent, type DriveFileMetadata } from './driveFileRead.js';
+import { macWithSessionKey } from './credentialCrypto.js';
 import type { AttachmentKind } from './mailAttachmentContent.js';
 
 type GraphLike = Pick<Client, 'api'>;
@@ -84,12 +90,30 @@ type Policy = { ok: true; blocked: ReadonlySet<string> } | { ok: false };
  * later, never allowed and never deleted on that account.
  */
 export type LabelVerdict =
-  | { kind: 'allowed' }
+  /** `contentChecked`: the file's own bytes were judged, not only what Graph reported. */
+  | { kind: 'allowed'; contentChecked?: boolean }
   | { kind: 'blocked'; labelId: string }
   | { kind: 'unreadable'; detail: string };
 
 /** A verdict: null when the item may be returned. */
 type Refusal = { labelId: string | null; detail: string } | null;
+
+/** How a drive item is judged, beyond its path and name. */
+interface DriveJudgement {
+  /** The file's bytes, when the caller already holds them. */
+  bytes?: Buffer;
+  /** What Graph already reported for the file, so it isn't asked twice. */
+  reported?: { labels: string[] } | { unreadable: string };
+  /** The size the file was listed with, to refuse one over the inspection bound before a download. */
+  declaredSize?: number;
+  signal?: AbortSignal;
+  /**
+   * Read the file's own label (bounded) when Graph answers with no label at all.
+   * For anything that returns a file's text or is taken as a lasting verdict.
+   * Graph's empty answer is trusted only without it.
+   */
+  inspectWhenUnlabelled?: boolean;
+}
 
 /** Pointer to the `msip_labels` named property (PS_INTERNET_HEADERS) Outlook and Exchange stamp on labelled items. */
 export const MSIP_LABELS_PROPERTY_ID = 'String {00020386-0000-0000-C000-000000000046} Name msip_labels';
@@ -287,17 +311,54 @@ export class LabelGate {
   }
 
   /**
-   * The verdict on a drive item, by what Graph reports and, where that can't
-   * settle it, the item's own bytes (bounded), exactly as filterDriveItems
-   * judges a listed file. A refusal is audited. `signal` cancels its Graph
-   * calls: the label request and any bounded download of the content.
+   * The verdict on a drive item, by what Graph reports and the item's own bytes
+   * (bounded), as filterDriveItems judges a search hit. An empty answer from
+   * Graph is checked against the file's own label unless `trustUnlabelled` says
+   * the caller already holds a verdict on these bytes under this policy (the
+   * index's check, labelCheckToken). A refusal is audited. `signal` cancels its
+   * Graph calls: the label request and any bounded download of the content.
    */
-  async driveItemVerdict(graph: GraphLike, itemPath: string, name: string | undefined, size?: number, signal?: AbortSignal): Promise<LabelVerdict> {
+  async driveItemVerdict(
+    graph: GraphLike,
+    itemPath: string,
+    name: string | undefined,
+    size?: number,
+    signal?: AbortSignal,
+    trustUnlabelled = false,
+  ): Promise<LabelVerdict> {
     if (!(await this.active())) return { kind: 'allowed' };
-    const refusal = await this.judgeDriveItem(graph, itemPath, name, undefined, undefined, size, signal);
+    const { refusal, contentChecked } = await this.judgeDriveItemWith(graph, itemPath, name, {
+      declaredSize: size,
+      signal,
+      inspectWhenUnlabelled: !trustUnlabelled,
+    });
     // A verdict reached because the calls were cancelled is no verdict.
     signal?.throwIfAborted();
+    if (!refusal) return { kind: 'allowed', contentChecked };
     return this.verdictOf(itemPath, refusal);
+  }
+
+  /**
+   * An opaque token naming one version of one file as judged under the
+   * blocked-label policy now in force: a MAC over the file's path, its
+   * last-modified time and the sorted blocked ids, under the server's session
+   * key. Null while the policy can't be read. The index keeps the token from the
+   * read that judged the file's bytes and hands it back with a check; a token
+   * that still matches means neither the file nor the policy has changed since,
+   * so an empty answer from Graph needs no second read of the bytes. It reveals
+   * nothing about the policy: a different file, version or policy gives an
+   * unrelated value. Null too without a session key, which costs only the
+   * reads a matching token would have saved.
+   */
+  async labelCheckToken(itemPath: string, lastModified: string): Promise<string | null> {
+    const p = await this.load();
+    if (!p.ok) return null;
+    const ids = [...p.blocked].sort().join(',');
+    try {
+      return macWithSessionKey('label-check-v1', `${this.ctx.tenantId}\n${itemPath}\n${lastModified}\n${ids}`);
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -325,25 +386,47 @@ export class LabelGate {
    * bytes that do are judged by their own label, and content that can't be read
    * within the bound is refused.
    */
-  private async judgeDriveItem(
+  private async judgeDriveItem(graph: GraphLike, itemPath: string, name: string | undefined, opts: DriveJudgement = {}): Promise<Refusal> {
+    return (await this.judgeDriveItemWith(graph, itemPath, name, opts)).refusal;
+  }
+
+  /**
+   * judgeDriveItem, saying also whether the file's own bytes were judged.
+   *
+   * With `inspectWhenUnlabelled`, an empty answer from Graph is a reason to
+   * read the file as well: Graph can report no label for hours after a file is
+   * labelled, and for a file labelled before label support was turned on. Bytes
+   * that open no label-capable format settle it after one chunk; any other file
+   * is judged by the label inside it, and one that can't be read within the
+   * bound is refused.
+   */
+  private async judgeDriveItemWith(
     graph: GraphLike,
     itemPath: string,
     name: string | undefined,
-    bytes?: Buffer,
-    alreadyReported?: { labels: string[] } | { unreadable: string },
-    declaredSize?: number,
-    signal?: AbortSignal,
-  ): Promise<Refusal> {
+    opts: DriveJudgement,
+  ): Promise<{ refusal: Refusal; contentChecked: boolean }> {
+    const { declaredSize, signal } = opts;
+    let bytes = opts.bytes;
+    let contentChecked = bytes !== undefined;
     // A policy that can't be read refuses everything; Graph needn't be asked.
     const unpoliced = await this.judge([]);
-    if (unpoliced) return unpoliced;
-    const reported = alreadyReported ?? await extractDriveItemLabels(graph, itemPath, signal);
+    if (unpoliced) return { refusal: unpoliced, contentChecked };
+    const reported = opts.reported ?? await extractDriveItemLabels(graph, itemPath, signal);
     const labels = 'labels' in reported ? [...reported.labels] : [];
     let unreadable = 'unreadable' in reported && isLabelCapableFile(name) ? reported.unreadable : undefined;
-    if (!bytes && 'unreadable' in reported && !isLabelCapableFile(name)) {
+    // A label Graph reports and the policy blocks settles it without a download.
+    const early = await this.judge(labels);
+    if (early) return { refusal: early, contentChecked };
+    const unlabelled = 'labels' in reported && reported.labels.length === 0;
+    if (!bytes && (('unreadable' in reported && !isLabelCapableFile(name)) || (unlabelled && opts.inspectWhenUnlabelled))) {
       const inspected = await this.inspectDriveContent(graph, itemPath, declaredSize, signal);
       if (inspected.kind === 'bytes') bytes = inspected.bytes;
-      else if (inspected.kind === 'unreadable') unreadable = `${reported.unreadable}, and ${inspected.reason}`;
+      else if (inspected.kind === 'unreadable') {
+        const graphSaid = 'unreadable' in reported ? reported.unreadable : 'Microsoft Graph reported no label for the file';
+        unreadable = `${graphSaid}, and ${inspected.reason}`;
+      }
+      contentChecked = inspected.kind !== 'unreadable';
     }
     if (bytes) {
       const embedded = readEmbeddedFileLabels(name, bytes);
@@ -359,7 +442,7 @@ export class LabelGate {
         if (!graphLabelled) unreadable ??= embedded.reason;
       }
     }
-    return this.judge(labels, unreadable);
+    return { refusal: await this.judge(labels, unreadable), contentChecked };
   }
 
   /** A drive file's content read for a label verdict only, bounded by labelInspectionMaxBytes. */
@@ -419,7 +502,7 @@ export class LabelGate {
     if (early) this.refuse(itemPath, early);
     read.signal?.throwIfAborted();
     const bytes = await readDriveFileContent(graph, `${itemPath}/content`, metadata, limit, read.signal);
-    const refusal = await this.judgeDriveItem(graph, itemPath, metadata.name, bytes, reported);
+    const refusal = await this.judgeDriveItem(graph, itemPath, metadata.name, { bytes, reported });
     if (refusal) this.refuse(itemPath, refusal);
     return bytes;
   }
@@ -427,7 +510,7 @@ export class LabelGate {
   /** Refuse file bytes already in hand (a drive file fetched to attach to mail). */
   async assertDriveBytes(graph: GraphLike, itemPath: string, name: string | undefined, bytes: Buffer): Promise<void> {
     if (!(await this.active())) return;
-    const refusal = await this.judgeDriveItem(graph, itemPath, name, bytes);
+    const refusal = await this.judgeDriveItem(graph, itemPath, name, { bytes });
     if (refusal) this.refuse(itemPath, refusal);
   }
 
@@ -436,15 +519,27 @@ export class LabelGate {
    * can't be read. Each drop is audited. Folders carry no file label and are
    * kept. `itemPathOf` returns null when the item can't be addressed, which drops
    * the file whatever it is called: a name can't vouch for a file nobody can read.
+   *
+   * `kind` says what the caller returns. A search hit carries a summary drawn
+   * from the file's text, so a file Graph reports no label for is also judged by
+   * the label inside it (bounded), and dropped when that can't be read. A folder
+   * listing returns names only and takes Graph's empty answer: reading every
+   * Office file in a 200-item page to check it costs a download per file
+   * (docs/sensitivity-labels.md, "What it does not cover").
    */
-  async filterDriveItems<T extends { id?: string; name?: string; type?: string; folder?: unknown; size?: number | null }>(graph: GraphLike, items: T[], itemPathOf: (item: T) => string | null): Promise<T[]> {
+  async filterDriveItems<T extends { id?: string; name?: string; type?: string; folder?: unknown; size?: number | null }>(
+    graph: GraphLike,
+    items: T[],
+    itemPathOf: (item: T) => string | null,
+    kind: 'search' | 'listing',
+  ): Promise<T[]> {
     if (items.length === 0 || !(await this.active())) return items;
     const verdicts = await mapLimit(items, CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
       if (item.type === 'folder' || item.folder !== undefined) return { refusal: await this.judge([]), resource: '' };
       const path = itemPathOf(item);
       if (!path) return { refusal: await this.judge([], 'the file could not be addressed to read its label'), resource: `item:${item.id ?? 'unknown'}` };
       const size = typeof item.size === 'number' ? item.size : undefined;
-      return { refusal: await this.judgeDriveItem(graph, path, item.name, undefined, undefined, size), resource: path };
+      return { refusal: await this.judgeDriveItem(graph, path, item.name, { declaredSize: size, inspectWhenUnlabelled: kind === 'search' }), resource: path };
     });
     return items.filter((_item, i) => {
       // eslint-disable-next-line security/detect-object-injection -- i is the filter index into the parallel verdicts array

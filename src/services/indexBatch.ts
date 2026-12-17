@@ -14,6 +14,14 @@
  *   - batchCheck takes the same and says, for each, whether the item is still
  *     allowed. It returns no content: an id and an outcome, nothing else.
  *
+ * A file's label is judged by what Graph reports and by the label inside the
+ * file. An empty answer from Graph is not taken alone: it can lag a new label
+ * by hours. A read hands back a `labelCheck` token for a file whose own bytes
+ * it judged, naming that version of the file under the blocked-label policy in
+ * force. A check given the token back trusts an empty answer from Graph only
+ * while the token still matches, that is while neither the file nor the policy
+ * has changed; otherwise it reads the file's label from its bytes again.
+ *
  * Both apply the same controls the live read tools apply, and apply them
  * before any content is read: the service switches, the per-user mail switch,
  * the site allow-list, the folder deny-list and the blocked sensitivity labels.
@@ -123,6 +131,12 @@ export type ReadOutcome =
       chunks: TextChunk[];
       /** Set when the item is over a size limit, so its chunks are empty. */
       tooLarge?: true;
+      /**
+       * Files only: set when this read judged the file's own label (or no label
+       * was blocked). Opaque. Hand it back to batchCheck for this item, and drop
+       * it when a later read returns none.
+       */
+      labelCheck?: string;
     }
   | { itemId: string; outcome: 'removed' }
   | { itemId: string; outcome: 'try_again'; reason: TryAgainReason };
@@ -309,7 +323,19 @@ interface DriveMeta {
   lastModifiedDateTime?: string;
 }
 
-async function driveRun(ctx: IndexBatchContext, siteId: string, driveId: string, mode: Mode, gate: LabelGate): Promise<SourceRun<ReadOutcome | CheckOutcome>> {
+/** `out` with the label-check token, when it is an allowed read and there is one. */
+function withLabelCheck(out: ReadOutcome, labelCheck: string | undefined): ReadOutcome {
+  return out.outcome === 'changed' && labelCheck ? { ...out, labelCheck } : out;
+}
+
+async function driveRun(
+  ctx: IndexBatchContext,
+  siteId: string,
+  driveId: string,
+  mode: Mode,
+  gate: LabelGate,
+  labelChecks?: ReadonlyMap<string, string>,
+): Promise<SourceRun<ReadOutcome | CheckOutcome>> {
   const service = await serviceVerdict(ctx, 'sharepoint');
   if (service) return { verdict: service };
   try {
@@ -353,16 +379,29 @@ async function driveRun(ctx: IndexBatchContext, siteId: string, driveId: string,
       const extractable = format !== null || plain;
       const readable = extractable && fits;
 
+      const itemDate = meta.lastModifiedDateTime;
+      const active = await gate.active();
+      // A token for this version of the file under the policy now in force, once its own bytes have been judged.
+      const token = async (): Promise<string | undefined> => (itemDate ? (await gate.labelCheckToken(path, itemDate)) ?? undefined : undefined);
+
       // A check, or a file with no text to take: the label alone decides.
+      let checkedWithoutRead = false;
       if (mode === 'check' || !readable) {
-        const label = labelOutcome(await gate.driveItemVerdict(ctx.graph, path, meta.name, size));
+        // Graph's empty answer stands only for the version and policy a read already judged.
+        const held = mode === 'check' && active ? labelChecks?.get(itemId) : undefined;
+        const trust = held !== undefined && held === (await token());
+        const verdict = await gate.driveItemVerdict(ctx.graph, path, meta.name, size, undefined, trust);
+        const label = labelOutcome(verdict);
         if (label) return { itemId, ...label };
         if (mode === 'check') return { itemId, outcome: 'allowed' };
+        checkedWithoutRead = !active || (verdict.kind === 'allowed' && verdict.contentChecked === true);
       }
-      const itemDate = meta.lastModifiedDateTime;
       if (!itemDate) return { itemId, ...tryAgain('graph_error') };
       const names = { title: meta.name ?? '', path: `${canonicalizePath(parent)}/${meta.name ?? ''}`.replace(/^\/\//, '/') };
-      if (!readable) return extractable ? tooLarge(itemId, itemDate, names) : changed(itemId, [], itemDate, names);
+      if (!readable) {
+        const out = extractable ? tooLarge(itemId, itemDate, names) : changed(itemId, [], itemDate, names);
+        return checkedWithoutRead ? withLabelCheck(out, await token()) : out;
+      }
 
       // The label gate's read: Graph's label before the download, the file's own label after it.
       let bytes: Buffer;
@@ -370,34 +409,44 @@ async function driveRun(ctx: IndexBatchContext, siteId: string, driveId: string,
         bytes = await gate.readDriveFile(ctx.graph, path, { name: meta.name, size });
       } catch (err) {
         if (err instanceof SensitivityLabelBlockedError) return { itemId, ...(err.labelId ? REMOVED : tryAgain('label_unreadable')) };
+        // Not read in full, so its bytes were not judged and it gets no token.
         if (err instanceof FileTooLargeError) return tooLarge(itemId, itemDate, names);
         return { itemId, ...graphFailure(err, throttle) };
       }
+      // readDriveFile judged the bytes' own label before releasing them.
+      const labelCheck = await token();
+      const done = (out: ReadOutcome): ReadOutcome => withLabelCheck(out, labelCheck);
       let text: string;
       if (format) {
         try {
           const extracted = await extractText(bytes, format, meta.name);
           // Cut short by the extractor's own limit: what is left isn't the file's text.
-          if (extracted.truncated) return tooLarge(itemId, itemDate, names);
+          if (extracted.truncated) return done(tooLarge(itemId, itemDate, names));
           text = extracted.text;
         } catch (err) {
-          if (err instanceof TextExtractionError && err.code === 'too-large') return tooLarge(itemId, itemDate, names);
-          if (err instanceof TextExtractionError && !PASSING_FAILURES.has(err.code)) return changed(itemId, [], itemDate, names);
+          if (err instanceof TextExtractionError && err.code === 'too-large') return done(tooLarge(itemId, itemDate, names));
+          if (err instanceof TextExtractionError && !PASSING_FAILURES.has(err.code)) return done(changed(itemId, [], itemDate, names));
           return { itemId, ...tryAgain('extraction_failed') };
         }
       } else {
         // The size Graph reported may be missing or wrong; the bytes are what is held.
-        if (bytes.length > INDEX_ITEM_MAX_INPUT_CHARS) return tooLarge(itemId, itemDate, names);
+        if (bytes.length > INDEX_ITEM_MAX_INPUT_CHARS) return done(tooLarge(itemId, itemDate, names));
         text = bytes.toString('utf8');
       }
-      return chunked(itemId, text, itemDate, names);
+      return done(chunked(itemId, text, itemDate, names));
     },
   };
 }
 
 // ── The two batch calls ──
 
-async function runBatch<R extends { itemId: string }>(ctx: IndexBatchContext, source: IndexSource, itemIds: readonly string[], mode: Mode): Promise<R[]> {
+async function runBatch<R extends { itemId: string }>(
+  ctx: IndexBatchContext,
+  source: IndexSource,
+  itemIds: readonly string[],
+  mode: Mode,
+  labelChecks?: ReadonlyMap<string, string>,
+): Promise<R[]> {
   if (!indexSyncEnabled()) throw new IndexSyncDisabledError();
   if (itemIds.length > INDEX_BATCH_MAX_ITEMS) throw new ValidationError(`At most ${INDEX_BATCH_MAX_ITEMS} items in one batch`);
   if (itemIds.length === 0) return [];
@@ -416,7 +465,7 @@ async function runBatch<R extends { itemId: string }>(ctx: IndexBatchContext, so
   });
   const run = source.kind === 'mail_folder'
     ? await mailRun(ctx, source.folderId, mode, gate)
-    : await driveRun(ctx, source.siteId, source.driveId, mode, gate);
+    : await driveRun(ctx, source.siteId, source.driveId, mode, gate, labelChecks);
 
   let throttled = false;
   const throttle = (): void => {
@@ -464,9 +513,20 @@ export function batchRead(ctx: IndexBatchContext, source: IndexSource, itemIds: 
 
 /**
  * Say, for up to INDEX_BATCH_MAX_ITEMS items of one source, whether each is
- * still allowed: `allowed`, `removed` or `try_again`. Reads no body and
- * returns no content. Throws as batchRead does.
+ * still allowed: `allowed`, `removed` or `try_again`. Returns no content.
+ * Throws as batchRead does.
+ *
+ * `labelChecks` maps a file's id to the `labelCheck` token its last read
+ * returned. While a label is blocked, a file Graph reports no label for is
+ * judged by the label inside it (a bounded read of its bytes, never returned)
+ * unless its token still matches, so an index that keeps its tokens pays that
+ * read only for a file or a policy that has changed.
  */
-export function batchCheck(ctx: IndexBatchContext, source: IndexSource, itemIds: readonly string[]): Promise<CheckOutcome[]> {
-  return runBatch<CheckOutcome>(ctx, source, itemIds, 'check');
+export function batchCheck(
+  ctx: IndexBatchContext,
+  source: IndexSource,
+  itemIds: readonly string[],
+  labelChecks?: ReadonlyMap<string, string>,
+): Promise<CheckOutcome[]> {
+  return runBatch<CheckOutcome>(ctx, source, itemIds, 'check', labelChecks);
 }

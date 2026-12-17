@@ -405,7 +405,7 @@ export class LiveReader {
       chunks: null,
     };
 
-    // Nothing to cut: the label alone decides, judged as a listing judges a file.
+    // Nothing to cut: the label alone decides, judged as a search hit is, the label inside the file included.
     const withoutText = async (): Promise<LiveRead> => {
       signal.throwIfAborted();
       const label = await this.gate.driveItemVerdict(this.ctx.graph, path, meta.name, size, signal);
