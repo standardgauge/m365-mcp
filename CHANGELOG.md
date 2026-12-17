@@ -56,6 +56,22 @@ forward on its image alone.
   2,000,000 characters of chunks answers the rest `try_again` (`batch_full`).
   Neither is a tool or a route. Audit rows gain the source `sync`.
 
+- A sync-only copy, off by default ([docs/sync-copy.md](docs/sync-copy.md)).
+  `MCP_RUN_MODE=sync` runs the image with `GET /health` as its only route: no
+  MCP endpoint, tools, REST routes, console or sign-in, and no application
+  keys needed. An unknown `MCP_RUN_MODE` stops the container at startup. The
+  templates' new `syncCopy` parameter deploys it as a second Container App
+  with no ingress, no secrets and a managed identity of its own, and the
+  optional `SYNC_COPY_APP_NAME` deploy variable rolls it forward with each
+  deploy. A new CI check, `scripts/sync-identity-check.js`, fails if the
+  answering app is given that identity or any Graph application permission,
+  including by renaming one of the answering app's own identities to it or
+  through a nested module. It reads every template under `infra/` and fails
+  on any module, nested deployment, import or Bicep extension whose source it
+  cannot read.
+  With the option off, routes, tools and template output are unchanged. The
+  Functions worker's entry point is now `dist/startup/main.js`, which loads
+  the same function files the old glob did.
 - Automatic settings backup with point-in-time restore
   ([docs/settings-backup.md](docs/settings-backup.md)). After every settings
   change, at startup and hourly, the server writes a full JSON snapshot of the

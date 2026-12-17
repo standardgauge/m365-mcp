@@ -16,6 +16,11 @@ name: Deploy
 #   EXTENSION_LEGACY_KEYCHAIN_PREFIX
 #                          applied to the app as the setting of the same name
 #                          (see the README). Unset leaves the app's value alone.
+#   SYNC_COPY_APP_NAME     the sync-only copy's Container App, when the
+#                          templates were applied with syncCopy=true
+#                          (docs/sync-copy.md); usually <CONTAINER_APP_NAME>-sync.
+#                          Its image is moved to the same tag once the answering
+#                          app has passed its smoke. Unset skips it.
 #
 # And this repository SECRET:
 #   AZURE_CREDENTIALS   service principal JSON with Contributor on the resource
@@ -391,6 +396,39 @@ jobs:
             exit 1
           fi
           echo "frontend OK — ${FRONTEND_URL} serves the admin SPA"
+
+      # The sync copy (docs/sync-copy.md) runs the same image with no address,
+      # so it is proved by its revision's health rather than over HTTP. It moves
+      # only after the answering app above has passed its smoke.
+      - name: Update sync copy
+        if: ${{ vars.SYNC_COPY_APP_NAME != '' }}
+        env:
+          DEPLOY_IMAGE: ${{ steps.meta.outputs.image }}
+          SYNC_COPY_APP_NAME: ${{ vars.SYNC_COPY_APP_NAME }}
+        run: |
+          set -euo pipefail
+          az containerapp update \
+            --name "${SYNC_COPY_APP_NAME}" \
+            --resource-group "${AZURE_RESOURCE_GROUP}" \
+            --image "$DEPLOY_IMAGE" >/dev/null
+          deadline=$(( $(date +%s) + 300 ))
+          while :; do
+            app=$(az containerapp show --name "${SYNC_COPY_APP_NAME}" --resource-group "${AZURE_RESOURCE_GROUP}" -o json)
+            rev=$(jq -r '.properties.latestRevisionName' <<<"$app")
+            image=$(jq -r '.properties.template.containers[0].image' <<<"$app")
+            health=$(az containerapp revision show --name "${SYNC_COPY_APP_NAME}" --resource-group "${AZURE_RESOURCE_GROUP}" \
+              --revision "$rev" --query properties.healthState -o tsv 2>/dev/null || echo unknown)
+            if [ "$image" = "$DEPLOY_IMAGE" ] && [ "$health" = "Healthy" ]; then
+              echo "sync copy OK — revision ${rev} healthy on ${DEPLOY_IMAGE}"
+              echo "- **Sync copy:** ${SYNC_COPY_APP_NAME} revision ${rev} healthy" >> "$GITHUB_STEP_SUMMARY"
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::sync copy revision ${rev} is '${health}' on '${image}' after 300s, expected Healthy on ${DEPLOY_IMAGE}"
+              exit 1
+            fi
+            sleep 10
+          done
 
   # The steps above prove the right image is serving. This job proves it works:
   # one real Graph read per service, under a read-only agent key, and the
