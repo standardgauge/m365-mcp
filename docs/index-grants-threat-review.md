@@ -14,9 +14,14 @@ of this server that fills the index. It acts for people who aren't present, and
 for shared sites it holds this server's first application permission.
 [Changes needed first](#changes-needed-first) lists nine changes. One of them
 is High: the sync copy's checks on its own identity miss an application
-permission that would read every mailbox. Code running in the sync copy also
-holds every signed-in person's full delegated access, write and send included,
-which the proposal doesn't say.
+permission that would read every mailbox. As proposed, code running in the sync
+copy would also have held every signed-in person's full delegated access, write
+and send included. The operator has since narrowed that for the first release
+(C12): the sync copy holds no person's session and can't read the session
+store, and mail grants come from a separate app registration with delegated
+`Mail.Read` only. A firm that can't build the permission alerts in C4 can't
+turn the index on. Both are recorded under
+[Decisions for the operator](#decisions-for-the-operator).
 
 ## What is being reviewed
 
@@ -40,12 +45,17 @@ runs this server's image a second time:
 Two kinds of source, two ways of reading them:
 
 - **A person's mail, through an index grant.** A person opts in from their
-  console page and picks a lifetime. The server records a grant: a narrowed
-  session like an agent key's, limited to mail, read-only, and to the sync
-  operations (a change feed, a batch read that returns clean text in chunks, a
-  batch policy check that returns allowed or removed, and a read of the firm's
-  tag list). No bearer is issued and no inbound request can use it. Only the
-  sync copy's own loop can.
+  console page and picks a lifetime. The server records a grant, limited to
+  mail, read-only, and to the sync operations (a change feed, a batch read that
+  returns clean text in chunks, a batch policy check that returns allowed or
+  removed, and a read of the firm's tag list). No bearer is issued and no
+  inbound request can use it. Only the sync copy's own loop can. The proposal
+  made a grant a narrowed session row like an agent key's. The operator's
+  decision (C12) changes that: the person consents, at opt-in, to a separate
+  app registration that carries delegated `Mail.Read` and nothing else, and the
+  grant holds that registration's refresh token in a grant store of its own,
+  apart from the session store and under its own key. No mailbox is indexed
+  until that is built.
 - **A shared site, through the sync copy's own managed identity.** An
   administrator picks sites from the allow-list. The sync copy reads them with
   Graph's `Sites.Selected` application permission, granted the read role on
@@ -88,21 +98,24 @@ design. C12 is new.
 
 | | Mail grant | Site access |
 |---|---|---|
-| Identity Graph sees | The person, delegated | The sync copy's managed identity, app-only |
-| Graph permissions on the token | The full consented set: mail read and write, files and sites read and write, and the rest in [Entra setup](entra-setup.md) | `Sites.Selected`, with the read role on each chosen site, and nothing else if C4 holds |
+| Identity Graph sees | The person, delegated, through the separate grant registration | The sync copy's managed identity, app-only |
+| Graph permissions on the token | Delegated `Mail.Read` only, if C4 holds on the grant registration | `Sites.Selected`, with the read role on each chosen site, and nothing else if C4 holds |
 | What the server lets it do | Read the person's mail through the sync operations | Read the chosen sites through the sync operations |
 | Policy applied before anything is sent to the index | Global and personal deny lists, blocked labels, the allow-list | Global deny list, blocked labels, the allow-list |
-| Write, send, delete | Not through the sync operations. Code running in the sync copy can, as the person, with the full set above: see [What a stolen sync copy gets](#what-a-stolen-sync-copy-gets) | No. The identity has the read role only |
+| Write, send, delete | No. The token carries `Mail.Read` only, so code running in the sync copy can't either | No. The identity has the read role only |
 | Other people's mail | No | No, if C4 holds |
 
-**The mail grant's limits are this server's, not Graph's.** The refresh token
-behind a grant is the same one the person's own sessions use, with every
-delegated scope the registration carries. That is already true of agent keys
-(row 3.8 of the [threat model](threat-model.md)) and it is acceptable for the
-same reason: Graph still bounds the token to what the person can reach. But a
-bug in the grant's narrowing, or any code running in the sync copy that isn't
-this server's, widens the sync copy's reach to the person's full delegated
-access, write and send included.
+**The mail grant's read-only limit is Graph's.** As proposed, the refresh
+token behind a grant was the one the person's own sessions use, with every
+delegated scope the main registration carries, so read-only was only this
+server's rule and any code in the sync copy could have redeemed it for write
+and send. Under the decided design it comes from a registration consented for
+delegated `Mail.Read` alone, and Graph won't issue it anything more. What stays
+this server's are the narrower limits inside the person's mail: the window, the
+excluded folders and the deny lists (C6). Code running in the sync copy that
+isn't this server's skips those and reads all of each opted-in person's mail.
+Two things keep the registration at `Mail.Read`: nobody consents more on it,
+and nobody adds an application permission to it. C4 watches both.
 
 **The site access's limits are Graph's, but nobody can see them from the
 token.** `Sites.Selected` opens nothing until a site is granted to the identity
@@ -134,24 +147,28 @@ the site identity is attached only to the sync copy. That is a large
 improvement on the first pass, and it moves the whole question to one place:
 **who can run code as the sync copy.**
 
-The sync copy holds three things at once:
+As proposed, the sync copy would have used the same session store and keys as
+the answering copy, since a grant was a session row, and so could have
+decrypted every stored session, each with the person's full delegated set. The
+operator's decision (C12) removes that. The sync copy holds two things:
 
-1. The ability to use every opted-in person's grant, through the same session
-   store and keys the answering copy uses. A grant is read-only only because
-   this server's code says so; its refresh token carries the person's full
-   delegated set.
-2. Unless something stops it, the ability to decrypt every other session in
-   that store too, since it is the same image with the same keys. A grant is a
-   session row, and the store doesn't separate them. Each of those sessions is
-   also the full delegated set.
-3. The site identity, which the answering copy doesn't have.
+1. The grant store and its key: every opted-in person's grant, each a refresh
+   token for delegated `Mail.Read` through the separate registration.
+2. The site identity, which the answering copy doesn't have.
+
+It holds no person's session, and neither the session store's access nor its
+encryption key (`MCP_DATA_ENCRYPTION_KEY`, which today's shell already goes
+without, row 16.5). That has to stay a tested property: a build check that
+fails if the sync copy's deployment gets the session key or access to the
+session table, the same way C4's check keeps its identity off the answering
+copy.
 
 So whoever can exec into the sync copy, roll it to an image of their own, or
-change its command holds everything the answering copy holds, plus the chosen
-sites. Row 6.2 already says that Contributor on the resource group controls the
-runtime and is kept to people trusted with every user's Graph access. The sync
-copy needs the same rule, written down, and no narrower "can restart the sync
-copy" role handed out for convenience.
+change its command can read every opted-in person's mail and the chosen sites,
+and can't send, write or act for anyone. Row 6.2 already says that Contributor
+on the resource group controls the runtime and is kept to people trusted with
+every user's Graph access. The sync copy needs the same rule, written down, and
+no narrower "can restart the sync copy" role handed out for convenience.
 
 **Which workloads hold the site identity.** A system-assigned identity belongs
 to one resource. A user-assigned identity belongs to whatever it is attached
@@ -173,7 +190,7 @@ Microsoft Graph, not only for which identity blocks its template lists.
 |---|---|---|
 | The person opts out | A stop in this server's own record (C7), written before it is passed to the index, then a stop in the index's control record | At once for reading, since the sync copy checks this server's record before every read. At once for searching and writing, since the index refuses the target in the same transaction. The grant row goes once both records hold the stop |
 | An administrator or the webhook stops it | The same | The same |
-| The person signs out everywhere | Logout deletes all of the person's session rows, grants included | 30 seconds, as row 3.3 gives a deleted session |
+| The person signs out everywhere | Logout deletes all of the person's session rows and, since grants now sit in their own store, has to delete the person's grants there as well | 30 seconds, as row 3.3 gives a deleted session, if the grant store's reads are cached no longer |
 | Entra revokes the person's sessions, resets their password, or disables the account | The next refresh fails | Up to the cached access token's remaining life, about an hour |
 | The person leaves the firm | The same, once the account is disabled | The same |
 | No successful sync for 14 days | This server counts the 14 days from its own record of the last successful sync and stops the grant or site itself (C7). The index stops and purges the partition on its own count | 14 days |
@@ -188,10 +205,10 @@ first pass asked for, with one exception the operator chose knowingly.
 
 "Always" has no end except opting out, signing out everywhere, leaving, or 14
 days without a sync. Entra's refresh tokens slide: each use extends them. A
-sync copy refreshing every hour keeps the person's delegated access alive for
-as long as the account exists, whether or not the person uses anything again.
-Their access to their own mail is the reach, and nothing ends it on a
-schedule. That is the residual, and it is recorded under
+sync copy refreshing every hour keeps the grant registration's `Mail.Read`
+alive for as long as the account exists, whether or not the person uses
+anything again. Read access to their own mail is the reach, and nothing ends it
+on a schedule. That is the residual, and it is recorded under
 [Decisions for the operator](#decisions-for-the-operator).
 
 Two things the decision leaves open, which the build has to settle:
@@ -217,7 +234,10 @@ compromise can be contained without making everyone opt in again. Turning the
 feature off should end every grant and stop the sync copy, not just hide the
 console page. And because the site identity's token can't be revoked, the
 switch alone doesn't end site access: the steps have to include removing the
-identity's site grants, or deleting the identity.
+identity's site grants, or deleting the identity. The separate grant
+registration gives the end-all switch a second lever outside this server:
+disabling that registration's service principal in Entra stops every grant's
+refresh, whatever the grant store still holds.
 
 ### Stops this server decides
 
@@ -263,17 +283,25 @@ identity endpoint.
 
 These are two different cases with very different reach.
 
-**Code running in the sync copy gets** everything code running in the
-answering copy would: every stored session, grants included. Each one is a
-refresh token for the full consented delegated set in
-[What it can reach](#what-it-can-reach). It needs no tool. It can call Graph
-directly as any signed-in person and read, send, write, move or delete their
-mail and files, anywhere that person can. A grant's read-only limit is a rule
-this server's code applies to itself, so code that has replaced it doesn't
-apply it. On top of that it gets the chosen sites through the site identity,
-and any site granted to it by mistake since the last audit. The sync copy has
-outbound access to Graph by design, so exfiltration and misuse both have
-somewhere to go.
+**Code running in the sync copy gets** every grant in the grant store. Each
+one is a refresh token for delegated `Mail.Read` through the separate
+registration. It needs no tool. It can call Graph directly and read all of
+every opted-in person's mail, past the window, the excluded folders and the
+deny lists, which are this server's rules and not Graph's. It can't send,
+write, move or delete, and it can't touch their files, because Graph won't
+issue the token anything but `Mail.Read`. It gets no other session: the sync
+copy holds neither the session store's access nor its key, so a person who
+never opted in is out of reach. On top of that it gets the chosen sites
+through the site identity, and any site or permission granted to either
+identity by mistake before C4's alerts fire. The sync copy has outbound access
+to Graph by design, so exfiltration has somewhere to go.
+
+That is the operator's narrowed design. As first proposed, the same code would
+have held every stored session with the full delegated set, write and send
+included, the same as a compromise of the answering copy. The narrowing holds
+only as long as the build check in [Who can use it](#who-can-use-it) keeps the
+session key and table out of the sync copy, and C4 keeps the grant
+registration at `Mail.Read`.
 
 **A token read from the identity endpoint gets** the chosen sites, read-only,
 for up to 24 hours, from anywhere. Managed identity tokens can't be revoked,
@@ -282,9 +310,9 @@ identities. It gets no mail, no grant, and no session.
 
 **Neither gets** any other firm's tenant. The limits of the sync operations,
 no write, send or delete and nothing on a deny list or carrying a blocked
-label, hold against a compromised index driving an unmodified sync copy. They
-don't hold against code running in the sync copy, which is why C12 has to
-state that case as it is.
+label, hold against a compromised index driving an unmodified sync copy. Code
+running in the sync copy gets past the deny lists and blocked labels, and not
+past `Mail.Read`, which is Graph's limit. C12 records that case as it is.
 
 **How it would be noticed (C9).** Every read by a grant or the site identity
 should write an audit row naming the grant or site. Today audit writes fail
@@ -298,9 +326,10 @@ resync could need in a day, and each person should see on their console page
 how many of their items were read today. Code with full control of the sync
 copy can skip its own audit, so the index-side count is the half that matters.
 
-**How it ends.** For code in the sync copy: the suspend switch, then a new
-image and, if any session could have been read, the same response as a
-compromise of this server today. For a stolen token: remove the identity's site
+**How it ends.** For code in the sync copy: the suspend switch, disabling the
+grant registration's service principal, rotating the grant store's key, then a
+new image. Every opted-in person is told their mail could have been read. For a
+stolen token: remove the identity's site
 grants or delete the identity. Waiting the 24 hours out is the alternative.
 
 ## The sync copy's identity
@@ -352,9 +381,11 @@ Two supported checks cover the case instead:
   records every app role assignment made to a service principal. Sent to the
   firm's Log Analytics workspace, with an alert rule on the sync identity's
   object id, a new assignment alerts within minutes, usually before the sync
-  copy has fetched a token that carries it. Sending Entra's audit log to Log
-  Analytics needs an Entra ID P1 or P2 licence. A firm without one has only the
-  tripwire and the audit, and the deployment docs should say so.
+  copy has fetched a token that carries it. The same alert covers the grant
+  registration: any app role assignment to it, and any delegated permission
+  grant on it beyond `Mail.Read`. Sending Entra's audit log to Log Analytics
+  needs an Entra ID P1 or P2 licence. By the operator's decision, a firm
+  without it can't turn the index on (below).
 
 The tripwire has a gap of its own: anything scoped to some mailboxes and not
 the set-aside one gets past it. There are two ways to scope mail access, and
@@ -390,14 +421,18 @@ not as another endpoint to probe:
   way the Entra alert covers Graph. Which route a firm can use depends on its
   licences, and the deployment docs should name both and what each needs.
 
-If a firm builds neither Exchange alert, the audit is the only control on that
-plane, and its interval (a month, as proposed) is the window in which a scoped
-Exchange grant reads the mailboxes in its scope unnoticed. That window goes in
-the result as a residual for the operator to accept. Running the Exchange half
-of the audit more often, weekly or on every sync deployment, narrows it, and
-costs one read-only Exchange session. The same holds for the Entra plane in a
-firm without P1 or P2: tripwire plus audit, with the audit interval as the
-window for anything the tripwire can't see.
+**Both alerts are an admission gate, not an option.** Without them, the audit
+is the only control on a grant the tripwire can't see, and its interval (a
+month, as proposed) would be the window in which a scoped grant reads the
+mailboxes in its scope unnoticed. The operator has decided a firm can't accept
+that window: the index can't be turned on in a tenant that lacks either alert
+path. Enabling it has to check, not assume, that both alert rules exist and are
+live: the Entra and Exchange rules each on both the site identity and the grant
+registration, each proven by a test event that fired, the same way C4 item 4 asks
+the tripwire to prove it is still running. A rule that stops firing later is a
+failed check, and the sync copy stops until it is back. The deployment docs
+name both routes and what each needs, including the Entra ID P1 or P2 licence,
+so a firm knows before it starts that it can't enable the index without them.
 
 **The rest of C4:**
 
@@ -411,16 +446,21 @@ window for anything the tripwire can't see.
 3. **The wider tripwire above,** a set-aside site, mailbox and OneDrive, run
    before every sync cycle and failing closed, plus an alert on each
    permission authority: the Entra audit-log alert on any app role assignment
-   to the identity, and the Exchange alert on any service principal
-   registration or management role assignment for it. The token's `roles` claim may be
-   logged, never relied on.
+   to the identity or the grant registration, and on any delegated grant on the
+   registration beyond `Mail.Read`, and the Exchange alert on any service
+   principal registration or management role assignment for either. The
+   index can't be enabled, and the sync copy doesn't run, unless both alert
+   paths are present and proven live. The token's `roles` claim may be logged,
+   never relied on.
 4. **The tripwire's site is set aside on purpose,** with an owner who knows
    what it is for, and in a location a site sweep wouldn't grant by accident.
    The tripwire needs a liveness check of its own: a tripwire that has stopped
    running looks the same as one that passes.
 5. **The audit covers every permission authority:** app role assignments on
-   Graph, every site permission granted to the identity, and its Exchange
-   service principal and management role assignments, which should be none. An overdue audit alerts, as the
+   Graph, every site permission granted to the identity, its Exchange service
+   principal and management role assignments, which should be none, and the
+   grant registration's permissions, which should be delegated `Mail.Read` and
+   nothing else. An overdue audit alerts, as the
    proposal says, and so does a removed site whose grant is still on the
    identity.
 6. **Every site read is audited by site,** under C9.
@@ -445,8 +485,10 @@ the second claim stops being true and the third needs a qualifier. It would
 need to say something like:
 
 > When the retrieval index is enabled, a second copy of this server, which
-> answers nobody, fills it. For a person who opts in, it reads their mail,
-> read-only, with their own delegated access, for as long as they chose. For
+> answers nobody, fills it. For a person who opts in, it reads their mail
+> through a separate app registration that holds delegated `Mail.Read` and
+> nothing else, for as long as they chose. It never holds anyone's sign-in
+> session. For
 > shared sites an administrator picks, it reads them with its own managed
 > identity, which holds Graph's `Sites.Selected` permission and read access to
 > those sites only. That is the one application permission, it is never
@@ -455,9 +497,9 @@ need to say something like:
 
 **[What an agent can never do](what-an-agent-can-never-do.md), item 1.** "The
 app registration has no application permissions and there is no service
-account." With the index on, the app registration still has none and there is
-still no service account, but there is an application permission, on a
-different identity. The item has to say so rather than stay true on a
+account." With the index on, neither the app registration nor the separate
+grant registration has any and there is still no service account, but there is
+an application permission, on a different identity. The item has to say so rather than stay true on a
 technicality. A new item belongs in the short list:
 
 > Read anyone's mail through the index who hasn't opted in, or read mail after
@@ -490,19 +532,18 @@ question for the whole system.
 | # | Change | Severity | Why |
 |---|---|---|---|
 | C3 | Enforce each grant's chosen lifetime in this server, anchored on its creation time and checked before every refresh. State what "the person's own live session" means, and whether the 30-day sign-in cap applies. | Medium | The operator has set the lifetimes and the renewal rule. The proposal still doesn't say which check ends a grant, and two readings give different answers. |
-| C4 | The sync copy's identity: separate from the runtime identity and attached only to the sync copy, checked by a build test; system-assigned, or Managed Identity Operator kept to the row 6.2 set; a tripwire that tries a set-aside site, mailbox and OneDrive before every sync cycle and stops sync if any opens, with an owner and a liveness check; an alert on each permission authority, Entra app role assignments and Exchange RBAC for Applications assignments, both on the identity; an audit covering app roles, site grants and Exchange role assignments; deployment docs naming who may run code in the sync copy. Token contents are telemetry, not a control. | High | The daily site tripwire misses a tenant-wide mail permission, which would read every mailbox for up to a month before the audit saw it, and an Exchange RBAC grant scoped past the canary mailbox gets past any tripwire and any Entra alert. The rest decides who holds the identity. |
+| C4 | The sync copy's identity: separate from the runtime identity and attached only to the sync copy, checked by a build test; system-assigned, or Managed Identity Operator kept to the row 6.2 set; a tripwire that tries a set-aside site, mailbox and OneDrive before every sync cycle and stops sync if any opens, with an owner and a liveness check; an alert on each permission authority, Entra app role assignments and delegated grants and Exchange RBAC for Applications assignments, on both the identity and the grant registration; no enablement, and no sync, unless both alert paths are present and proven live; an audit covering app roles, site grants, Exchange role assignments and the grant registration's permissions; deployment docs naming who may run code in the sync copy. Token contents are telemetry, not a control. | High | The daily site tripwire misses a tenant-wide mail permission, which would read every mailbox for up to a month before the audit saw it, and an Exchange RBAC grant scoped past the canary mailbox gets past any tripwire and any Entra alert. The rest decides who holds the identity. |
 | C7 | Keep a stop record in this server, written before a stop goes to the index, append-only, with pending stops counted as stops. The sync copy checks it before every read and refuses any target not active there. Count the 14-day no-sync stop here. After a restore on either side, a stop in either record holds. Read nothing when the record can't be read. | Medium | The index's own check runs after it has the text, and this review treats the index as something that can be compromised. Without this, an opt-out holds only as long as the index honours it. |
 | C6 | Bound every read by the grant or the site, not by what the index sent: the window, the excluded folders (Junk, Deleted Items, Drafts), the grant's own mailbox and the chosen sites, on the change feed, the batch read and the batch check. | Medium | The index chooses what is read next, and the proposal treats it as something that can be compromised. |
 | C8 | A suspend switch and an end-all switch, in the admin console and the incident response steps, including removing the identity's site grants. Turning the feature off ends every grant and stops the sync copy. | Medium | A site token can't be revoked, so containment has to happen on this side and at the sites. |
 | C9 | Fail sync reads closed on audit, cap reads per grant and per site per day, alert on reads without matching index writes, and show each person their count. | Medium | An unattended copy reading everyone's mail needs a record that can't silently stop, and one half of it has to be outside the copy. |
 | C10 | With the feature off: no grants, the image refuses to start as a sync copy, no Graph app role on any identity, and a `tools/list` identical to today's, each proven by a test. | Medium | Off by default has to be a tested property. |
 | C11 | Ship the guarantee changes above in the same pull request as the feature. | Low | A published claim that stops being true is a finding of its own. |
-| C12 | Write down that code running in the sync copy holds every stored session (today's shell has neither the session store nor its key, row 16.5; the build that fills the index gives it both), not only grants, and that each carries the person's full delegated access, write and send included. Then either accept it, or narrow it: split the grant rows from the session store so the sync copy can't decrypt other sessions, and take grants through a separate app registration consented for delegated `Mail.Read` only, so a grant's refresh token can't be redeemed for more. Splitting the store alone still leaves every opted-in person's full delegated access in the sync copy. | Medium | Its compromise is a compromise of this server plus the sites: read, send, write and delete as every signed-in person. The proposal describes it as a copy that only fills the index. |
+| C12 | As decided by the operator for the first release: the sync copy holds no person's session, and neither the session store's access nor its key, proven by a build check. Grants come from a separate app registration consented for delegated `Mail.Read` only, kept in a grant store of their own under their own key, and no mailbox is indexed until that is built. Logout deletes the person's grants there too. The published docs say that code running in the sync copy can read every opted-in person's mail in full, past the window and deny lists, and the chosen sites, and can't send, write or delete. | Medium | As proposed, its compromise would have been a compromise of this server plus the sites: read, send, write and delete as every signed-in person. The narrowing takes that to read-only mail of those who opted in, and it holds only while the build check and C4's watch on the grant registration hold. |
 
-C4's first item is built (rows 16.1 and 16.2). C3, C4's third item, C6, C7 and
-C10 are this server's to build.
-C4's Entra and Exchange halves, both alerts included, and C8's site step are
-deployment rules. C9 is shared with the index, and so is the restore step in
+C4's first item is built (rows 16.1 and 16.2). C3, C4's third item and its
+enablement gate, C6, C7, C10 and C12 are this server's to build. C4's Entra and
+Exchange halves, both alerts included, and C8's site step are deployment rules. C9 is shared with the index, and so is the restore step in
 C7.
 
 ## Decisions for the operator
@@ -515,22 +556,26 @@ C7.
   identity reads the chosen sites for up to 24 hours from anywhere, and
   Conditional Access doesn't apply. I'd accept it. The reader account it
   replaced was worse on every count.
-- **The detection window without the alerts.** A firm that can build neither
-  the Entra alert nor the Exchange alert has the tripwire and the audit, and a
-  scoped grant the tripwire can't see reads the mailboxes in its scope until
-  the next audit. Monthly, as proposed, that is up to a month. I'd ask for the
-  Exchange half of the audit weekly in that case, and the operator should
-  decide whether such a firm can turn the feature on at all.
-- **C12.** Accepting it means a second runtime, with outbound access to Graph
-  and nobody signed in to watch it, is as trusted as this server. Its
-  compromise is every signed-in person's mail and files, read, send, write and
-  delete, plus the chosen sites. That matches row 6.2, which already holds the
-  answering copy to the same standard, and the C4 rule on who may run code is
-  what it rests on. Narrowing it is real work: splitting the store, and a
-  separate `Mail.Read`-only registration for grants, which is the half that
-  actually takes write and send away from the grants. I'd accept it for a
-  first build and say so plainly in the docs, with the separate registration
-  as the narrowing to build if the operator wants one.
+- **The detection window without the alerts.** Decided by the operator,
+  2026-12-17: a firm that hasn't set up both the Entra and the Exchange alerts
+  can't turn the index on. There is no monthly or weekly residual to accept,
+  because the tripwire-and-audit-only deployment the review described isn't
+  allowed. C4 carries it as an enablement gate that checks the alert rules are
+  live, not one that trusts the deployment docs were followed.
+- **C12.** Decided by the operator, 2026-12-17: narrowed for the first
+  release. The sync copy that reads shared sites holds no person's session and
+  can't read the session store. Before any mailbox is indexed, grants go
+  through a separate app registration with delegated `Mail.Read` only. The
+  review had recommended accepting the full-session design for a first build;
+  that recommendation is withdrawn. What remains is the narrowed reach under
+  [What a stolen sync copy gets](#what-a-stolen-sync-copy-gets): every
+  opted-in person's mail, read-only and in full, plus the chosen sites. It
+  rests on the build check that keeps the session key and table out of the
+  sync copy, C4's watch on the grant registration, and the row 6.2 rule on who
+  may run code there.
+
+The result stays changes needed first. C3 to C12 are built under their own
+tickets.
 
 ## Threat model
 
@@ -538,4 +583,5 @@ The [threat model](threat-model.md) describes the code on `main`. The sync
 copy's shell is there already, as asset A15 and section 16. The rest of this is
 not built, so those tables don't change yet. The model lists this review under
 proposals, with the assets, boundary and rows a build would add, including the
-change to row 16.5 once the sync copy holds sessions and a grant.
+change to row 16.5 once the sync copy holds the grant store and the site
+grants, and still no person's session.
