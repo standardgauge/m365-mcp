@@ -66,6 +66,9 @@ param vnetAddressPrefix string = '10.40.0.0/16'
 @description('Infrastructure subnet for the environment, inside vnetAddressPrefix. A Consumption-only environment needs a /23 or larger.')
 param infrastructureSubnetPrefix string = '10.40.0.0/23'
 
+@description('Also deploy the sync-only copy: the same image as a second Container App with MCP_RUN_MODE=sync, no address, no secrets and its own managed identity, which this app never gets (docs/sync-copy.md). Off by default; with it off nothing here changes.')
+param syncCopy bool = false
+
 // ── Secrets (passed in at deploy time — never hard-code) ──────────────────────
 @secure()
 param azureClientId string
@@ -504,6 +507,25 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
         ]
       }
     }
+  }
+}
+
+// ── Sync-only copy (syncCopy option, infra/sync-copy.bicep) ─────────────────
+// Its identity is declared inside the module and never passed back here: the
+// answering app above must not carry it (scripts/sync-identity-check.js).
+module syncCopyApp 'sync-copy.bicep' = if (syncCopy) {
+  name: '${appName}-sync-copy'
+  dependsOn: [
+    acrPullRoleAssignment
+  ]
+  params: {
+    location: location
+    appName: appName
+    answeringAppName: containerAppName
+    environmentId: cae.id
+    registryServer: acr.properties.loginServer
+    acrPullIdentityId: acrPullIdentity.id
+    imageTag: imageTag
   }
 }
 

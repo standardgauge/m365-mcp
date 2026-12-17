@@ -1,0 +1,98 @@
+# The sync-only copy
+
+The same image can run a second time as a copy that answers nobody. It exists
+for work that has to read Microsoft 365 without a person present, such as
+keeping an outside index current ([retrieval hooks](retrieval-hooks.md)). That
+work may one day need an identity of its own, and that identity must never sit
+on anything that answers people. So it gets an app of its own, with no
+address, no tools and no sign-in, and the answering app never carries its
+identity.
+
+It is off by default. A deployment that doesn't turn it on is unchanged: same
+routes, same tools, same template output.
+
+Today the sync copy does no work of its own. This page covers the mode, the
+deployment and the checks, so the identity has somewhere to live before
+anything uses it.
+
+## What runs in sync mode
+
+`MCP_RUN_MODE` picks the mode when the container starts:
+
+| Value | Mode |
+|---|---|
+| unset, empty or `answer` | The answering copy, as every deployment has always run. |
+| `sync` | The sync copy. |
+| anything else | Refused. The container exits before the Functions host starts. |
+
+An unknown value is refused, not defaulted. A typo in the sync app's setting
+must not start a full answering copy next to the sync identity.
+
+In sync mode the Functions host registers `GET /health` and nothing else. The
+MCP endpoint, every tool, every REST route, the admin console, sign-in, the
+install routes and the extension update routes are never registered, so they
+return the host's 404. The modules behind them aren't loaded either. The
+loader is `src/startup/functions.ts`. The worker's entry point used to be a
+glob over every file in `dist/functions/`; now it is `dist/startup/main.js`,
+which loads that same set in the answering copy and only `health` in the sync
+copy.
+
+The sync copy doesn't need `MCP_SESSION_HMAC_KEY` or `MCP_DATA_ENCRYPTION_KEY`,
+since nothing in it uses them, and the template doesn't give it them. The
+template also sets `AzureWebJobsDisableHomepage=true`, because without a
+console route the Functions host would otherwise serve its own landing page at
+`/`.
+
+## Deploying it
+
+Both `infra/main.bicep` and `infra/container-app.bicep` take a `syncCopy`
+parameter, `false` by default. With it set to `true` they also deploy
+`infra/sync-copy.bicep`:
+
+- A Container App named `<containerAppName>-sync`, in the same environment,
+  running the same image repository and tag with `MCP_RUN_MODE=sync`.
+- **No ingress.** The app has no address, public or internal. The probes in
+  `infra/probes.json` reach `/health` on the container port directly.
+- **One replica**, always running.
+- **No secrets.** No client secret, no application keys, no storage account,
+  no Key Vault reference.
+- **Two identities:** the image-pull identity the answering app already uses,
+  which holds only `AcrPull` on the registry, and a new user-assigned identity,
+  `<appName>-sync`, that belongs to this app alone.
+
+The template grants the sync identity nothing. Any permission it later gets is
+granted by an administrator, outside the templates. To find its principal:
+
+```bash
+az identity show --resource-group <rg> --name <appName>-sync --query principalId -o tsv
+```
+
+The deploy workflow updates images and never applies Bicep, so an existing
+install turns the copy on by applying its template once with
+`syncCopy=true`. To roll the sync copy forward with each deploy after that,
+set the repository variable `SYNC_COPY_APP_NAME` to its app name. The deploy
+then moves it to the same image once the answering app has passed its smoke,
+and waits until its new revision reports healthy. With the variable unset,
+the deploy doesn't touch it.
+
+It costs one always-on replica at 0.5 vCPU and 1 GiB.
+
+## What keeps the two apart
+
+| Holds | Where |
+|---|---|
+| The sync copy registers only `GET /health`. Every route the answering copy registers is absent from it, and no MCP, tool, sign-in or console module loads. | `src/__tests__/syncCopyRoutes.test.ts`, which loads the real function files through the real loader in both modes |
+| The image as built answers `/health` in sync mode with no keys, returns 404 on the MCP endpoint, sign-in, the console, the installer and the REST routes that answer in the answering container, and an unknown mode stops it. | CI, *Container Boot*, step *Sync copy serves /health and nothing else* |
+| The sync identity is declared in `infra/sync-copy.bicep` and nowhere else, and no other template reads it back from the module. | `scripts/sync-identity-check.js`, run in CI as *Sync identity stays off the answering app* |
+| The answering app carries only its image-pull, runtime and system-assigned identities, and names no other identity on a registry or a Key Vault reference. | the same check |
+| No template outside the sync module grants or declares a Microsoft Graph application permission (a Graph Bicep resource, an app role assignment, required resource access, Graph's app id), and no template runs a deployment script. In the sync module a Graph resource is allowed only if it is granted to the sync identity. | the same check |
+| The sync app has no ingress and no secrets, sets `MCP_RUN_MODE=sync` and turns the host's landing page off. It is deployed only behind `syncCopy`, which defaults to `false`. | the same check |
+
+`src/__tests__/syncIdentityCheck.test.ts` runs the check against copies of the
+templates broken in each of those ways, so a check that had stopped failing
+would show up there.
+
+The check reads the templates in this repository. It can't see a change made
+outside them: someone with rights on the resource group can still attach the
+sync identity to the answering app in the portal. See the
+[threat model](threat-model.md#14-the-sync-only-copy), row 14.1.

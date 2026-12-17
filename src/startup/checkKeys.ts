@@ -1,4 +1,5 @@
 import { cryptoKeyProblems } from '../services/credentialCrypto.js';
+import { resolveRunMode, RunModeError } from '../services/runMode.js';
 
 /**
  * Container startup gate for the application keys.
@@ -10,6 +11,10 @@ import { cryptoKeyProblems } from '../services/credentialCrypto.js';
  * becomes ready, and the new revision fails to provision while the previous
  * one keeps serving.
  *
+ * It also checks MCP_RUN_MODE (src/services/runMode.ts) and refuses a value it
+ * does not know. The sync copy loads no route that uses the keys and is
+ * deployed without them, so in that mode they are not required.
+ *
  * Lives outside src/functions so the Functions host never loads it as an entry
  * point, and so tests can call it without spawning a process.
  */
@@ -17,6 +22,17 @@ export function runStartupKeyCheck(
   env: NodeJS.ProcessEnv,
   log: (line: string) => void,
 ): number {
+  try {
+    if (resolveRunMode(env) === 'sync') {
+      log('[startup] MCP_RUN_MODE is sync: health check only, application keys not required');
+      return 0;
+    }
+  } catch (err) {
+    if (!(err instanceof RunModeError)) throw err;
+    log(`[startup] FATAL: ${err.message}`);
+    log('[startup] Refusing to start.');
+    return 1;
+  }
   const problems = cryptoKeyProblems(env);
   if (problems.length === 0) {
     log('[startup] MCP_SESSION_HMAC_KEY and MCP_DATA_ENCRYPTION_KEY validated');

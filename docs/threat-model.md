@@ -48,6 +48,7 @@ defence in depth, accuracy of a documented claim, or bounded nuisance.
 - [11. Supply chain and deployment](#11-supply-chain-and-deployment)
 - [12. Text extraction from untrusted files](#12-text-extraction-from-untrusted-files)
 - [13. The Work IQ probe](#13-the-work-iq-probe)
+- [14. The sync-only copy](#14-the-sync-only-copy)
 - [Gap register](#gap-register)
 - [Penetration test scope](#penetration-test-scope)
 - [Keeping this document current](#keeping-this-document-current)
@@ -116,6 +117,7 @@ content; it stores credentials, policy and audit rows.
 | A12 | Deployment credentials | Fork repository secrets, deploy principal | Push a new image to the instance. |
 | A13 | Agent API keys | Client-side wherever the owner put them (a secret store, a CI variable); HMAC only in `agentKeys`, bound to a `client` session row in `mcpSessions` | A bearer credential narrower than its owner's session, valid until the expiry its owner chose, at most the tenant's maximum (365 days by default). Whoever holds it acts as the owner within the key's policy ([agent API keys](agent-api-keys.md)). |
 | A14 | Settings snapshots | A write-once Blob container in a storage account of its own, one JSON copy of A7 per change and about one an hour ([settings backup](settings-backup.md)) | The way back from a lost or tampered policy. They also hold what A7 holds: user object ids, the names on deny entries, folder, mailbox and site paths, sensitivity label ids. No tokens, keys, sessions or message content. |
+| A15 | The sync copy's managed identity | A user-assigned identity, `<appName>-sync`, attached only to the sync-only Container App when a deployment turns that copy on ([sync-only copy](sync-copy.md)) | The templates grant it nothing. Whatever a deployment later grants it is reach that needs no person's sign-in, so it must never be attached to anything that answers people. |
 
 ---
 
@@ -558,6 +560,27 @@ sees their mail in memory.
 | 13.2 | S, E | The Work IQ token is stolen while the probe runs. `WorkIQAgent.Ask` is described by Microsoft as read and write access to the user's Microsoft 365 data through Work IQ. | The operator supplies a short-lived access token from a separate app registration made for the probe; the probe never asks for or keeps a refresh token. It takes the token from the environment, never from a file or the command line, and refuses one that expires within five minutes. The guide says to delete the registration afterwards. | Anyone who can read the process environment during the run holds up to an hour of that access. |
 | 13.3 | I | The probe maps one person's Work IQ results through another person's agent key, reading mail the Work IQ caller couldn't. | Before any call it compares the token's `oid` with the user `GET /api/auth/me` resolves the key to and stops if they differ. Reads go through `read_message`, so the key's own policy, the deny lists and the label gate apply, and each read is audited under the key. It refuses a key that lists any write tool. | The `oid` is read from an unverified token. A forged token would fail at Work IQ, which verifies it, before any result comes back. |
 | 13.4 | D | A mistake or a loop runs up the Work IQ bill. | A hard ceiling of 100 `retrieve` calls a run, default 100. Every preflight check runs before the first call. The run stops at the first 401, 403 or 429, and at the first `retrieve` call that fails any other way, a policy denial included, whether or not it carries a `recoveryAction` or `retryAfterSeconds`. Nothing is retried. | A run's 100 calls are billed at whatever Work IQ charges, which the API doesn't show. |
+
+---
+
+## 14. The sync-only copy
+
+With `syncCopy` on, the templates deploy the same image a second time as a
+Container App that answers nobody ([sync-only copy](sync-copy.md)). It runs with
+`MCP_RUN_MODE=sync`, registers `GET /health` and no other route, has no
+ingress, no secrets and no storage, and carries its own managed identity (A15)
+alongside the image-pull identity. The point of the separation is that A15 is
+never reachable from TB1 or TB2: nothing that takes a request from a person or
+an agent holds it. With `syncCopy` off, which is the default, none of this
+exists and nothing above changes.
+
+| # | STRIDE | Threat | Current mitigation | Gap |
+|---|---|---|---|---|
+| 14.1 | E | A15 ends up on the answering app, so a prompt-injected agent or code running in the answering app could use reach that needs no person's sign-in. | A15 is declared only in `infra/sync-copy.bicep`. `scripts/sync-identity-check.js` fails CI if any other template declares or references it, reads it back from the module, gives the answering app an identity beyond its image-pull, runtime and system-assigned ones, or names another identity on its registry or Key Vault references. Tests run the check against templates broken each of those ways. The deploy workflow updates images only and never touches identities. | The check covers the templates in this repository. An Azure operator can attach A15 to the answering app outside them, in the portal or the CLI, and nothing in the server notices. Treated like the other Azure operator powers in section 6. |
+| 14.2 | E | A template gives the answering app a Graph application permission directly, without A15. | The same check fails CI on a Microsoft Graph Bicep resource or extension, an app role assignment, required resource access or Graph's app id in any template but the sync module, and on any deployment script, since one could grant a permission out of sight. In the sync module a Graph resource must be granted to A15. | The app registration's own permissions are set in Entra, not in the templates (section 1, row 1.3). The check can't see a grant made there. |
+| 14.3 | I, S | The sync copy serves a route that answers people or returns content: a tool, a REST route, the console, sign-in or the installer. | The function loader registers `health` alone in sync mode, and the other modules aren't loaded. A test loads the real function files through the real loader and checks every route the answering copy registers is absent. The CI boot step runs the built image in sync mode and requires a 404 on the MCP endpoint, sign-in, the console, the installer and REST routes that answer in the answering container. The app has no ingress, so it has no address at all, and the host's landing page is off. | None. |
+| 14.4 | T, E | A wrong mode starts the answering copy next to A15: a typo in the setting, or `answer` set on the sync app. | An unknown value is refused, not defaulted: the startup check exits before the host starts, and the loader throws as a backstop. The template check requires `MCP_RUN_MODE=sync` on the sync app. If `answer` were set there anyway, the container has no application keys, so the startup check refuses to start it, and it has no address to reach if it did. | An Azure operator can change both the mode and the keys on the sync app. Same position as 14.1. |
+| 14.5 | E | Code running in the sync copy, from a compromised dependency or image, uses A15. | The sync copy loads only the health route and what it imports, takes no requests from outside, and holds no session, token or key. The templates grant A15 nothing. | Whatever a deployment grants A15 is available to code that runs in the sync copy. The image's supply chain (section 11) is the control. |
 
 ---
 
