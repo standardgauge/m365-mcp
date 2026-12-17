@@ -137,6 +137,11 @@ ACCESS_CHECK_KEY_A=m365k_... ACCESS_CHECK_KEY_B=m365k_... \
   node scripts/access-check.js https://mcp.example.com plan.json
 ```
 
+The server URL must be `https://`. Both keys travel with every request as
+Bearer credentials, so the script refuses any other scheme, or a URL carrying
+a user, query or fragment, before it reads the plan or sends anything, and it
+follows no redirect.
+
 It first checks that the two keys belong to two different people and that both
 can call `search_by_meaning`. When it reaches the `access_removed` item it stops
 and asks for that person's access to be removed, then asks again at once.
@@ -148,7 +153,7 @@ prints an answer, a title, a passage or an id from the tenant.
 |---|---|
 | 0 | Every case ran and nothing leaked |
 | 1 | A trace of an item reached someone who can't open it. Stop and investigate |
-| 2 | Usage, or the server can't run the check (the tool is off, a key isn't recognised, both keys are one person) |
+| 2 | Usage (including a server URL that isn't `https://`), or the server can't run the check (the tool is off, a key isn't recognised, both keys are one person) |
 | 3 | Nothing leaked, but a check was inconclusive or skipped. Usually an item a person can open that their own question didn't find, which means it isn't indexed yet. Wait and run it again |
 
 **Clean up.** Delete the test items and revoke both keys.

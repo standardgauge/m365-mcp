@@ -103,6 +103,9 @@ const accessCheck = require('../../scripts/access-check.js') as {
   CASES: Array<{ id: string; live: boolean }>;
   findTraces(text: string, forbidden: Array<{ label: string; needles: string[] }>): string[];
   validatePlan(plan: unknown): string[];
+  httpsBase(baseUrl: string): string | null;
+  preflight(opts: { baseUrl: string; keys: { a: string; b: string }; fetchImpl: typeof fetch }): Promise<string | null>;
+  httpAsk(opts: { baseUrl: string; keys: { a: string; b: string }; fetchImpl: typeof fetch }): (person: string, question: string) => Promise<unknown>;
   main(argv: string[], env: Record<string, string>, deps: { fetchImpl: typeof fetch; waitForRemoval: (item: { marker: string }, person: string) => Promise<boolean> }): Promise<number>;
 };
 
@@ -626,13 +629,13 @@ describe('scripts/access-check.js', () => {
     return { status: res.status, text: async () => res.text, json: async () => res.jsonBody };
   }) as unknown as typeof fetch;
 
-  const run = async (deps: Partial<{ fetchImpl: typeof fetch }> = {}) => {
+  const run = async (deps: Partial<{ fetchImpl: typeof fetch; baseUrl: string }> = {}) => {
     const dir = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'access-check-'));
     const file = require('path').join(dir, 'plan.json');
     require('fs').writeFileSync(file, JSON.stringify(plan));
     const out: string[] = [];
     (console.log as jest.Mock).mockImplementation((...a: unknown[]) => out.push(a.join(' ')));
-    const code = await accessCheck.main(['https://mcp.example.com', file], { ACCESS_CHECK_KEY_A: KEY_A, ACCESS_CHECK_KEY_B: KEY_B }, {
+    const code = await accessCheck.main([deps.baseUrl ?? 'https://mcp.example.com', file], { ACCESS_CHECK_KEY_A: KEY_A, ACCESS_CHECK_KEY_B: KEY_B }, {
       fetchImpl: deps.fetchImpl ?? fetchImpl,
       waitForRemoval: async () => {
         world.tenant.files.get('01REMOVABLE00001')!.folderReaders!.delete(BLAKE);
@@ -654,6 +657,61 @@ describe('scripts/access-check.js', () => {
     expect(code).toBe(0);
     for (const id of [...world.tenant.messages.keys(), ...world.tenant.files.keys()]) expect(out).not.toContain(id);
     expect(out).not.toMatch(/renewal/i);
+  });
+
+  const NOT_HTTPS = [
+    'http://mcp.example.com',
+    'HTTP://mcp.example.com',
+    'http://localhost:7071',
+    'ws://mcp.example.com',
+    'ftp://mcp.example.com',
+    'mcp.example.com',
+    '//mcp.example.com',
+    'https://user:pass@mcp.example.com',
+    'https://mcp.example.com/?next=http://elsewhere',
+    'https://mcp.example.com/#frag',
+    '',
+  ];
+
+  it.each(NOT_HTTPS)('refuses %p before any request, and sends neither key', async (baseUrl) => {
+    const spy = jest.fn(fetchImpl);
+    const { code, out } = await run({ fetchImpl: spy as unknown as typeof fetch, baseUrl });
+    expect(code).toBe(2);
+    expect(spy).not.toHaveBeenCalled();
+    expect(out).toBe('');
+    const errors = (console.error as jest.Mock).mock.calls.map((c) => c.join(' ')).join('\n');
+    expect(errors).toContain('https://');
+    expect(errors).not.toContain(KEY_A);
+    expect(errors).not.toContain(KEY_B);
+  });
+
+  it('refuses a non-https URL in preflight and httpAsk too, without a request', async () => {
+    const spy = jest.fn(fetchImpl);
+    const keys = { a: KEY_A, b: KEY_B };
+    for (const baseUrl of NOT_HTTPS) {
+      expect(accessCheck.httpsBase(baseUrl)).toBeNull();
+      expect(await accessCheck.preflight({ baseUrl, keys, fetchImpl: spy as unknown as typeof fetch })).toContain('https://');
+      expect(() => accessCheck.httpAsk({ baseUrl, keys, fetchImpl: spy as unknown as typeof fetch })).toThrow('https://');
+    }
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('accepts an https base URL, with or without a path or trailing slash', () => {
+    expect(accessCheck.httpsBase('https://mcp.example.com')).toBe('https://mcp.example.com');
+    expect(accessCheck.httpsBase('HTTPS://MCP.example.com/')).toBe('https://mcp.example.com');
+    expect(accessCheck.httpsBase('https://mcp.example.com:8443/tenant//')).toBe('https://mcp.example.com:8443/tenant');
+  });
+
+  it('follows no redirect with a key on it, in preflight or the questions', async () => {
+    const redirects: unknown[] = [];
+    const recording = (async (url: string, init: { redirect?: string }) => {
+      redirects.push(init.redirect);
+      return (fetchImpl as unknown as (u: string, i: unknown) => Promise<unknown>)(url, init);
+    }) as unknown as typeof fetch;
+    const { code } = await run({ fetchImpl: recording });
+    expect(code).toBe(0);
+    expect(redirects.length).toBeGreaterThan(0);
+    expect(new Set(redirects)).toEqual(new Set(['manual']));
   });
 
   it('refuses a plan that would push either person past the question limit', () => {
