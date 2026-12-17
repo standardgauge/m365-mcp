@@ -51,6 +51,7 @@ defence in depth, accuracy of a documented claim, or bounded nuisance.
 - [14. Index batch read and check](#14-index-batch-read-and-check)
 - [15. Search by meaning](#15-search-by-meaning)
 - [16. The sync-only copy](#16-the-sync-only-copy)
+- [17. The index change feed](#17-the-index-change-feed)
 - [Proposals reviewed, not built](#proposals-reviewed-not-built)
 - [Gap register](#gap-register)
 - [Penetration test scope](#penetration-test-scope)
@@ -121,6 +122,8 @@ content; it stores credentials, policy and audit rows.
 | A13 | Agent API keys | Client-side wherever the owner put them (a secret store, a CI variable); HMAC only in `agentKeys`, bound to a `client` session row in `mcpSessions` | A bearer credential narrower than its owner's session, valid until the expiry its owner chose, at most the tenant's maximum (365 days by default). Whoever holds it acts as the owner within the key's policy ([agent API keys](agent-api-keys.md)). |
 | A14 | Settings snapshots | A write-once Blob container in a storage account of its own, one JSON copy of A7 per change and about one an hour ([settings backup](settings-backup.md)) | The way back from a lost or tampered policy. They also hold what A7 holds: user object ids, the names on deny entries, folder, mailbox and site paths, sensitivity label ids. No tokens, keys, sessions or message content. |
 | A15 | The sync copy's managed identity | A user-assigned identity, `<appName>-sync`, attached only to the sync-only Container App when a deployment turns that copy on ([sync-only copy](sync-copy.md)) | The templates grant it nothing. Whatever a deployment later grants it is reach that needs no person's sign-in, so it must never be attached to anything that answers people. |
+| A16 | Change feed cursors | `IndexChangeCursors`, one row per handle, the Graph delta link in an AES-GCM envelope bound to the grant, handle, source, owner and parent ([index change feed](index-change-feed.md)). Only when `MCP_CHANGE_FEED_ENABLED` is on | A delta link plus the owner's token reads that folder's or drive's changes. Without the token it reads nothing. |
+| A17 | Policy revision | `IndexPolicyRevision`, one counter and a digest of the environment's default deny entries. Only when the feed is on | Tells an index that rules changed. Held back, an index keeps what a new rule refuses until its own recheck deadline. |
 
 ---
 
@@ -637,6 +640,28 @@ exists and nothing above changes.
 | 16.3 | I, S | The sync copy serves a route that answers people or returns content: a tool, a REST route, the console, sign-in or the installer. | The function loader registers `health` alone in sync mode, and the other modules aren't loaded. A test loads the real function files through the real loader and checks every route the answering copy registers is absent. The CI boot step runs the built image in sync mode and requires a 404 on the MCP endpoint, sign-in, the console, the installer and REST routes that answer in the answering container. The app has no ingress, so it has no address at all. The host's landing page is off, so `/` gets an empty 204 from the host and runs no function. | None. |
 | 16.4 | T, E | A wrong mode starts the answering copy next to A15: a typo in the setting, or `answer` set on the sync app. | An unknown value is refused, not defaulted: the startup check exits before the host starts, and the loader throws as a backstop. The template check requires `MCP_RUN_MODE=sync` on the sync app. If `answer` were set there anyway, the container has no application keys, so the startup check refuses to start it, and it has no address to reach if it did. | An Azure operator can change both the mode and the keys on the sync app. Same position as 16.1. |
 | 16.5 | E | Code running in the sync copy, from a compromised dependency or image, uses A15. | The sync copy loads only the health route and what it imports, takes no requests from outside, and holds no session, token or key. The templates grant A15 nothing. | Whatever a deployment grants A15 is available to code that runs in the sync copy. The image's supply chain (section 11) is the control. |
+
+---
+
+## 17. The index change feed
+
+[`src/services/changeFeed/`](../src/services/changeFeed/) reports what changed
+in one mail folder or one SharePoint drive, as an index grant's owner, for the
+server's own index sync ([index change feed](index-change-feed.md)). It is off
+unless `MCP_CHANGE_FEED_ENABLED=true`, and it is not a tool or a route. It adds
+two tables (A16, A17), a lease table that holds only grant ids and expiry times, and no outbound destination beyond Graph. It doesn't
+create the grant or the sync loop that calls it; those carry their own review.
+
+| # | STRIDE | Threat | Current mitigation | Gap |
+|---|---|---|---|---|
+| 17.1 | E | An agent, a browser or a script calls the feed and learns what changed in someone's mail. | No tool and no route. `changeFeedNoSurface.test.ts` follows every import from every function module and fails if one reaches the feed or its cursor store, and checks that the routes and the `tools/list` result are the same with the feed on as off. | Code running inside the server process can call it, as it can call Graph. |
+| 17.2 | T, E | A substituted cursor makes the server read somewhere it shouldn't: a URL in place of a handle, another grant's handle, or a handle for another source. | The index holds only random handles; the URL stays server-side. A handle is looked up under its grant's partition and its row's source must equal the call's. All three are refused before any Graph request, and tests cover each. | None known. |
+| 17.3 | T, E | A stored or returned delta link points at another host, another folder or drive, another mailbox, or another resource. | Each link is checked before it is followed and before it is stored: `https`, `graph.microsoft.com` exactly, no port, user info or fragment, and the v1.0 delta path of the bound source, with the grant owner's own id as the only `/users/` id accepted. The parsed form is followed, so `..` and encoded separators can't change the target after the check. | None known. |
+| 17.4 | T | Someone with write access to storage (A6) edits a cursor row to point a handle at another source, or copies one between grants. | The link is an AES-GCM envelope bound to table, grant, handle, source, owner, parent and link kind; an edited or moved row fails to decrypt and is refused. | A6 can delete rows, which only forces a full walk. |
+| 17.5 | I | An id, or the time an item changed, reaches the index for an item the live tools would refuse. | Whole-source rules (service, owner switch, folder deny list, site allow-list, drive in site) are checked on every page and refuse the call. Each changed item is judged by the label gate, and drive files by the deny list on their path, before any id leaves. A refused item is reported only as `removed`, indistinguishable from a deletion. Mail is the owner's own mailbox only. | A deletion of an item the index never held still names its id. Its folder or site already passed the whole-source rules. |
+| 17.6 | I | A rule changes and the index keeps content it now refuses, because delta never reports rule changes. | The policy revision rises after every settings write that can narrow access, after a restore, and when the environment's defaults change; every page carries the revision read before its rules. A write that can't raise it logs `ALERT policy revision not raised`. | An edit made directly in storage doesn't raise it. The index's own recheck deadline is what removes content then. |
+| 17.7 | S | An old handle is replayed long after the index moved on. | Valid only for its own grant and source, and only until 8 days after its successor is used; then refused and deleted. All of a grant's handles are deleted when it ends. | Within the 8 days a replay re-reads changes the owner may already have read, under every rule in force at replay time. |
+| 17.8 | D | Sync uses up the owner's Graph quota, including by two replicas reading one grant at once. | 50 items a page and one page per call. At most two Graph requests in flight per grant across every replica: a limiter on the grant's Graph client gives every page read for the grant in a process the same two slots (`grantLimiter.ts`), and a lease row per grant in `IndexGrantLeases` lets one process read a grant at a time (`grantLease.ts`). A second replica is refused `grant-busy` before any Graph request. Every request checks the lease's confirmed expiry before it is sent, with a 15-second margin, and a held-back request refuses its page rather than count as a refused item. Tested with a second replica's lease, a dead replica's lease, a lease taken over mid-page and a lease that can't be renewed. | The caller sets the pace between calls. The fence assumes replica clocks within 15 seconds of each other and no single Graph request running past that margin; beyond that, two replicas' requests can overlap for that long. |
 
 ---
 

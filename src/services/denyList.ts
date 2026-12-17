@@ -357,7 +357,7 @@ export function canonicalizePath(path: string): string {
  * Comparison is case-insensitive to prevent bypass via case manipulation
  * (SharePoint, OneDrive, and Exchange paths are all case-insensitive).
  */
-function matchesDenyList(path: string, deniedPaths: string[]): boolean {
+export function matchesDenyList(path: string, deniedPaths: string[]): boolean {
   const normalizedPath = canonicalizePath(path).toLowerCase();
   return deniedPaths.some((denied) => {
     const normalizedDenied = canonicalizePath(denied).toLowerCase();
@@ -458,7 +458,7 @@ export async function denyListTier(
  * Segment comparison is exact per component, so `IR` blocks a folder literally
  * named `IR` but not `Investor IR Notes` — no accidental over-blocking.
  */
-function matchesSearchDenyList(path: string, deniedPaths: string[]): boolean {
+export function matchesSearchDenyList(path: string, deniedPaths: string[]): boolean {
   if (matchesDenyList(path, deniedPaths)) return true;
   const segs = canonicalizePath(path).toLowerCase().split('/').filter(Boolean);
   return deniedPaths.some((denied) => {

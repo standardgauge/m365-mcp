@@ -20,6 +20,7 @@ import { canonicalizePath, normalizeLabelId } from './denyList.js';
 import { acquireRestoreLock, SettingsLeaseLost, SettingsLocked } from './settingsWriteLock.js';
 import type { SettingsLease } from './settingsWriteLock.js';
 import type { TenantAgentKeyPolicy } from './agentKeys.js';
+import { notePolicyChanged } from './changeFeed/policyRevision.js';
 
 /**
  * Point-in-time restore of settings from a snapshot (settingsSnapshot.ts).
@@ -595,11 +596,15 @@ async function applyUnderLease(
     audit(opts.actor, 'denied', resource, `restore stopped: ${message}. ${describeStoppedRestore(progress)} ${next}`, pre, snapshot.checksum);
     // Whatever was written is a settings change like any other: snapshot it.
     // With the lease lost, the marker alone is recorded and the next check catches up.
-    if (applied > 0 || uncertain) await noteSettingsChanged('policy.settings.restore', lease);
+    if (applied > 0 || uncertain) {
+      await noteSettingsChanged('policy.settings.restore', lease);
+      await notePolicyChanged('policy.settings.restore');
+    }
     if (err && typeof err === 'object') Object.assign(err, { restoreProgress: progress });
     throw err;
   }
 
+  if (applied > 0) await notePolicyChanged('policy.settings.restore');
   let post: string | null = null;
   try {
     post = (await writeSnapshot(opts.store, 'restore', { operation: 'policy.settings.restore', lease })).name;

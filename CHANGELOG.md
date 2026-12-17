@@ -28,6 +28,23 @@ forward on its image alone.
 
 ### Added
 
+- An internal change feed for the server's own index sync
+  ([docs/index-change-feed.md](docs/index-change-feed.md)), off unless
+  `MCP_CHANGE_FEED_ENABLED=true`. It reports what changed in one mail folder
+  or one SharePoint drive as an index grant's owner, one Graph delta page at a
+  time, with every rule the live read tools apply checked before an id leaves
+  and a newly refused item reported as removed. Mail ids are immutable ids.
+  Cursors are opaque handles bound to the grant and the source, stored
+  encrypted in `IndexChangeCursors`, valid until 8 days after their successor
+  is used, and the Graph link behind each is checked for host and path before
+  it is followed. A policy revision number in `IndexPolicyRevision` rises
+  after every settings write that can narrow access. At most two Graph
+  requests per grant are in flight across every replica: page reads for a
+  grant in one process share two slots, and a lease per grant in
+  `IndexGrantLeases` lets one process read a grant at a time, refusing another
+  as `grant-busy`. It adds no tool and no route, and with the setting off
+  nothing changes.
+
 - The two-person access test for `search_by_meaning`
   ([docs/search-by-meaning-access-test.md](docs/search-by-meaning-access-test.md)).
   On every change, two people with different access ask through the endpoint

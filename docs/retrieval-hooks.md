@@ -109,6 +109,10 @@ A deployment without Copilot licensing simply leaves it off.
 
 ## 2. A change feed for an outside index
 
+> What was built differs from this proposal: the feed is an internal function
+> of the server for its own index sync, not a tool, and reports refused items
+> as removed. See [index change feed](index-change-feed.md).
+
 An index has to learn what changed without re-reading the tenant. Graph delta
 queries do that for mail folders and drives, but they do not carry what this
 server's controls check. The folder deny-lists are path-based, and drive delta
