@@ -174,15 +174,36 @@ shows the last snapshot's age and reason. It turns to **Attention** when backup
 is not configured, when there is no snapshot, when the newest is over two hours
 old, or when a change has no snapshot after it.
 
-**The alert.** When a change is left without a snapshot the server logs
-`[settingsBackup] ALERT settings change has no snapshot` and writes an audit row
-with operation `settings.backup` and result `denied`. The templates create a
-Log Analytics alert rule on that row, `<account>-change-without-snapshot`. It
-runs every 15 minutes, so expect it 5 to 25 minutes after the change. Attach an
-action group with `settingsBackupAlertActionGroupId` so it reaches someone; an
+**The alerts.** With a Log Analytics workspace (the templates pass one) the
+module creates two alert rules, both notifying
+`settingsBackupAlertActionGroupId` when it is set. Attach an action group so
+they reach someone; without one they only show under Alerts in the portal. An
 email address in it receives nothing until its owner confirms it ([runbook:
-the alert](operations-runbook.md#who-the-alert-reaches)). The change marker it is checked against lives in the
-`settingsBackupState` table, which is status, not a setting.
+the alert](operations-runbook.md#who-the-alert-reaches)).
+
+- `<account>-change-without-snapshot`. When a change is left without a
+  snapshot the server logs `[settingsBackup] ALERT settings change has no
+  snapshot` and writes an audit row with operation `settings.backup` and
+  result `denied`; the rule fires on that row. It runs every 15 minutes, so
+  expect it 5 to 25 minutes after the change. The change marker it is checked
+  against lives in the `settingsBackupState` table, which is status, not a
+  setting.
+- `<account>-snapshot-stale`. Fires when no snapshot has been stored for
+  three hours (`staleSnapshotHours`). It reads the storage account's own log
+  of successful blob writes (`StorageBlobLogs`, sent to the workspace by a
+  diagnostic setting on the account), not anything the app reports, so it
+  fires when the app writes nothing at all: stopped, failing before it can
+  audit, unable to reach storage, or running with
+  `SETTINGS_BACKUP_BLOB_ENDPOINT` unset. Logs that stop arriving fire it too.
+  It is evaluated every 15 minutes and resolves on its own at the first
+  evaluation that finds a snapshot. Log rows arrive several minutes after the
+  write; a three-hour window holds two hourly snapshots more than it needs,
+  so that delay cannot make it fire while snapshots are being written.
+
+Right after the module is first applied to an existing install the stale rule
+has no write log to read yet, so it fires once and clears after the next
+snapshot. Take one from the console to clear it straight away, which also
+proves the path end to end.
 
 ## Restoring
 

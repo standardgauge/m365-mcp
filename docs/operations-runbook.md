@@ -528,6 +528,15 @@ az storage blob list --auth-mode login --account-name stm365mcpbak -c settings-s
 
 # Nothing has gone unsnapshotted. Expect no rows.
 #   M365McpAudit_CL | where Operation == "settings.backup" and Result == "denied"
+
+# The storage account sees the writes, which is what the stale-snapshot alert
+# reads. Expect a recent time, under about an hour old.
+#   StorageBlobLogs | where AccountName == "stm365mcpbak" and OperationName == "PutBlob"
+#     and StatusCode == "201" | summarize newest = max(TimeGenerated)
+
+# Both alert rules exist and are enabled.
+az monitor scheduled-query list -g rg-m365-mcp \
+  --query "[?starts_with(name,'stm365mcpbak-')].{name:name,enabled:enabled}" -o table
 ```
 
 Listing the blobs needs a blob data role on the container. Owner of the
@@ -553,7 +562,10 @@ WORKSPACE_ID=$(az monitor log-analytics workspace show -g "$RG" -n "$APP-logs" -
 ACTION_GROUP_ID=$(az monitor action-group show -g "$RG" -n "<action group>" --query id -o tsv)
 
 # 1. The account, container, retention policy (Unlocked), delete lock,
-#    lifecycle rule, the runtime identity's role on the container, and the alert.
+#    lifecycle rule, the runtime identity's role on the container, the write
+#    log to the workspace and both alerts. Add alertActionGroupId=<id> so they
+#    reach someone. Running this again on an install that already has backup
+#    adds whatever it lacks, the stale-snapshot alert included.
 az deployment group create -g "$RG" --template-file infra/settings-backup.bicep \
   --parameters accountName="$ACCOUNT" runtimePrincipalId="$RUNTIME_PRINCIPAL" \
                logAnalyticsWorkspaceId="$WORKSPACE_ID" retentionDays=90 \
@@ -611,9 +623,10 @@ Raise it with `az storage account update -g "$RG" -n "$ACCOUNT"
 module with the new `retentionDays`. A locked policy can only be lengthened.
 Before the lock it can be shortened the same way.
 
-### When the alert fires
+### When an alert fires
 
-The audit row's `Reason` carries the error. The usual causes:
+**Settings change without a snapshot.** The audit row's `Reason` carries the
+error. The usual causes:
 
 - `HTTP 403` from the snapshot store: the runtime identity's role on the
   container is missing or still propagating.
@@ -625,6 +638,24 @@ The audit row's `Reason` carries the error. The usual causes:
   snapshot, and the console's warning clears when it does.
 
 Take a snapshot from the console once the cause is fixed, rather than wait.
+
+**Settings snapshots stopped.** No snapshot has reached the account for three
+hours. Work down this list:
+
+1. Is the app running and serving `/health`? The health probe is what drives
+   the hourly check, so a stopped or crash-looping app takes none.
+2. Is backup configured? The `SETTINGS_BACKUP_` check under [Is it
+   working?](#is-it-working) should show the endpoint. Unset means every
+   snapshot is skipped without an error.
+3. What does the app say? Search the console log for `[settingsBackup]`; a
+   `403` is the role, as above.
+4. Is the write log arriving? If `az storage blob list` shows recent snapshots
+   but `StorageBlobLogs` has none, the snapshots are fine and the diagnostic
+   setting `snapshot-writes` on the account's blob service is missing or
+   pointed elsewhere. Redeploy the module to put it back.
+
+The alert resolves on its own within about 15 minutes of the next snapshot
+being logged. Take one from the console once the cause is fixed.
 
 ### Restoring
 
