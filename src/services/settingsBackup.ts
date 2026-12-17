@@ -25,7 +25,7 @@ import type { SettingsLease } from './settingsWriteLock.js';
  *    settings twice and compares ETags, so a snapshot is a real state of the
  *    settings at its takenAt even if something writes without the lease.
  *  - maybeSnapshotSettings runs at startup and from every request, at most
- *    once per SNAPSHOT_INTERVAL_MS per process. It writes a snapshot when the
+ *    once per SNAPSHOT_CHECK_INTERVAL_MS per process. It writes a snapshot when the
  *    newest one in the store is older than the interval (several replicas
  *    therefore write about one an hour between them, not one each) and at
  *    once when a recorded change has no snapshot after it. That catches edits
@@ -38,7 +38,16 @@ import type { SettingsLease } from './settingsWriteLock.js';
  * setting, and is not in any snapshot.
  */
 
+/** A periodic snapshot is due once the newest one in the store is this old. */
 export const SNAPSHOT_INTERVAL_MS = 60 * 60 * 1000;
+/**
+ * How often a process looks. Shorter than SNAPSHOT_INTERVAL_MS on purpose: a
+ * snapshot is taken a moment after its check starts, so a check exactly one
+ * interval later finds it a moment short of due, and with the two equal would
+ * not look again for another hour. It also bounds how long a failed snapshot
+ * waits to be retried.
+ */
+export const SNAPSHOT_CHECK_INTERVAL_MS = 10 * 60 * 1000;
 const STATE_TABLE = 'settingsBackupState';
 const STATE_PARTITION = 'state';
 const LAST_CHANGE_ROW = 'lastChange';
@@ -296,7 +305,7 @@ async function snapshotCheckUnderLease(store: SnapshotStore, reason: 'startup' |
 
 /**
  * Start a snapshot check if backup is configured, none is running in this
- * process, and the last one started more than SNAPSHOT_INTERVAL_MS ago. The
+ * process, and the last one started more than SNAPSHOT_CHECK_INTERVAL_MS ago. The
  * first call in a process is the startup snapshot. Fire-and-forget; never
  * throws.
  */
@@ -306,7 +315,7 @@ export function maybeSnapshotSettings(nowMs: number = Date.now()): void {
   } catch {
     return;
   }
-  if (lastCheckStartedAt !== 0 && nowMs - lastCheckStartedAt < SNAPSHOT_INTERVAL_MS) return;
+  if (lastCheckStartedAt !== 0 && nowMs - lastCheckStartedAt < SNAPSHOT_CHECK_INTERVAL_MS) return;
   const reason = lastCheckStartedAt === 0 ? 'startup' : 'periodic';
   lastCheckStartedAt = nowMs;
   const store = configuredSnapshotStore();

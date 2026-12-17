@@ -522,7 +522,7 @@ procedure: [settings backup](settings-backup.md).
 az containerapp show -n m365-mcp -g rg-m365-mcp \
   --query "properties.template.containers[0].env[?starts_with(name,'SETTINGS_BACKUP_')].{name:name,value:value}" -o table
 
-# Snapshots are being written. Expect at least one an hour, and one per settings change.
+# Snapshots are being written. Expect one every 60 to 70 minutes, and one per settings change.
 az storage blob list --auth-mode login --account-name stm365mcpbak -c settings-snapshots \
   --prefix snapshots/ --query "sort_by([], &name)[-5:].name" -o tsv
 
@@ -530,7 +530,7 @@ az storage blob list --auth-mode login --account-name stm365mcpbak -c settings-s
 #   M365McpAudit_CL | where Operation == "settings.backup" and Result == "denied"
 
 # The storage account sees the writes, which is what the stale-snapshot alert
-# reads. Expect a recent time, under about an hour old.
+# reads. Expect a recent time, under about 75 minutes old.
 #   StorageBlobLogs | where AccountName == "stm365mcpbak" and OperationName == "PutBlob"
 #     and StatusCode == "201" | summarize newest = max(TimeGenerated)
 
@@ -589,7 +589,7 @@ An instance whose app has no `$APP-runtime` identity (one that predates the
 user-assigned runtime identity) reaches storage some other way; give that
 identity's principal id to `runtimePrincipalId` instead. A role assignment can
 take a few minutes to apply, so the first snapshots may fail with `HTTP 403`
-and raise the alert; the hourly check catches up once it has.
+and raise the alert; the next check, within ten minutes, catches up once it has.
 
 3. Wait for the new revision to serve `/health`, then open Settings Backup in
    the console. Expect a `startup` snapshot within a minute. Change any setting
@@ -634,8 +634,9 @@ error. The usual causes:
   list Storage Blob Data Contributor on `.../containers/settings-snapshots`.
 - `HTTP 409`: a blob with that name exists. Names carry a random part, so this
   points at something other than the app writing to the container.
-- A storage outage. Nothing to do: the next hourly check writes a `catch-up`
-  snapshot, and the console's warning clears when it does.
+- A storage outage. Nothing to do: a check runs every ten minutes, and the
+  first one after storage answers writes a `catch-up` snapshot. The console's
+  warning clears when it does.
 
 Take a snapshot from the console once the cause is fixed, rather than wait.
 
@@ -643,7 +644,7 @@ Take a snapshot from the console once the cause is fixed, rather than wait.
 hours. Work down this list:
 
 1. Is the app running and serving `/health`? The health probe is what drives
-   the hourly check, so a stopped or crash-looping app takes none.
+   the snapshot check, so a stopped or crash-looping app takes none.
 2. Is backup configured? The `SETTINGS_BACKUP_` check under [Is it
    working?](#is-it-working) should show the endpoint. Unset means every
    snapshot is skipped without an error.

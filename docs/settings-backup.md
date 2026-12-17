@@ -47,7 +47,7 @@ sensitivity label ids. No tokens, keys or message content.
 |---|---|
 | `change` | After every settings change, by the service that made it (`withSettingsWrite`), one per change. |
 | `startup` | Once per replica, a few seconds after it starts, or on its first request if that comes sooner. |
-| `periodic` | At most hourly. Every request, health probes included, runs a rate-limited check; if the newest snapshot in the store is an hour old, it writes one. Replicas read the same store, so between them they write about one an hour, not one each. This is what catches an edit made directly in storage. |
+| `periodic` | About hourly. Every request, health probes included, can start a check, at most one every ten minutes per replica; if the newest snapshot in the store is an hour old, it writes one, so snapshots are 60 to 70 minutes apart. Replicas read the same store, so between them they write about one an hour, not one each. This is what catches an edit made directly in storage. |
 | `catch-up` | At that same check, when the last recorded change is newer than every snapshot: a change snapshot failed and this one covers it. |
 | `pre-restore`, `restore` | Immediately before and after a restore. |
 | `manual` | **Take a snapshot now** in the console. |
