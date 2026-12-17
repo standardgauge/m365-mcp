@@ -51,6 +51,7 @@ defence in depth, accuracy of a documented claim, or bounded nuisance.
 - [14. Index batch read and check](#14-index-batch-read-and-check)
 - [15. Search by meaning](#15-search-by-meaning)
 - [16. The sync-only copy](#16-the-sync-only-copy)
+- [Proposals reviewed, not built](#proposals-reviewed-not-built)
 - [Gap register](#gap-register)
 - [Penetration test scope](#penetration-test-scope)
 - [Keeping this document current](#keeping-this-document-current)
@@ -635,6 +636,17 @@ exists and nothing above changes.
 | 16.3 | I, S | The sync copy serves a route that answers people or returns content: a tool, a REST route, the console, sign-in or the installer. | The function loader registers `health` alone in sync mode, and the other modules aren't loaded. A test loads the real function files through the real loader and checks every route the answering copy registers is absent. The CI boot step runs the built image in sync mode and requires a 404 on the MCP endpoint, sign-in, the console, the installer and REST routes that answer in the answering container. The app has no ingress, so it has no address at all. The host's landing page is off, so `/` gets an empty 204 from the host and runs no function. | None. |
 | 16.4 | T, E | A wrong mode starts the answering copy next to A15: a typo in the setting, or `answer` set on the sync app. | An unknown value is refused, not defaulted: the startup check exits before the host starts, and the loader throws as a backstop. The template check requires `MCP_RUN_MODE=sync` on the sync app. If `answer` were set there anyway, the container has no application keys, so the startup check refuses to start it, and it has no address to reach if it did. | An Azure operator can change both the mode and the keys on the sync app. Same position as 16.1. |
 | 16.5 | E | Code running in the sync copy, from a compromised dependency or image, uses A15. | The sync copy loads only the health route and what it imports, takes no requests from outside, and holds no session, token or key. The templates grant A15 nothing. | Whatever a deployment grants A15 is available to code that runs in the sync copy. The image's supply chain (section 11) is the control. |
+
+---
+
+## Proposals reviewed, not built
+
+Designs that would change this model if built. Their rows join the tables above
+in the pull request that builds them, not before.
+
+| Proposal | Review | What a build adds here |
+|---|---|---|
+| Index grants: a second copy of this server, with no tools, sign-in or public address, fills a retrieval index from opted-in mail through narrowed delegated grants, and from chosen shared sites through its own managed identity with `Sites.Selected` | [Threat review: index grants](index-grants-threat-review.md). Result: not a pass, with changes needed first. | Assets: index grants, the sync copy's managed identity and its site grants. Actor: compromised sync copy, which holds every stored session's full delegated access, write and send included, not only the read-only grants. The first application permission, held by a second identity that the answering copy must not have. Rows in section 3 (grant lifetime, and a stop record this server keeps for itself), 6.2 (who can run code as the sync copy, and which identity holds the Graph app role), 8.1 (sync reads fail closed on audit) and 9 (the index choosing what the sync copy reads). |
 
 ---
 
