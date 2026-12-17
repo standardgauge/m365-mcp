@@ -57,6 +57,10 @@ forward on its image alone.
   each row only if it is unchanged since it was read, and stops rather than
   overwrite a change that lands while it runs. A settings write refused
   because a restore is running answers `409 Conflict` with a `Retry-After`.
+  A second alert fires when no snapshot has been stored for three hours,
+  read from the snapshot account's own write log rather than from the app,
+  so it catches an app that writes nothing at all, and it clears on its own
+  when snapshots resume.
 - A `zoneRedundant` parameter on `infra/main.bicep` and
   `infra/container-app.bicep`, default off. On, it creates the Container Apps
   environment zone-redundant inside a new virtual network, with a `/23`
