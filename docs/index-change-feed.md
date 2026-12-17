@@ -165,11 +165,15 @@ change with no snapshot.
 
 ## Rate
 
-At most two requests per grant are in flight while a page's items are
-checked, and Graph is asked for 50 items a page. The two-wide bound covers the
-drive path reads and the label gate alike: the gate runs with the feed's
-concurrency, not the five the live tools use, and the two phases run one after
-the other. A changed drive file costs
+At most two Graph requests per grant are in flight, and Graph is asked for 50
+items a page. The bound is held on the Graph client, not on the phases that use
+it: every request the feed sends for a grant (the source checks, the delta
+page, the drive path reads and the label gate's reads) takes one of two slots
+keyed by the grant's id, and every page read for that grant in the server
+process shares them. Two folders of one mailbox read at once share two slots
+between them. A streamed file body read for its label holds its slot until
+the body has been read. The bound is per server process: two replicas each
+syncing the same grant would have two each. A changed drive file costs
 one extra read for its path, plus the label gate's reads when label blocking
 is on. A changed message costs one read for its label when label blocking is
 on, and none otherwise.

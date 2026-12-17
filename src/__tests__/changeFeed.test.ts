@@ -24,6 +24,7 @@ import { ChangeFeedRefused, CHANGE_FEED_ENV } from '../services/changeFeed/confi
 import { CURSOR_RETENTION_MS, mintCursor, deleteGrantCursors } from '../services/changeFeed/cursorStore.js';
 import { checkFeedLink } from '../services/changeFeed/feedLink.js';
 import { IMMUTABLE_ID_PREFERENCE } from '../services/changeFeed/immutableIds.js';
+import { activeGrantLimiters, limitToGrant } from '../services/changeFeed/grantLimiter.js';
 import { getPolicyRevision } from '../services/changeFeed/policyRevision.js';
 import { addGlobalDenyEntry, addUserDenyEntry } from '../services/denyList.js';
 import { setAllowedSites, setEnabledServices, setReadOnlyServices } from '../services/serviceSettings.js';
@@ -395,6 +396,31 @@ describe('pages', () => {
     expect(peak()).toBe(2);
   });
 
+  it('holds concurrent reads of one grant to two requests between them, and frees the grant when done', async () => {
+    process.env.DEFAULT_BLOCKED_SENSITIVITY_LABELS = BLOCKED;
+    const msgs = (prefix: string) => Array.from({ length: 8 }, (_, i) => ({ id: `${prefix}${i}` }));
+    const pages = {
+      inbox1: [{ value: msgs('i'), delta: `${G}/me/mailFolders/inbox1/messages/delta?$deltatoken=1` }],
+      archive1: [{ value: msgs('a'), delta: `${G}/me/mailFolders/archive1/messages/delta?$deltatoken=1` }],
+    };
+    const { graph, peak } = slowGraph(mailbox({ folders: { inbox1: 'Inbox', archive1: 'Archive' }, pages }));
+    const g = grant(() => null, [], { graph });
+    const read = await Promise.all([INBOX, ARCHIVE, INBOX, ARCHIVE].map((src) => readChanges(g, src, undefined, T0)));
+    expect(read.map((p) => p.changes.length)).toEqual([8, 8, 8, 8]);
+    expect(peak()).toBe(2);
+    expect(activeGrantLimiters()).toBe(0);
+  });
+
+  it('gives each grant its own two slots', async () => {
+    const ids = Array.from({ length: 8 }, (_, i) => ({ id: `m${i}` }));
+    const pages = { inbox1: [{ value: ids, delta: `${G}/me/mailFolders/inbox1/messages/delta?$deltatoken=1` }] };
+    const { graph, peak } = slowGraph(mailbox({ pages }));
+    process.env.DEFAULT_BLOCKED_SENSITIVITY_LABELS = BLOCKED;
+    await Promise.all(['grant-1', 'grant-2'].map((grantId) => readChanges(grant(() => null, [], { graph, grantId }), INBOX, undefined, T0)));
+    expect(peak()).toBeGreaterThan(2);
+    expect(peak()).toBeLessThanOrEqual(4);
+  });
+
   it('says to start again when Graph no longer knows the position', async () => {
     const g = grant(mailbox({ pages: { inbox1: [{ value: [], next: `${G}/me/mailFolders/inbox1/messages/delta?$skiptoken=7` }] } }), []);
     const p0 = await readChanges(g, INBOX, undefined, T0);
@@ -530,5 +556,56 @@ describe('checkFeedLink', () => {
     expect(checkFeedLink(`${G}/drives/b!y/root/delta`, drive)).toBeNull();
     expect(checkFeedLink(`${G}/me/drive/root/delta`, drive)).toBeNull();
     expect(checkFeedLink(`${G}/drives/b!x/items/root/children`, drive)).toBeNull();
+  });
+});
+
+describe('the grant limiter', () => {
+  /** A request whose streamed body yields `chunks`, counting streams open at once. */
+  function streamingGraph(chunks: number) {
+    let open = 0;
+    let peak = 0;
+    const graph = {
+      api: () => {
+        const req: Record<string, unknown> = {
+          header: () => req,
+          getStream: async () => {
+            open++;
+            peak = Math.max(peak, open);
+            return (async function* () {
+              try {
+                for (let i = 0; i < chunks; i++) {
+                  await new Promise((r) => setTimeout(r, 2));
+                  yield Buffer.from([i]);
+                }
+              } finally {
+                open--;
+              }
+            })();
+          },
+        };
+        return req;
+      },
+    } as unknown as FeedGrant['graph'];
+    return { graph, peak: () => peak };
+  }
+
+  it('holds a slot until a streamed body is read or abandoned', async () => {
+    const { graph, peak } = streamingGraph(3);
+    const limited = limitToGrant(graph, 'grant-stream');
+    const readAll = async (stop?: number) => {
+      const stream = (await limited.api('/x').header('a', 'b').getStream()) as AsyncIterable<unknown>;
+      let n = 0;
+      for await (const _chunk of stream) if (++n === stop) break;
+    };
+    await Promise.all([readAll(), readAll(1), readAll(), readAll(2), readAll()]);
+    expect(peak()).toBe(2);
+    expect(activeGrantLimiters()).toBe(0);
+  });
+
+  it('frees the slot when a request fails', async () => {
+    const graph = { api: () => ({ get: () => Promise.reject(graphError(503)) }) } as unknown as FeedGrant['graph'];
+    const limited = limitToGrant(graph, 'grant-fail');
+    for (let i = 0; i < 3; i++) await expect(limited.api('/x').get()).rejects.toThrow('Graph 503');
+    expect(activeGrantLimiters()).toBe(0);
   });
 });

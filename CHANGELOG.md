@@ -38,8 +38,10 @@ forward on its image alone.
   encrypted in `IndexChangeCursors`, valid until 8 days after their successor
   is used, and the Graph link behind each is checked for host and path before
   it is followed. A policy revision number in `IndexPolicyRevision` rises
-  after every settings write that can narrow access. It adds no tool and no
-  route, and with the setting off nothing changes.
+  after every settings write that can narrow access. At most two Graph
+  requests per grant are in flight, across every page read for the grant at
+  once. It adds no tool and no route, and with the setting off nothing
+  changes.
 
 - Automatic settings backup with point-in-time restore
   ([docs/settings-backup.md](docs/settings-backup.md)). After every settings

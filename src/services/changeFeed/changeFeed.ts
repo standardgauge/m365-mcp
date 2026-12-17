@@ -42,6 +42,7 @@ import { loadCursor, mintCursor, noteCursorUsed, purgeExpiredCursors, type Curso
 import { checkFeedLink, initialFeedLink, type BoundSource } from './feedLink.js';
 import { preferHeader, withImmutableIds, type GraphLike } from './immutableIds.js';
 import { getPolicyRevision } from './policyRevision.js';
+import { GRANT_CONCURRENCY, limitToGrant } from './grantLimiter.js';
 
 /**
  * An index grant: a narrowed, read-only session the sync loop acts through for
@@ -81,11 +82,12 @@ const DRIVE_SELECT = 'id,name,file,folder,deleted,root,lastModifiedDateTime,pare
 /** Items per Graph page. Small enough that a page's per-item checks finish quickly. */
 const PAGE_SIZE = 50;
 /**
- * At most two Graph requests in flight per grant, to leave the owner's own
- * quota for the owner. The drive path reads and the label gate both run under
- * it, one after the other, so a page never has more than two out.
+ * The width of this page's own worker pools. The limit itself is the grant's
+ * shared limiter (grantLimiter.ts), which every Graph request below goes
+ * through; sizing the pools to it only keeps them from queueing requests that
+ * would wait for a slot anyway.
  */
-const ITEM_CONCURRENCY = 2;
+const ITEM_CONCURRENCY = GRANT_CONCURRENCY;
 /** The operation named on audit rows the label gate writes for the feed. */
 export const FEED_AUDIT_OPERATION = 'index.change_feed';
 
@@ -289,7 +291,10 @@ export async function readChanges(grant: FeedGrant, source: FeedSource, cursor?:
 
   // The revision before the rules, so a page never claims a newer one than it was judged by.
   const policyRevision = await policy('the policy revision', () => getPolicyRevision());
-  const graph = withImmutableIds(grant.graph);
+  // Every Graph request this page sends, from any phase, holds one of the
+  // grant's two slots, shared with every other page read for the grant.
+  const limited = limitToGrant(grant.graph, grant.grantId);
+  const graph = withImmutableIds(limited);
   const bound = source.kind === 'mailFolder'
     ? await bindMailFolder(grant, graph, source.folderId)
     : await bindDrive(grant, graph, source.siteId, source.driveId);
@@ -305,7 +310,7 @@ export async function readChanges(grant: FeedGrant, source: FeedSource, cursor?:
 
   let page: GraphItem;
   try {
-    page = await grant.graph.api(link).header('Prefer', preferHeader(`odata.maxpagesize=${PAGE_SIZE}`)).get();
+    page = await limited.api(link).header('Prefer', preferHeader(`odata.maxpagesize=${PAGE_SIZE}`)).get();
   } catch (err) {
     const status = graphStatus(err);
     if (status === 410) throw new ChangeFeedRefused('resync-required', 'Graph no longer recognises this position');
