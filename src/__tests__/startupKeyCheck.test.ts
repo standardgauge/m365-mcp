@@ -139,3 +139,23 @@ describe('the image runs the key check before the host', () => {
     expect(tsconfig.compilerOptions.rootDir).toBe('src');
   });
 });
+
+describe('run mode at startup', () => {
+  it('lets the sync copy start without application keys', () => {
+    const { code, output } = check({ MCP_RUN_MODE: 'sync' });
+    expect(code).toBe(0);
+    expect(output).toMatch(/MCP_RUN_MODE is sync/);
+  });
+
+  it('still requires the keys in the answering copy, named or by default', () => {
+    expect(check({ MCP_RUN_MODE: 'answer' }).code).toBe(1);
+    expect(check({ MCP_RUN_MODE: '' }).code).toBe(1);
+    expect(check({ ...validEnv(), MCP_RUN_MODE: 'answer' }).code).toBe(0);
+  });
+
+  it.each(['Sync', 'sync-only', 'both'])('refuses an unknown mode %p even with valid keys', (value) => {
+    const { code, output } = check({ ...validEnv(), MCP_RUN_MODE: value });
+    expect(code).toBe(1);
+    expect(output).toMatch(/FATAL: MCP_RUN_MODE is '.*'/);
+  });
+});

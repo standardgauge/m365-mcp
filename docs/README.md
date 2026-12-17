@@ -50,6 +50,9 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   `search_by_meaning` tool, its backends, the partition list built from the
   session, the live read of every hit, the refusal codes and the keyword
   fallback
+- [Sync-only copy](sync-copy.md) — running the image a second time with no
+  tools, routes, address or sign-in, as a separate app with its own managed
+  identity that the answering app never carries, and the checks that hold it
 - [Supply chain](supply-chain.md) — the SBOM and signed provenance on each
   release, the provenance on each deployed image, and how to verify both
 - [Installer release gates](installer-release-gates.md) — the three checks the

@@ -8,7 +8,8 @@
 # sits beside the parameters file as <name>.snapshot.json. CI runs this in
 # validate mode, so a template change that alters what any option deploys
 # fails until its snapshot is regenerated, and the change shows in the diff.
-# src/__tests__/companionSubnetsInvariant.test.ts reads the snapshots.
+# src/__tests__/companionSubnetsInvariant.test.ts and scripts/sync-identity-check.js
+# read the snapshots.
 #
 # Usage: scripts/bicep-snapshots.sh [validate|overwrite]   (default: validate)
 # BICEP names the binary (default: bicep on PATH). CI pins the version; a

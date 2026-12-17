@@ -5,8 +5,9 @@
  *
  *   - loading them registers nothing with the Functions host: no HTTP route,
  *     no timer, no trigger of any kind;
- *   - they sit outside the Functions entry points (package.json `main`), so
- *     the host never loads them as a function app module;
+ *   - they sit outside the Functions entry points (package.json `main`, the
+ *     loader in startup/functions.ts), so the host never loads them as a
+ *     function app module;
  *   - no route, tool, admin, CLI or startup module imports them, so nothing a
  *     caller can reach runs them. A sync loop that does import them is a
  *     deliberate change and updates ALLOWED_IMPORTERS here, in review;
@@ -16,6 +17,7 @@
 import { jest } from '@jest/globals';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
+import { functionModulesFor } from '../startup/functions.js';
 
 const registrations: string[] = [];
 jest.mock('@azure/functions', () => ({
@@ -58,9 +60,14 @@ describe('index batch surface', () => {
 
   it('is not a Functions entry point', () => {
     const pkg = JSON.parse(readFileSync(join(SRC, '..', 'package.json'), 'utf8')) as { main: string };
-    expect(pkg.main).toBe('dist/functions/**/*.js');
+    // `main` is the loader, which loads the files under functions/ and
+    // nothing else (startup/functions.ts).
+    expect(pkg.main).toBe('dist/startup/main.js');
+    const loaded = functionModulesFor('answer', join(SRC, 'functions'), '.ts');
+    expect(loaded.length).toBeGreaterThan(0);
     for (const m of MODULES) {
       expect(statSync(join(SRC, 'services', `${m}.ts`)).isFile()).toBe(true);
+      expect(loaded.filter((f) => f.split('/').pop() === m)).toEqual([]);
     }
   });
 

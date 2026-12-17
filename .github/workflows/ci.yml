@@ -36,6 +36,12 @@ jobs:
       - name: ESLint
         run: npx eslint . --max-warnings 0
 
+      # The sync copy's managed identity (infra/sync-copy.bicep) must never be
+      # attached to the answering app, and no template may grant the answering
+      # app a Graph application permission (docs/sync-copy.md).
+      - name: Sync identity stays off the answering app
+        run: node scripts/sync-identity-check.js
+
   dependency-audit:
     name: Dependency Audit
     runs-on: ubuntu-latest
@@ -348,6 +354,53 @@ jobs:
           done
           echo "::error::/health did not answer within 120s"
           exit 1
+
+      # The same image as the sync copy (MCP_RUN_MODE=sync, docs/sync-copy.md):
+      # it starts with no application keys, answers /health, and serves no
+      # other route. Each path below answers in the answering container above;
+      # here every one must be a 404 from the host, not a refusal from a route
+      # that exists. The exception is /, which the Functions host answers
+      # itself: with its landing page off it sends an empty 204 and runs no
+      # function, so that is what is required there. An unknown mode must stop
+      # the container before the host.
+      - name: Sync copy serves /health and nothing else
+        run: |
+          set -euo pipefail
+          SYNC=m365-mcp-sync
+          # The two settings infra/sync-copy.bicep gives the sync app, and no keys.
+          docker run -d --name "$SYNC" -p 8081:8080 -e MCP_RUN_MODE=sync -e AzureWebJobsDisableHomepage=true "$IMAGE"
+          trap 'docker logs "$SYNC" 2>&1 | tail -n 50; docker rm -f "$SYNC" >/dev/null' EXIT
+          for i in $(seq 1 60); do
+            if body=$(curl -fsS --max-time 5 http://localhost:8081/health 2>/dev/null); then break; fi
+            [ "$(docker inspect -f '{{.State.Running}}' "$SYNC")" = "true" ] \
+              || { echo "::error::sync copy exited before /health answered"; exit 1; }
+            sleep 2
+          done
+          echo "$body" | jq -e --arg sha "$GITHUB_SHA" '.status == "ok" and .sha == $sha' > /dev/null \
+            || { echo "::error::sync copy /health did not answer ok for $GITHUB_SHA"; exit 1; }
+          fail=0
+          for spec in "POST /api/mcp" "GET /api/auth/login" "GET /api/auth/me" "GET /api/manage/settings-integrity" \
+                      "GET /" "GET /index.html" "GET /install" "GET /install.sh" "GET /api/extension-version" \
+                      "GET /api/mail/search" "GET /api/sharepoint/sites"; do
+            method=${spec%% *}; path=${spec#* }
+            want=$(curl -s -o /dev/null -w '%{http_code}' -X "$method" --max-time 10 "http://localhost:8080${path}")
+            got=$(curl -s -o /tmp/sync-body -w '%{http_code}' -X "$method" --max-time 10 "http://localhost:8081${path}")
+            size=$(wc -c < /tmp/sync-body)
+            echo "${spec}: answering ${want}, sync ${got} (${size} bytes)"
+            [ "$want" != "404" ] || { echo "::error::${spec} is 404 on the answering container too, so it proves nothing here"; fail=1; }
+            if [ "$path" = "/" ]; then
+              [ "$got" = "204" ] && [ "$size" -eq 0 ] || { echo "::error::/ answered ${got} with ${size} bytes on the sync copy; expected the host's empty 204"; fail=1; }
+            else
+              [ "$got" = "404" ] || { echo "::error::${spec} answered ${got} on the sync copy"; fail=1; }
+            fi
+          done
+          [ "$fail" -eq 0 ]
+          set +e
+          out=$(timeout 120 docker run --rm -e MCP_RUN_MODE=Sync "$IMAGE" 2>&1)
+          code=$?
+          set -e
+          [ "$code" -ne 0 ] && [ "$code" -ne 124 ] && echo "$out" | grep -q "FATAL: MCP_RUN_MODE is 'Sync'" \
+            || { echo "::error::an unknown MCP_RUN_MODE did not stop the container (exit $code)"; echo "$out" | tail -n 20; exit 1; }
 
       # format: "text" parses untrusted files in a child process run under the
       # Node permission model, reading pdf.js from the image's own

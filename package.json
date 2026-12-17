@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Microsoft 365 SharePoint + Exchange MCP server via Azure Functions with React admin UI",
   "license": "AGPL-3.0-only",
-  "main": "dist/functions/**/*.js",
+  "main": "dist/startup/main.js",
   "scripts": {
     "prebuild": "npm run clean",
     "build": "tsc -p tsconfig.json",
