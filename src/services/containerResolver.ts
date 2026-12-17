@@ -30,16 +30,16 @@ export async function resolveMailFolderName(
   graph: Client,
   folderId: string,
   mailboxBase = '/me',
+  signal?: AbortSignal,
 ): Promise<string> {
   const cacheKey = `${mailboxBase}:${folderId}`;
   const cached = mailFolderNameCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
+  signal?.throwIfAborted();
+  const request = graph.api(`${mailboxBase}/mailFolders/${folderId}`).select('displayName');
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const folder: any = await graph
-    .api(`${mailboxBase}/mailFolders/${folderId}`)
-    .select('displayName')
-    .get();
+  const folder: any = await (signal ? request.option('signal', signal) : request).get();
 
   const name: string = folder.displayName ?? '';
   mailFolderNameCache.set(cacheKey, name);

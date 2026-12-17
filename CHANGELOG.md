@@ -28,6 +28,21 @@ forward on its image alone.
 
 ### Added
 
+- `search_by_meaning`, off by default (`SEARCH_BY_MEANING_ENABLED`); with the
+  setting off the tool list and every behaviour are unchanged
+  ([docs/search-by-meaning.md](docs/search-by-meaning.md)). It finds the
+  caller's own mail and the SharePoint files they can open by meaning,
+  through a chosen backend (`SEARCH_BY_MEANING_BACKEND`: an outside index over
+  HTTPS with the app's managed identity, or a not-yet-built Work IQ slot),
+  blended with keyword search. The places to search are built from the
+  session, never from the caller. Every hit is read again live as the caller
+  in the same call before it is returned, with the deny-list, allow-list, key
+  narrowing and label gate applied; a refused hit is never mentioned or
+  counted, and each refusal has a reason code that decides whether the index
+  is told to forget the item. When the backend is down, over a limit, busy or
+  slow, the answer is the keyword answer with the reason. Each person may ask
+  30 questions in ten minutes and 300 a day, counted in a new
+  `meaningQuestionCounts` table.
 - Batch read and batch check for an outside retrieval index's sync, off by
   default (`INDEX_SYNC_ENABLED`) and not yet called by anything
   ([docs/index-batch.md](docs/index-batch.md)). The read returns up to 20

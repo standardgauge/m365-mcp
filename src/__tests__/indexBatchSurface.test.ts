@@ -28,8 +28,12 @@ jest.mock('@azure/functions', () => ({
 
 const SRC = join(__dirname, '..');
 const MODULES = ['indexBatch', 'indexChunks', 'indexMailText'];
-/** Files allowed to import the index modules: only each other, until the sync loop lands. */
-const ALLOWED_IMPORTERS = new Set(['services/indexBatch.ts', 'services/indexMailText.ts']);
+/**
+ * Files allowed to import the index modules: each other, and the live read
+ * behind search_by_meaning, which cuts text the same way so a chunk number
+ * means the same words at both ends (meaningLiveRead.ts).
+ */
+const ALLOWED_IMPORTERS = new Set(['services/indexBatch.ts', 'services/indexMailText.ts', 'services/meaningLiveRead.ts']);
 
 function sourceFiles(dir: string): string[] {
   const out: string[] = [];
