@@ -38,10 +38,15 @@ which loads that same set in the answering copy and only `health` in the sync
 copy.
 
 The sync copy doesn't need `MCP_SESSION_HMAC_KEY` or `MCP_DATA_ENCRYPTION_KEY`,
-since nothing in it uses them, and the template doesn't give it them. The
-template also sets `AzureWebJobsDisableHomepage=true`, because without a
-console route the Functions host would otherwise serve its own landing page at
-`/`.
+since nothing in it uses them, and the template doesn't give it them.
+
+`/` is the one path the Functions host answers by itself. In the answering copy
+the console route claims it. In the sync copy nothing does, so the host would
+serve its own landing page there. The template sets
+`AzureWebJobsDisableHomepage=true`, and the host then answers `/` with an
+empty 204 and runs no function. The host's own key-protected admin paths
+exist in every Functions host, in both copies, and aren't routes of this
+server.
 
 ## Deploying it
 
@@ -82,7 +87,7 @@ It costs one always-on replica at 0.5 vCPU and 1 GiB.
 | Holds | Where |
 |---|---|
 | The sync copy registers only `GET /health`. Every route the answering copy registers is absent from it, and no MCP, tool, sign-in or console module loads. | `src/__tests__/syncCopyRoutes.test.ts`, which loads the real function files through the real loader in both modes |
-| The image as built answers `/health` in sync mode with no keys, returns 404 on the MCP endpoint, sign-in, the console, the installer and the REST routes that answer in the answering container, and an unknown mode stops it. | CI, *Container Boot*, step *Sync copy serves /health and nothing else* |
+| The image as built answers `/health` in sync mode with no keys and returns 404 on the MCP endpoint, sign-in, the console, the installer and the REST routes that answer in the answering container. `/` gets the host's empty 204. An unknown mode stops the container. | CI, *Container Boot*, step *Sync copy serves /health and nothing else* |
 | The sync identity is declared in `infra/sync-copy.bicep` and nowhere else, and no other template reads it back from the module. | `scripts/sync-identity-check.js`, run in CI as *Sync identity stays off the answering app* |
 | The answering app carries only its image-pull, runtime and system-assigned identities, and names no other identity on a registry or a Key Vault reference. | the same check |
 | No template outside the sync module grants or declares a Microsoft Graph application permission (a Graph Bicep resource, an app role assignment, required resource access, Graph's app id), and no template runs a deployment script. In the sync module a Graph resource is allowed only if it is granted to the sync identity. | the same check |

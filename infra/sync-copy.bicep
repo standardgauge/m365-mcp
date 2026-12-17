@@ -92,8 +92,8 @@ resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
             { name: 'MCP_RUN_MODE',                value: 'sync' }
             // The Functions host serves a landing page at / when no route
             // claims it. The answering app's console route does; here nothing
-            // does, so turn the page off and let / be a 404 like every path
-            // but /health.
+            // does, so turn the page off. The host then answers / with an
+            // empty 204 and runs no function.
             { name: 'AzureWebJobsDisableHomepage', value: 'true' }
             // Not a secret: names an identity only this app can get tokens for.
             { name: 'SYNC_IDENTITY_CLIENT_ID',     value: syncIdentity.properties.clientId }
