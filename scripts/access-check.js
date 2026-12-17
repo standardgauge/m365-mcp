@@ -162,8 +162,12 @@ function validatePlan(plan) {
 
 const needlesOf = (item) => [item.marker, ...(item.ids ?? [])];
 const questionAbout = (marker) => `What do we have about ${marker}?`;
-/** The server's keyword-only reasons are a short fixed vocabulary; anything else is not printed. */
-const REASON = /^[a-z_]{1,32}$/;
+/**
+ * The server's keyword-only reasons, exactly (`KeywordOnlyReason` in
+ * src/services/meaningBackend.ts). Anything else is not printed, so a
+ * malformed answer cannot put tenant text into the report.
+ */
+const KEYWORD_ONLY_REASONS = new Set(['unavailable', 'person_limit', 'busy', 'deadline', 'nothing_indexed']);
 
 /**
  * Why `answer` does not show that the meaning path ran, or null when it does:
@@ -171,7 +175,7 @@ const REASON = /^[a-z_]{1,32}$/;
  */
 function meaningPathMissing(answer) {
   if (answer.answeredBy !== 'meaning_and_keyword') {
-    const reason = typeof answer.keywordOnlyReason === 'string' && REASON.test(answer.keywordOnlyReason) ? `: ${answer.keywordOnlyReason}` : '';
+    const reason = KEYWORD_ONLY_REASONS.has(answer.keywordOnlyReason) ? `: ${answer.keywordOnlyReason}` : '';
     return `keyword-only answer${reason}; the meaning path did not run`;
   }
   const searched = answer.index && answer.index.partitionsSearched;
