@@ -77,7 +77,11 @@ Folders and the drive root are not reported. Deletions are passed on as
 **When a rule can't be read.** The deny lists, the label policy, the service
 settings and the revision are read before the page is judged. If any of them
 can't be read the page is refused (`policy-unavailable`) rather than judged
-without it, and the cursor doesn't advance.
+without it, and the cursor doesn't advance. The mail indexing switch is one
+of these. Each is read once a page, strictly: the live tools' helpers read an
+unreadable deny list or switch as "denied", which here would stop the source
+(`source-refused`) instead of retrying it, so the feed doesn't use them. The
+label gate is handed the label policy the page read and doesn't read it again.
 
 ## Immutable message ids
 
@@ -162,7 +166,10 @@ change with no snapshot.
 ## Rate
 
 At most two requests per grant are in flight while a page's items are
-checked, and Graph is asked for 50 items a page. A changed drive file costs
+checked, and Graph is asked for 50 items a page. The two-wide bound covers the
+drive path reads and the label gate alike: the gate runs with the feed's
+concurrency, not the five the live tools use, and the two phases run one after
+the other. A changed drive file costs
 one extra read for its path, plus the label gate's reads when label blocking
 is on. A changed message costs one read for its label when label blocking is
 on, and none otherwise.

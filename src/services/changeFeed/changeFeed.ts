@@ -31,12 +31,12 @@
 
 import { GraphError } from '@microsoft/microsoft-graph-client';
 import { assertOpaqueId, encodeGraphId } from '../opaqueId.js';
-import { isPathDenied, loadDeniedPaths, matchesDenyList, matchesSearchDenyList } from '../denyList.js';
+import { loadDeniedPaths, matchesDenyList, matchesSearchDenyList } from '../denyList.js';
 import { loadBlockedLabelIds } from '../labelPolicy.js';
 import { LabelGate } from '../sensitivityLabels.js';
 import { getAllowedSites, getEnabledServices } from '../serviceSettings.js';
 import { isServiceDisabledForUser } from '../userServiceOverrides.js';
-import { isMailIndexingDisabled } from '../userMailConfig.js';
+import { getMailConfig } from '../userMailConfig.js';
 import { ChangeFeedRefused, isChangeFeedEnabled } from './config.js';
 import { loadCursor, mintCursor, noteCursorUsed, purgeExpiredCursors, type CursorScope, type LinkKind } from './cursorStore.js';
 import { checkFeedLink, initialFeedLink, type BoundSource } from './feedLink.js';
@@ -80,7 +80,11 @@ const MAIL_SELECT = 'id,lastModifiedDateTime,receivedDateTime';
 const DRIVE_SELECT = 'id,name,file,folder,deleted,root,lastModifiedDateTime,parentReference';
 /** Items per Graph page. Small enough that a page's per-item checks finish quickly. */
 const PAGE_SIZE = 50;
-/** At most two Graph requests in flight per grant, to leave the owner's own quota for the owner. */
+/**
+ * At most two Graph requests in flight per grant, to leave the owner's own
+ * quota for the owner. The drive path reads and the label gate both run under
+ * it, one after the other, so a page never has more than two out.
+ */
 const ITEM_CONCURRENCY = 2;
 /** The operation named on audit rows the label gate writes for the feed. */
 export const FEED_AUDIT_OPERATION = 'index.change_feed';
@@ -146,8 +150,10 @@ function graphStatus(err: unknown): number | undefined {
  */
 async function bindMailFolder(grant: FeedGrant, graph: GraphLike, folderId: string): Promise<BoundSource> {
   await assertServiceOn(grant, 'mail');
-  // isMailIndexingDisabled fails closed: an unreadable switch reads as off.
-  if (await isMailIndexingDisabled(grant.tenantId, grant.ownerId)) {
+  // Read strictly, not through isMailIndexingDisabled: that reads a storage
+  // failure as "off", which here would stop the source instead of retrying it.
+  const mailConfig = await policy('the owner\'s mail indexing switch', () => getMailConfig(grant.tenantId, grant.ownerId));
+  if (mailConfig.disable_mail_indexing === true) {
     throw new ChangeFeedRefused('source-refused', 'mail is off for the grant\'s owner');
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -161,8 +167,10 @@ async function bindMailFolder(grant: FeedGrant, graph: GraphLike, folderId: stri
   }
   const name = typeof folder?.displayName === 'string' ? folder.displayName : '';
   // Read fresh each page, not from the tools' name cache: a folder renamed into
-  // a denied name is refused from its next page.
-  if (!name || await isPathDenied(grant.tenantId, grant.ownerId, 'mail', name)) {
+  // a denied name is refused from its next page. Read strictly, as above:
+  // isPathDenied reads a storage failure as denied.
+  const denied = await policy('the mail deny list', () => loadDeniedPaths(grant.tenantId, grant.ownerId, 'mail'));
+  if (!name || matchesDenyList(name, denied)) {
     throw new ChangeFeedRefused('source-refused', 'the folder is not readable under the deny list');
   }
   const ids = [folderId];
@@ -192,20 +200,27 @@ async function bindDrive(grant: FeedGrant, graph: GraphLike, siteId: string, dri
   return { kind: 'drive', driveId };
 }
 
-function labelGate(grant: FeedGrant): LabelGate {
+/**
+ * The page's label gate, holding the blocked labels this page already read.
+ * The gate never reads the policy again, so it can't fail mid-page and turn
+ * every changed item into a removal.
+ */
+function labelGate(grant: FeedGrant, blocked: ReadonlySet<string>): LabelGate {
   return new LabelGate({
     tenantId: grant.tenantId,
     session: { tenantId: grant.tenantId, userId: grant.ownerId, email: grant.ownerEmail },
     subject: grant.ownerId,
     operation: FEED_AUDIT_OPERATION,
     source: 'sync',
+    blocked,
+    concurrency: ITEM_CONCURRENCY,
   });
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type GraphItem = any;
 
-async function judgeMail(grant: FeedGrant, graph: GraphLike, items: GraphItem[]): Promise<FeedChange[]> {
+async function judgeMail(grant: FeedGrant, gate: LabelGate, graph: GraphLike, items: GraphItem[]): Promise<FeedChange[]> {
   const changes: FeedChange[] = [];
   const candidates: GraphItem[] = [];
   for (const item of items) {
@@ -213,7 +228,7 @@ async function judgeMail(grant: FeedGrant, graph: GraphLike, items: GraphItem[])
     if (item['@removed']) changes.push({ id: item.id, change: 'removed' });
     else candidates.push(item);
   }
-  const kept = new Set((await labelGate(grant).filterOutlookItems(graph, '/me/messages', candidates)).map((m) => m.id));
+  const kept = new Set((await gate.filterOutlookItems(graph, '/me/messages', candidates)).map((m) => m.id));
   for (const m of candidates) {
     if (kept.has(m.id)) changes.push({ id: m.id, change: 'upsert', lastModified: m.lastModifiedDateTime, received: m.receivedDateTime });
     else changes.push({ id: m.id, change: 'removed' });
@@ -221,7 +236,7 @@ async function judgeMail(grant: FeedGrant, graph: GraphLike, items: GraphItem[])
   return changes;
 }
 
-async function judgeDrive(grant: FeedGrant, graph: GraphLike, driveId: string, items: GraphItem[]): Promise<FeedChange[]> {
+async function judgeDrive(grant: FeedGrant, gate: LabelGate, graph: GraphLike, driveId: string, items: GraphItem[]): Promise<FeedChange[]> {
   const denied = await policy('the SharePoint deny list', () => loadDeniedPaths(grant.tenantId, grant.ownerId, 'sharepoint'));
   const drivePath = `/drives/${encodeGraphId(driveId, 'driveId')}`;
   const changes: FeedChange[] = [];
@@ -251,7 +266,7 @@ async function judgeDrive(grant: FeedGrant, graph: GraphLike, driveId: string, i
     }
   });
   const allowedByPath = located.filter((x): x is GraphItem => x !== null);
-  const kept = new Set((await labelGate(grant).filterDriveItems(graph, allowedByPath, (it: GraphItem) => `${drivePath}/items/${encodeGraphId(it.id, 'itemId')}`)).map((f) => f.id));
+  const kept = new Set((await gate.filterDriveItems(graph, allowedByPath, (it: GraphItem) => `${drivePath}/items/${encodeGraphId(it.id, 'itemId')}`)).map((f) => f.id));
   for (const f of files) {
     if (kept.has(f.id)) changes.push({ id: f.id, change: 'upsert', lastModified: f.lastModifiedDateTime });
     else changes.push({ id: f.id, change: 'removed' });
@@ -278,9 +293,11 @@ export async function readChanges(grant: FeedGrant, source: FeedSource, cursor?:
   const bound = source.kind === 'mailFolder'
     ? await bindMailFolder(grant, graph, source.folderId)
     : await bindDrive(grant, graph, source.siteId, source.driveId);
-  // The label policy is read once up front, so an unreadable policy refuses the
-  // page instead of turning every changed item into a removal.
-  await policy('the blocked-label policy', () => loadBlockedLabelIds(grant.tenantId, grant.ownerId));
+  // The label policy is read once up front and handed to the gate, so an
+  // unreadable policy refuses the page instead of turning every changed item
+  // into a removal.
+  const blocked = await policy('the blocked-label policy', () => loadBlockedLabelIds(grant.tenantId, grant.ownerId));
+  const gate = labelGate(grant, blocked);
 
   const raw = stored ? stored.link : initialFeedLink(bound, source.kind === 'mailFolder' ? MAIL_SELECT : DRIVE_SELECT);
   const link = checkFeedLink(raw, bound);
@@ -302,8 +319,8 @@ export async function readChanges(grant: FeedGrant, source: FeedSource, cursor?:
 
   const items: GraphItem[] = Array.isArray(page?.value) ? page.value : [];
   const changes = source.kind === 'mailFolder'
-    ? await judgeMail(grant, graph, items)
-    : await judgeDrive(grant, graph, source.driveId, items);
+    ? await judgeMail(grant, gate, graph, items)
+    : await judgeDrive(grant, gate, graph, source.driveId, items);
 
   const handle = await mintCursor(scope, next, kind, stored?.handle ?? '', now);
   if (stored) await noteCursorUsed(scope, stored, now);

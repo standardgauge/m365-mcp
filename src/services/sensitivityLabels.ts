@@ -72,6 +72,14 @@ export interface LabelGateContext {
   /** The audit operation: the tool name on MCP, `<service>.<method>` on REST. */
   operation: string;
   source: 'mcp' | 'http' | 'sync';
+  /**
+   * The blocked-label policy, already read by a caller that refuses its own
+   * request when the read fails. The gate then never reads it again, so a
+   * failure can't turn into item-by-item refusals.
+   */
+  blocked?: ReadonlySet<string>;
+  /** Items checked at once when filtering a list. Defaults to CHECK_CONCURRENCY. */
+  concurrency?: number;
 }
 
 type Policy = { ok: true; blocked: ReadonlySet<string> } | { ok: false };
@@ -222,6 +230,7 @@ export class LabelGate {
   constructor(private readonly ctx: LabelGateContext) {}
 
   private load(): Promise<Policy> {
+    if (this.ctx.blocked) this.policy ??= Promise.resolve({ ok: true, blocked: this.ctx.blocked });
     this.policy ??= loadBlockedLabelIds(this.ctx.tenantId, this.ctx.subject).then(
       (blocked): Policy => ({ ok: true, blocked }),
       (err: unknown): Policy => {
@@ -373,7 +382,7 @@ export class LabelGate {
    */
   async filterDriveItems<T extends { id?: string; name?: string; type?: string; folder?: unknown; size?: number | null }>(graph: GraphLike, items: T[], itemPathOf: (item: T) => string | null): Promise<T[]> {
     if (items.length === 0 || !(await this.active())) return items;
-    const verdicts = await mapLimit(items, CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
+    const verdicts = await mapLimit(items, this.ctx.concurrency ?? CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
       if (item.type === 'folder' || item.folder !== undefined) return { refusal: await this.judge([]), resource: '' };
       const path = itemPathOf(item);
       if (!path) return { refusal: await this.judge([], 'the file could not be addressed to read its label'), resource: `item:${item.id ?? 'unknown'}` };
@@ -441,7 +450,7 @@ export class LabelGate {
   /** Drop messages or events (by id under `collectionPath`, e.g. `/me/messages`) whose label is blocked or unreadable. */
   async filterOutlookItems<T extends { id?: string }>(graph: GraphLike, collectionPath: string, items: T[]): Promise<T[]> {
     if (items.length === 0 || !(await this.active())) return items;
-    const verdicts = await mapLimit(items, CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
+    const verdicts = await mapLimit(items, this.ctx.concurrency ?? CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
       const path = `${collectionPath}/${item.id ?? ''}`;
       if (!item.id) return { refusal: await this.judge([], 'the item has no id to read its label by'), resource: collectionPath };
       try {
@@ -497,7 +506,7 @@ export class LabelGate {
    */
   async filterAttachments<T extends { id?: string; name?: string; size?: number; '@odata.type'?: string }>(graph: GraphLike, messagePath: string, items: T[]): Promise<T[]> {
     if (items.length === 0 || !(await this.active())) return items;
-    const verdicts = await mapLimit(items, CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
+    const verdicts = await mapLimit(items, this.ctx.concurrency ?? CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
       const kind: AttachmentKind = item['@odata.type'] === '#microsoft.graph.itemAttachment' ? 'item'
         : item['@odata.type'] === '#microsoft.graph.referenceAttachment' ? 'reference' : 'file';
       if (kind === 'reference') return { refusal: await this.judge([]), resource: '' };

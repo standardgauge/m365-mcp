@@ -141,9 +141,46 @@ beforeEach(() => {
   delete process.env.DEFAULT_MAIL_DENY_FOLDERS;
 });
 
+afterEach(() => {
+  memoryTables.beforeGet = null;
+  memoryTables.beforeList = null;
+});
+
 afterAll(() => {
   delete process.env[CHANGE_FEED_ENV];
 });
+
+/** `fakeGraph` with every response held for a few ms, recording the most requests in flight at once. */
+function slowGraph(route: Route): { graph: FeedGrant['graph']; peak: () => number } {
+  let inFlight = 0;
+  let peak = 0;
+  const graph = fakeGraph(route, []);
+  const wrapped = {
+    api(path: string) {
+      const chain = graph.api(path) as unknown as Record<string, (...a: unknown[]) => unknown>;
+      const hold = (run: () => unknown) => async () => {
+        inFlight++;
+        peak = Math.max(peak, inFlight);
+        try {
+          await new Promise((r) => setTimeout(r, 5));
+          return await run();
+        } finally {
+          inFlight--;
+        }
+      };
+      const out: Record<string, unknown> = {
+        header: (k: string, v: string) => { chain.header(k, v); return out; },
+        select: () => out,
+        expand: () => out,
+        top: () => out,
+        get: hold(() => chain.get()),
+        post: hold(() => chain.post()),
+      };
+      return out;
+    },
+  } as unknown as FeedGrant['graph'];
+  return { graph: wrapped, peak: () => peak };
+}
 
 describe('substituted cursors', () => {
   it('refuses a Graph URL in place of a handle, before any Graph request', async () => {
@@ -306,6 +343,58 @@ describe('pages', () => {
     expect((await refusal(readChanges(g, INBOX, p0.cursor, T0))).reason).toBe('source-refused');
   });
 
+  it('refuses a page as policy-unavailable, and mints no cursor, when the label policy can\'t be read', async () => {
+    process.env.DEFAULT_BLOCKED_SENSITIVITY_LABELS = BLOCKED;
+    const g = grant(mailbox({ pages: twoPages }), []);
+    // The folder's deny list is the first read of the deny tables; the label policy the second.
+    let lists = 0;
+    memoryTables.beforeList = (table) => {
+      if (table === 'GlobalDenyList' && ++lists > 1) throw Object.assign(new Error('storage down'), { statusCode: 503 });
+    };
+    expect((await refusal(readChanges(g, INBOX, undefined, T0))).reason).toBe('policy-unavailable');
+    expect(memoryTables.rows('IndexChangeCursors')).toHaveLength(0);
+  });
+
+  it('reads the label policy once a page, so it can\'t fail between the check and the items', async () => {
+    process.env.DEFAULT_BLOCKED_SENSITIVITY_LABELS = BLOCKED;
+    const pages = { inbox1: [{ value: [{ id: 'ok' }, { id: 'secret' }], delta: `${G}/me/mailFolders/inbox1/messages/delta?$deltatoken=1` }] };
+    const g = grant(mailbox({ pages, labels: { secret: [BLOCKED] } }), []);
+    // Any deny-table read after the folder's and the label policy's fails. Were
+    // the gate to read the policy again, every item would come back removed.
+    let lists = 0;
+    memoryTables.beforeList = (table) => {
+      if (table === 'GlobalDenyList' && ++lists > 2) throw Object.assign(new Error('storage down'), { statusCode: 503 });
+    };
+    const page = await readChanges(g, INBOX, undefined, T0);
+    expect(lists).toBe(2);
+    expect(page.changes).toEqual(expect.arrayContaining([{ id: 'ok', change: 'upsert' }, { id: 'secret', change: 'removed' }]));
+  });
+
+  it('refuses as policy-unavailable, not source-refused, when the mail switch or the mail deny list can\'t be read', async () => {
+    const g = grant(mailbox({ pages: twoPages }), []);
+    memoryTables.beforeGet = (table) => {
+      if (table === 'UserMailConfig') throw Object.assign(new Error('storage down'), { statusCode: 503 });
+    };
+    expect((await refusal(readChanges(g, INBOX, undefined, T0))).reason).toBe('policy-unavailable');
+    memoryTables.beforeGet = null;
+
+    memoryTables.beforeList = (table) => {
+      if (table === 'GlobalDenyList') throw Object.assign(new Error('storage down'), { statusCode: 503 });
+    };
+    expect((await refusal(readChanges(g, INBOX, undefined, T0))).reason).toBe('policy-unavailable');
+    expect(memoryTables.rows('IndexChangeCursors')).toHaveLength(0);
+  });
+
+  it('has at most two Graph requests in flight while it checks labels', async () => {
+    process.env.DEFAULT_BLOCKED_SENSITIVITY_LABELS = BLOCKED;
+    const ids = Array.from({ length: 12 }, (_, i) => ({ id: `m${i}` }));
+    const pages = { inbox1: [{ value: ids, delta: `${G}/me/mailFolders/inbox1/messages/delta?$deltatoken=1` }] };
+    const { graph, peak } = slowGraph(mailbox({ pages }));
+    const page = await readChanges(grant(() => null, [], { graph }), INBOX, undefined, T0);
+    expect(page.changes).toHaveLength(12);
+    expect(peak()).toBe(2);
+  });
+
   it('says to start again when Graph no longer knows the position', async () => {
     const g = grant(mailbox({ pages: { inbox1: [{ value: [], next: `${G}/me/mailFolders/inbox1/messages/delta?$skiptoken=7` }] } }), []);
     const p0 = await readChanges(g, INBOX, undefined, T0);
@@ -380,6 +469,16 @@ describe('drives', () => {
       { id: 'old', change: 'removed' },
     ]));
     expect(page.changes.map((c) => c.id)).not.toEqual(expect.arrayContaining(['root', 'dir']));
+  });
+
+  it('has at most two Graph requests in flight across the path reads and the label checks', async () => {
+    process.env.DEFAULT_BLOCKED_SENSITIVITY_LABELS = BLOCKED;
+    await setEnabledServices('tenant-a', ['mail', 'sharepoint']);
+    await setAllowedSites('tenant-a', [{ id: SITE, name: 'Team' }]);
+    const { graph, peak } = slowGraph(route);
+    const page = await readChanges(grant(() => null, [], { graph }), SRC, undefined, T0);
+    expect(page.changes.find((c) => c.id === 'f1')).toMatchObject({ change: 'upsert' });
+    expect(peak()).toBe(2);
   });
 });
 
