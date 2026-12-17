@@ -127,9 +127,10 @@ text, so the same text gives the same chunks on any replica on any day:
    overlap.
 
 Chunks are numbered 0, 1, 2 in reading order. The content version is the rules'
-version (`c2`) and a SHA-256 of the chunks, each framed by its number and
-byte length so text can't pass for a chunk boundary, so it changes whenever the text
-does and whenever the rules do. Change the rules only together with
+version (`c2`) and a SHA-256 of the chunks, so it changes whenever the text
+does and whenever the rules do. Each chunk goes into the hash as its number,
+its length and its text, so two different lists of chunks never share a
+version, whatever characters the text holds. Change the rules only together with
 `CHUNKER_VERSION`, so an index re-embeds instead of mixing chunks cut two ways.
 
 ## Audit

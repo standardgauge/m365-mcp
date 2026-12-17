@@ -10,7 +10,10 @@
  *     the maximum and no surrogate pair is split;
  *   - no word is lost or reordered, and chunks are numbered 0, 1, 2 in order;
  *   - any change to the text changes the content version; blank text has no
- *     chunks.
+ *     chunks;
+ *   - two different lists of chunks never share a content version, even when
+ *     chunk text carries what looks like the framing between chunks, or lone
+ *     surrogates that UTF-8 would encode alike.
  */
 
 import { CHUNK_MAX_CHARS, CHUNK_TARGET_CHARS, CHUNKER_VERSION, contentVersionOf, cutChunks, normalizeText } from '../services/indexChunks.js';
@@ -111,17 +114,34 @@ describe('contentVersionOf', () => {
     expect(contentVersionOf([])).toBe(contentVersionOf([]));
   });
 
-  it('frames chunks so text holding NUL cannot pass for a chunk boundary', () => {
-    // Codex's repro on #163: one chunk of X, NUL, "1", NUL, Y against chunks 0 and 1 of X and Y.
+  it('does not let one chunk carrying NULs hash the same as two chunks', () => {
+    // The collision the old NUL-delimited framing allowed: one chunk
+    // whose text holds the delimiter, a number and the delimiter again.
     const x = 'x'.repeat(1000);
     const y = 'y'.repeat(700);
-    const one = cutChunks(`${x}\u00001\u0000${y}`);
-    const two = cutChunks(`${x}\n\n${'z'.repeat(CHUNK_TARGET_CHARS)}`).slice(0, 1).concat([{ number: 1, text: y }]);
-    expect(one).toEqual([{ number: 0, text: `${x}\u00001\u0000${y}` }]);
+    const two = cutChunks(`${x}\n\n${y}`);
     expect(two).toEqual([{ number: 0, text: x }, { number: 1, text: y }]);
+    const one = cutChunks(`${x}\u00001\u0000${y}`);
+    expect(one).toHaveLength(1);
+    expect(one[0].text).toBe(`${x}\u00001\u0000${y}`);
     expect(contentVersionOf(one)).not.toBe(contentVersionOf(two));
     // Moving text across a boundary changes the version too.
     expect(contentVersionOf([{ number: 0, text: 'ab' }, { number: 1, text: 'c' }]))
       .not.toBe(contentVersionOf([{ number: 0, text: 'a' }, { number: 1, text: 'bc' }]));
+  });
+
+  it("does not let one chunk's text pass for another chunk's number or length", () => {
+    const pairs: Array<[{ number: number; text: string }[], { number: number; text: string }[]]> = [
+      [[{ number: 0, text: 'a:1:b' }], [{ number: 0, text: 'a' }, { number: 1, text: 'b' }]],
+      [[{ number: 0, text: 'ab' }], [{ number: 0, text: 'a' }, { number: 0, text: 'b' }]],
+      [[{ number: 1, text: '2:x' }], [{ number: 12, text: 'x' }]],
+      [[{ number: 0, text: '' }], []],
+    ];
+    for (const [a, b] of pairs) expect(contentVersionOf(a)).not.toBe(contentVersionOf(b));
+  });
+
+  it('tells lone surrogates apart', () => {
+    expect(contentVersionOf([{ number: 0, text: 'a\ud800' }])).not.toBe(contentVersionOf([{ number: 0, text: 'a\ud801' }]));
+    expect(contentVersionOf([{ number: 0, text: 'a\ud800' }])).not.toBe(contentVersionOf([{ number: 0, text: 'a\ufffd' }]));
   });
 });

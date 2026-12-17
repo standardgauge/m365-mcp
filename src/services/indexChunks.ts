@@ -134,17 +134,19 @@ export function cutChunks(text: string): TextChunk[] {
  * chunks. The same chunks always give the same version, and any change to the
  * text or to the rules gives a new one.
  *
- * Each chunk is hashed as its number and its text's UTF-8 byte length, then
- * the text. A delimiter alone would be ambiguous, since text may contain the
- * delimiter: one chunk holding `X\u00001\u0000Y` would hash like chunks 0 and
- * 1 holding `X` and `Y`.
+ * Each chunk is hashed as its number, its length and then its text, so the
+ * byte stream reads back to exactly one list of chunks. A delimiter would not
+ * do that: chunk text can hold any character, the delimiter included, so one
+ * chunk could hash the same as two and a writer would keep stale chunks. The
+ * text goes in as UTF-16 code units, not UTF-8, because UTF-8 turns every lone
+ * surrogate into the same replacement character and two different texts would
+ * hash alike.
  */
 export function contentVersionOf(chunks: readonly TextChunk[]): string {
   const hash = createHash('sha256');
   for (const c of chunks) {
-    const text = Buffer.from(c.text, 'utf8');
-    hash.update(`${c.number}:${text.length}:`);
-    hash.update(text);
+    hash.update(`${c.number}:${c.text.length}:`);
+    hash.update(Buffer.from(c.text, 'utf16le'));
   }
   return `${CHUNKER_VERSION}:${hash.digest('hex')}`;
 }
