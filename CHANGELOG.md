@@ -28,6 +28,16 @@ forward on its image alone.
 
 ### Added
 
+- The two-person access test for `search_by_meaning`
+  ([docs/search-by-meaning-access-test.md](docs/search-by-meaning-access-test.md)).
+  On every change, two people with different access ask through the endpoint
+  against a fake Graph that enforces it; any trace of an item the asker can't
+  open in an answer, error, count, citation or log line fails the build, and
+  CI checks that the test fails against a server with the live read removed,
+  with the wrong person's sign-in, or with a refused item counted
+  (`npm run check:access-mutations`). `scripts/access-check.js` runs the same
+  cases against a real tenant before a firm relies on the tool. Nothing in the
+  server changes.
 - `search_by_meaning`, off by default (`SEARCH_BY_MEANING_ENABLED`); with the
   setting off the tool list and every behaviour are unchanged
   ([docs/search-by-meaning.md](docs/search-by-meaning.md)). It finds the
