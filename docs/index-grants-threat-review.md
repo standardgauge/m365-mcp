@@ -352,13 +352,48 @@ Two supported checks cover the case instead:
   Analytics needs an Entra ID P1 or P2 licence. A firm without one has only the
   tripwire and the audit, and the deployment docs should say so.
 
-The tripwire has a gap the alert doesn't. An application permission scoped by
-an Exchange application access policy, or RBAC for Applications, to some
-mailboxes and not the set-aside one gets past it. Scoping like that is a
-deliberate act by an administrator, which is what the audit-log alert is for.
-If neither check is built, only the outside audit bounds this risk, its
-interval (a month, as proposed) is the detection window, and the result has to
-carry that window as a residual for the operator to accept.
+The tripwire has a gap of its own: anything scoped to some mailboxes and not
+the set-aside one gets past it. There are two ways to scope mail access, and
+they live in two different places.
+
+- **An Entra app role restricted by an Exchange application access policy.**
+  The app role is still assigned in Entra, so the alert above sees it.
+- **Exchange RBAC for Applications.** This one never touches Entra. An Exchange
+  administrator registers the identity as a service principal in Exchange
+  (`New-ServicePrincipal`) and gives it a management role assignment such as
+  `Application Mail.Read`, scoped to a group of mailboxes
+  (`New-ManagementRoleAssignment`). Microsoft documents these as independent of
+  Entra app role assignments
+  ([RBAC for Applications](https://learn.microsoft.com/en-us/exchange/permissions-exo/application-rbac#overview)).
+  No Entra audit event fires, the Graph app roles look clean, and a scope that
+  leaves out the set-aside mailbox passes the tripwire. Adding a second canary
+  mailbox doesn't close it, because the scope can leave that one out too.
+
+So Exchange is a second permission authority, and C4 has to watch it as one,
+not as another endpoint to probe:
+
+- **Inventory it.** The audit lists the identity's Exchange service principal,
+  if one exists, and every management role assignment on it
+  (`Get-ServicePrincipal`, `Get-ManagementRoleAssignment -RoleAssignee`), next
+  to the Graph app roles and site grants. The expected answer is none: the sync
+  copy needs no Exchange RBAC to read sites, so any assignment is an over-grant,
+  whatever its scope.
+- **Alert on it.** Exchange records `New-ServicePrincipal` and
+  `New-ManagementRoleAssignment` in its admin audit log, which reaches the
+  Purview unified audit log. An alert on either cmdlet naming the identity's
+  application id or object id, through a Purview alert policy or the Office 365
+  connector into the same Log Analytics workspace, covers the Exchange plane the
+  way the Entra alert covers Graph. Which route a firm can use depends on its
+  licences, and the deployment docs should name both and what each needs.
+
+If a firm builds neither Exchange alert, the audit is the only control on that
+plane, and its interval (a month, as proposed) is the window in which a scoped
+Exchange grant reads the mailboxes in its scope unnoticed. That window goes in
+the result as a residual for the operator to accept. Running the Exchange half
+of the audit more often, weekly or on every sync deployment, narrows it, and
+costs one read-only Exchange session. The same holds for the Entra plane in a
+firm without P1 or P2: tripwire plus audit, with the audit interval as the
+window for anything the tripwire can't see.
 
 **The rest of C4:**
 
@@ -368,15 +403,18 @@ carry that window as a residual for the operator to accept.
 2. **System-assigned, or Managed Identity Operator kept to the trusted set**
    from row 6.2.
 3. **The wider tripwire above,** a set-aside site, mailbox and OneDrive, run
-   before every sync cycle and failing closed, plus the audit-log alert on any
-   app role assignment to the identity. The token's `roles` claim may be
+   before every sync cycle and failing closed, plus an alert on each
+   permission authority: the Entra audit-log alert on any app role assignment
+   to the identity, and the Exchange alert on any service principal
+   registration or management role assignment for it. The token's `roles` claim may be
    logged, never relied on.
 4. **The tripwire's site is set aside on purpose,** with an owner who knows
    what it is for, and in a location a site sweep wouldn't grant by accident.
    The tripwire needs a liveness check of its own: a tripwire that has stopped
    running looks the same as one that passes.
-5. **The audit covers both halves:** app role assignments on Graph and every
-   site permission granted to the identity. An overdue audit alerts, as the
+5. **The audit covers every permission authority:** app role assignments on
+   Graph, every site permission granted to the identity, and its Exchange
+   service principal and management role assignments, which should be none. An overdue audit alerts, as the
    proposal says, and so does a removed site whose grant is still on the
    identity.
 6. **Every site read is audited by site,** under C9.
@@ -446,7 +484,7 @@ question for the whole system.
 | # | Change | Severity | Why |
 |---|---|---|---|
 | C3 | Enforce each grant's chosen lifetime in this server, anchored on its creation time and checked before every refresh. State what "the person's own live session" means, and whether the 30-day sign-in cap applies. | Medium | The operator has set the lifetimes and the renewal rule. The proposal still doesn't say which check ends a grant, and two readings give different answers. |
-| C4 | The sync copy's identity: separate from the runtime identity and attached only to the sync copy, checked by a build test; system-assigned, or Managed Identity Operator kept to the row 6.2 set; a tripwire that tries a set-aside site, mailbox and OneDrive before every sync cycle and stops sync if any opens, with an owner and a liveness check; an Entra audit-log alert on any app role assignment to the identity; an audit covering app roles and site grants; deployment docs naming who may run code in the sync copy. Token contents are telemetry, not a control. | High | The daily site tripwire misses a tenant-wide mail permission, which would read every mailbox for up to a month before the audit saw it. The rest decides who holds the identity. |
+| C4 | The sync copy's identity: separate from the runtime identity and attached only to the sync copy, checked by a build test; system-assigned, or Managed Identity Operator kept to the row 6.2 set; a tripwire that tries a set-aside site, mailbox and OneDrive before every sync cycle and stops sync if any opens, with an owner and a liveness check; an alert on each permission authority, Entra app role assignments and Exchange RBAC for Applications assignments, both on the identity; an audit covering app roles, site grants and Exchange role assignments; deployment docs naming who may run code in the sync copy. Token contents are telemetry, not a control. | High | The daily site tripwire misses a tenant-wide mail permission, which would read every mailbox for up to a month before the audit saw it, and an Exchange RBAC grant scoped past the canary mailbox gets past any tripwire and any Entra alert. The rest decides who holds the identity. |
 | C7 | Keep a stop record in this server, written before a stop goes to the index, append-only, with pending stops counted as stops. The sync copy checks it before every read and refuses any target not active there. Count the 14-day no-sync stop here. After a restore on either side, a stop in either record holds. Read nothing when the record can't be read. | Medium | The index's own check runs after it has the text, and this review treats the index as something that can be compromised. Without this, an opt-out holds only as long as the index honours it. |
 | C6 | Bound every read by the grant or the site, not by what the index sent: the window, the excluded folders (Junk, Deleted Items, Drafts), the grant's own mailbox and the chosen sites, on the change feed, the batch read and the batch check. | Medium | The index chooses what is read next, and the proposal treats it as something that can be compromised. |
 | C8 | A suspend switch and an end-all switch, in the admin console and the incident response steps, including removing the identity's site grants. Turning the feature off ends every grant and stops the sync copy. | Medium | A site token can't be revoked, so containment has to happen on this side and at the sites. |
@@ -456,7 +494,7 @@ question for the whole system.
 | C12 | Write down that code running in the sync copy holds every stored session, not only grants, and that each carries the person's full delegated access, write and send included. Then either accept it, or narrow it: split the grant rows from the session store so the sync copy can't decrypt other sessions, and take grants through a separate app registration consented for delegated `Mail.Read` only, so a grant's refresh token can't be redeemed for more. Splitting the store alone still leaves every opted-in person's full delegated access in the sync copy. | Medium | Its compromise is a compromise of this server plus the sites: read, send, write and delete as every signed-in person. The proposal describes it as a copy that only fills the index. |
 
 C3, C4's first and third items, C6, C7 and C10 are this server's to build.
-C4's Entra half, the audit-log alert included, and C8's site step are
+C4's Entra and Exchange halves, both alerts included, and C8's site step are
 deployment rules. C9 is shared with the index, and so is the restore step in
 C7.
 
@@ -470,6 +508,12 @@ C7.
   identity reads the chosen sites for up to 24 hours from anywhere, and
   Conditional Access doesn't apply. I'd accept it. The reader account it
   replaced was worse on every count.
+- **The detection window without the alerts.** A firm that can build neither
+  the Entra alert nor the Exchange alert has the tripwire and the audit, and a
+  scoped grant the tripwire can't see reads the mailboxes in its scope until
+  the next audit. Monthly, as proposed, that is up to a month. I'd ask for the
+  Exchange half of the audit weekly in that case, and the operator should
+  decide whether such a firm can turn the feature on at all.
 - **C12.** Accepting it means a second runtime, with outbound access to Graph
   and nobody signed in to watch it, is as trusted as this server. Its
   compromise is every signed-in person's mail and files, read, send, write and
