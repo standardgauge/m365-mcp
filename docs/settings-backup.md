@@ -143,7 +143,8 @@ A storage account of its own (`infra/settings-backup.bicep`), container
   string or key-signed SAS works.
 - **Versioned, with a time-based retention policy** of `settingsBackupRetentionDays`
   (default 90). Until a snapshot is that old nobody can change or delete what
-  was written, including the app and a subscription Owner. Someone holding a
+  was written, including the app and, once the policy is locked, a
+  subscription Owner. Someone holding a
   write role on the container can still write over a snapshot's name: Azure
   accepts that and keeps both, the original as the older version. A restore
   reads the version written first, and logs a warning when there is more than

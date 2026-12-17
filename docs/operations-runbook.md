@@ -645,12 +645,21 @@ puts the lock back.
 
 ### Decommissioning
 
-The account cannot be deleted until its delete lock is removed and every
-snapshot is past retention. That is the point of both. Remove the lock
-(`az lock delete --name "$ACCOUNT-no-delete" -g "$RG" --resource "$ACCOUNT"
---resource-type Microsoft.Storage/storageAccounts`) only when the instance is
-being retired, and expect the account to refuse deletion until the last
-snapshot is `retentionDays` old.
+Only when the instance is being retired. Azure refuses each step until the one
+before it is done:
+
+1. Stop the app, so no more snapshots are written.
+2. Wait for the lifecycle rule to empty the container: `retentionDays` plus a
+   day or two after the last snapshot. With the policy locked there is no
+   shorter way. While it is still Unlocked, someone with Storage Blob Data
+   Owner on the container can remove the policy from each version and delete it.
+3. Remove the lock: `az lock delete --name "$ACCOUNT-no-delete" -g "$RG"
+   --resource "$ACCOUNT" --resource-type Microsoft.Storage/storageAccounts`.
+4. Delete the container: `az storage container-rm delete --storage-account
+   "$ACCOUNT" -g "$RG" -n settings-snapshots`. It answers
+   `ContainerProtectedFromDeletion` while it still holds a snapshot.
+5. Delete the account. It answers `AccountProtectedFromDeletion` while the
+   container exists, even an empty one.
 
 * * *
 
