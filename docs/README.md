@@ -42,6 +42,10 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
 - [Retrieval hooks](retrieval-hooks.md) — proposal: why there is no
   retrieval index in this server, an optional tool on Microsoft's Retrieval
   API, and the change feed and live re-read an outside index would use
+- [Index change feed](index-change-feed.md) — the internal, off-by-default
+  feed of changes in one mail folder or drive for the server's own index
+  sync: opaque cursors bound to grant and source, a policy revision, and
+  every rule applied before an id leaves
 - [Supply chain](supply-chain.md) — the SBOM and signed provenance on each
   release, the provenance on each deployed image, and how to verify both
 - [Installer release gates](installer-release-gates.md) — the three checks the

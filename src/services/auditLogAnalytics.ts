@@ -48,7 +48,7 @@ export interface AuditLogAnalyticsRecord {
   TargetResource?: string;
   Result: 'allowed' | 'denied';
   Reason?: string;
-  Source: 'http' | 'mcp';
+  Source: 'http' | 'mcp' | 'sync';
   ClientIp?: string;
   Before?: string;
   After?: string;

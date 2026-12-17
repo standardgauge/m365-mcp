@@ -71,7 +71,7 @@ export interface LabelGateContext {
   subject: DenySubject;
   /** The audit operation: the tool name on MCP, `<service>.<method>` on REST. */
   operation: string;
-  source: 'mcp' | 'http';
+  source: 'mcp' | 'http' | 'sync';
 }
 
 type Policy = { ok: true; blocked: ReadonlySet<string> } | { ok: false };

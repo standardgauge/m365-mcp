@@ -6,6 +6,7 @@ import { configuredSnapshotStore, listSnapshotRefs, nextSnapshotSequence, snapsh
 import type { SnapshotRef, SnapshotStore } from './settingsSnapshotStore.js';
 import { acquireCaptureLock, acquireWriteLock, assertSettingsWritable, SettingsLeaseLost } from './settingsWriteLock.js';
 import type { SettingsLease } from './settingsWriteLock.js';
+import { notePolicyChanged } from './changeFeed/policyRevision.js';
 
 /**
  * Automatic settings backup. docs/settings-backup.md has the design; in short:
@@ -223,7 +224,15 @@ export async function settleSettingsMutations(mutations: ReadonlyArray<Promise<u
  */
 export async function withSettingsWrite<T>(operation: string, write: (fence: SettingsFence) => Promise<T>): Promise<T> {
   if (!isSettingsBackupConfigured()) {
-    return write(() => assertSettingsWritable());
+    let mayHaveWritten = false;
+    try {
+      return await write(async () => {
+        await assertSettingsWritable();
+        mayHaveWritten = true;
+      });
+    } finally {
+      if (mayHaveWritten) await notePolicyChanged(operation);
+    }
   }
   const lease = await acquireWriteLock(operation);
   // Set once the fence has let a mutation through. From then on a rejected
@@ -242,10 +251,14 @@ export async function withSettingsWrite<T>(operation: string, write: (fence: Set
     } catch (err) {
       // Back up whatever landed, the same as a write that succeeded, then
       // report the original failure. noteSettingsChanged never throws.
-      if (mayHaveWritten) await noteSettingsChanged(operation, lease);
+      if (mayHaveWritten) {
+        await noteSettingsChanged(operation, lease);
+        await notePolicyChanged(operation);
+      }
       throw err;
     }
     await noteSettingsChanged(operation, lease);
+    await notePolicyChanged(operation);
     return result;
   } finally {
     await lease.release();

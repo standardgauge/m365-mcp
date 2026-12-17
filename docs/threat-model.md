@@ -48,6 +48,7 @@ defence in depth, accuracy of a documented claim, or bounded nuisance.
 - [11. Supply chain and deployment](#11-supply-chain-and-deployment)
 - [12. Text extraction from untrusted files](#12-text-extraction-from-untrusted-files)
 - [13. The Work IQ probe](#13-the-work-iq-probe)
+- [14. The index change feed](#14-the-index-change-feed)
 - [Gap register](#gap-register)
 - [Penetration test scope](#penetration-test-scope)
 - [Keeping this document current](#keeping-this-document-current)
@@ -116,6 +117,8 @@ content; it stores credentials, policy and audit rows.
 | A12 | Deployment credentials | Fork repository secrets, deploy principal | Push a new image to the instance. |
 | A13 | Agent API keys | Client-side wherever the owner put them (a secret store, a CI variable); HMAC only in `agentKeys`, bound to a `client` session row in `mcpSessions` | A bearer credential narrower than its owner's session, valid until the expiry its owner chose, at most the tenant's maximum (365 days by default). Whoever holds it acts as the owner within the key's policy ([agent API keys](agent-api-keys.md)). |
 | A14 | Settings snapshots | A write-once Blob container in a storage account of its own, one JSON copy of A7 per change and about one an hour ([settings backup](settings-backup.md)) | The way back from a lost or tampered policy. They also hold what A7 holds: user object ids, the names on deny entries, folder, mailbox and site paths, sensitivity label ids. No tokens, keys, sessions or message content. |
+| A15 | Change feed cursors | `IndexChangeCursors`, one row per handle, the Graph delta link in an AES-GCM envelope bound to the grant, handle, source, owner and parent ([index change feed](index-change-feed.md)). Only when `MCP_CHANGE_FEED_ENABLED` is on | A delta link plus the owner's token reads that folder's or drive's changes. Without the token it reads nothing. |
+| A16 | Policy revision | `IndexPolicyRevision`, one counter and a digest of the environment's default deny entries. Only when the feed is on | Tells an index that rules changed. Held back, an index keeps what a new rule refuses until its own recheck deadline. |
 
 ---
 
@@ -558,6 +561,28 @@ sees their mail in memory.
 | 13.2 | S, E | The Work IQ token is stolen while the probe runs. `WorkIQAgent.Ask` is described by Microsoft as read and write access to the user's Microsoft 365 data through Work IQ. | The operator supplies a short-lived access token from a separate app registration made for the probe; the probe never asks for or keeps a refresh token. It takes the token from the environment, never from a file or the command line, and refuses one that expires within five minutes. The guide says to delete the registration afterwards. | Anyone who can read the process environment during the run holds up to an hour of that access. |
 | 13.3 | I | The probe maps one person's Work IQ results through another person's agent key, reading mail the Work IQ caller couldn't. | Before any call it compares the token's `oid` with the user `GET /api/auth/me` resolves the key to and stops if they differ. Reads go through `read_message`, so the key's own policy, the deny lists and the label gate apply, and each read is audited under the key. It refuses a key that lists any write tool. | The `oid` is read from an unverified token. A forged token would fail at Work IQ, which verifies it, before any result comes back. |
 | 13.4 | D | A mistake or a loop runs up the Work IQ bill. | A hard ceiling of 100 `retrieve` calls a run, default 100. Every preflight check runs before the first call. The run stops at the first 401, 403 or 429, and at the first `retrieve` call that fails any other way, a policy denial included, whether or not it carries a `recoveryAction` or `retryAfterSeconds`. Nothing is retried. | A run's 100 calls are billed at whatever Work IQ charges, which the API doesn't show. |
+
+---
+
+## 14. The index change feed
+
+[`src/services/changeFeed/`](../src/services/changeFeed/) reports what changed
+in one mail folder or one SharePoint drive, as an index grant's owner, for the
+server's own index sync ([index change feed](index-change-feed.md)). It is off
+unless `MCP_CHANGE_FEED_ENABLED=true`, and it is not a tool or a route. It adds
+two tables (A15, A16) and no outbound destination beyond Graph. It doesn't
+create the grant or the sync loop that calls it; those carry their own review.
+
+| # | STRIDE | Threat | Current mitigation | Gap |
+|---|---|---|---|---|
+| 14.1 | E | An agent, a browser or a script calls the feed and learns what changed in someone's mail. | No tool and no route. `changeFeedNoSurface.test.ts` follows every import from every function module and fails if one reaches the feed or its cursor store, and checks that the routes and the `tools/list` result are the same with the feed on as off. | Code running inside the server process can call it, as it can call Graph. |
+| 14.2 | T, E | A substituted cursor makes the server read somewhere it shouldn't: a URL in place of a handle, another grant's handle, or a handle for another source. | The index holds only random handles; the URL stays server-side. A handle is looked up under its grant's partition and its row's source must equal the call's. All three are refused before any Graph request, and tests cover each. | None known. |
+| 14.3 | T, E | A stored or returned delta link points at another host, another folder or drive, another mailbox, or another resource. | Each link is checked before it is followed and before it is stored: `https`, `graph.microsoft.com` exactly, no port, user info or fragment, and the v1.0 delta path of the bound source, with the grant owner's own id as the only `/users/` id accepted. The parsed form is followed, so `..` and encoded separators can't change the target after the check. | None known. |
+| 14.4 | T | Someone with write access to storage (A6) edits a cursor row to point a handle at another source, or copies one between grants. | The link is an AES-GCM envelope bound to table, grant, handle, source, owner, parent and link kind; an edited or moved row fails to decrypt and is refused. | A6 can delete rows, which only forces a full walk. |
+| 14.5 | I | An id, or the time an item changed, reaches the index for an item the live tools would refuse. | Whole-source rules (service, owner switch, folder deny list, site allow-list, drive in site) are checked on every page and refuse the call. Each changed item is judged by the label gate, and drive files by the deny list on their path, before any id leaves. A refused item is reported only as `removed`, indistinguishable from a deletion. Mail is the owner's own mailbox only. | A deletion of an item the index never held still names its id. Its folder or site already passed the whole-source rules. |
+| 14.6 | I | A rule changes and the index keeps content it now refuses, because delta never reports rule changes. | The policy revision rises after every settings write that can narrow access, after a restore, and when the environment's defaults change; every page carries the revision read before its rules. A write that can't raise it logs `ALERT policy revision not raised`. | An edit made directly in storage doesn't raise it. The index's own recheck deadline is what removes content then. |
+| 14.7 | S | An old handle is replayed long after the index moved on. | Valid only for its own grant and source, and only until 8 days after its successor is used; then refused and deleted. All of a grant's handles are deleted when it ends. | Within the 8 days a replay re-reads changes the owner may already have read, under every rule in force at replay time. |
+| 14.8 | D | Sync uses up the owner's Graph quota. | 50 items a page, at most two requests in flight per grant for the per-item checks, and one page per call. | The caller sets the pace between calls. |
 
 ---
 
