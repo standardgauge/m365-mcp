@@ -389,6 +389,62 @@ export async function isPathDenied(
 }
 
 /**
+ * The deny-list verdict for `path`, telling a denied path from storage that
+ * could not be read. isPathDenied folds the two together, failing closed, which
+ * is right for a read that returns content. A caller that has to tell "never
+ * allowed" from "ask again later" (the index sync, where a denial deletes the
+ * item from the index) uses this instead and treats `unavailable` as neither.
+ */
+export async function denyListVerdict(
+  tenantId: string,
+  subject: DenySubject,
+  type: DenyListType,
+  path: string,
+): Promise<'denied' | 'allowed' | 'unavailable'> {
+  let allDenied: string[];
+  try {
+    allDenied = await loadDeniedPaths(tenantId, subject, type);
+  } catch (err: unknown) {
+    console.error('[denyList] Storage unavailable — no verdict:', err instanceof Error ? err.message : String(err));
+    return 'unavailable';
+  }
+  return matchesDenyList(path, allDenied) ? 'denied' : 'allowed';
+}
+
+/**
+ * Which tier of the deny list refuses `path`. `administrator` when the
+ * deployment default or the administrator's global list names it, whatever the
+ * per-user lists say; `personal` when only a per-user list does (the subjects'
+ * own entries, or the agent key's); `unavailable` when storage could not be
+ * read. Meaning search needs the difference: it tells an outside index to
+ * forget an item only when administrator policy refuses it, because a
+ * person's own rules or a key's narrowing say nothing about the item itself
+ * (docs/search-by-meaning.md).
+ */
+export async function denyListTier(
+  tenantId: string,
+  subject: DenySubject,
+  type: DenyListType,
+  path: string,
+): Promise<'allowed' | 'administrator' | 'personal' | 'unavailable'> {
+  let administrator: string[];
+  let personal: string[];
+  try {
+    const [globalEntries, ...userEntryLists] = await Promise.all([
+      listGlobalDenyEntries(tenantId, type),
+      ...effectiveSubjects(subject).map((id) => listUserDenyEntries(id, type)),
+    ]);
+    administrator = [...getDefaultDenyPaths(type), ...globalEntries.map((e) => e.path)];
+    personal = userEntryLists.flat().map((e) => e.path);
+  } catch (err: unknown) {
+    console.error('[denyList] Storage unavailable — no verdict:', err instanceof Error ? err.message : String(err));
+    return 'unavailable';
+  }
+  if (matchesDenyList(path, administrator)) return 'administrator';
+  return matchesDenyList(path, personal) ? 'personal' : 'allowed';
+}
+
+/**
  * True if `path` sits inside a folder that a deny entry names — either by
  * prefix / exact match (the ordinary {@link matchesDenyList} rule) or by a
  * denied folder appearing as an *ancestor segment* anywhere in the path.

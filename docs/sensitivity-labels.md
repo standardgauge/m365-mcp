@@ -14,7 +14,7 @@ the list here as well. The two differ on reads as well as writes
 
 | | Anthropic's connector | This server |
 |---|---|---|
-| Folder listings | Lists a blocked file by name, size, modified time and link | Drops a blocked file from the listing, name and all |
+| Folder listings | Lists a blocked file by name, size, modified time and link | Drops a blocked file from the listing, name and all, once Microsoft reports its label ([gap](#a-label-microsoft-hasnt-registered-yet)) |
 | Calendar events | Not checked; a blocked invitation can be read as an event | Checked through `msip_labels` |
 | OneNote, Loop and Whiteboard | Refused whenever the list has any label, whatever their own label | Not checked |
 | Renaming, moving, copying and deleting a blocked file; replying to, forwarding, moving or changing a blocked email | Refused | Not refused; this server gates reads, previews and reply drafts only |
@@ -77,14 +77,14 @@ anything. With none blocked, the check makes no Graph calls at all.
 |---|---|---|---|
 | OneDrive and SharePoint file content | `read_onedrive_file`, `read_file` (raw or `format: "text"`) | `GET /api/onedrive/files/{id}`, `GET /api/sharepoint/files/{id}` | Graph `extractSensitivityLabels` before the download, then the label written inside the file once the bytes are in hand. Text extraction runs only on bytes this check has released |
 | A drive file attached to mail | `send_mail`, `create_draft` (`driveItemId` or `siteId`/`itemId`) | the same on the REST send and draft routes | As above |
-| SharePoint search hits | `search_sharepoint` | `GET /api/sharepoint/search` (which returns a content summary) | `extractSensitivityLabels` per returned hit |
+| SharePoint search hits | `search_sharepoint` | `GET /api/sharepoint/search` (which returns a content summary) | `extractSensitivityLabels` per returned hit. When it reports no label, the label inside the file too, read within the inspection bound ([below](#a-label-microsoft-hasnt-registered-yet)) |
 | Message body | `read_message` | `GET /api/mail/messages/{id}` | The message's `msip_labels` property |
 | Message previews | `list_messages`, `search_mail` | `GET /api/mail/search` | `msip_labels` per returned message; a blocked one is dropped from the results |
 | Replies and forwards | `reply_to_message`, `reply_all_to_message`, `forward_message` | | `msip_labels` on the source message, because the draft quotes it |
 | Attachment content | `get_attachments` with `attachmentId` (raw or `format: "text"`) | `GET /api/mail/messages/{id}/attachments?attachmentId=` | The parent message's `msip_labels`, then the label inside the attachment: Office and PDF metadata for a file, the `msip_labels` header for an attached email |
 | Event body | `get_event` | `GET /api/calendar/events/{id}` | The event's `msip_labels` property |
 | Event moves | `move_event` | | `msip_labels` on the source event. Graph has no native event move, so the tool copies the event and deletes the original, and the copy carries no label: a blocked or unreadable source is refused before anything is written |
-| Folder listings | `list_onedrive`, `list_folders` (with `includeFiles`) | `GET /api/onedrive/folders` | `extractSensitivityLabels` per listed file; a blocked file is dropped, name and all. Folders carry no file label and are listed. The REST SharePoint folder route lists folders only. |
+| Folder listings | `list_onedrive`, `list_folders` (with `includeFiles`) | `GET /api/onedrive/folders` | `extractSensitivityLabels` per listed file; a blocked file is dropped, name and all. Folders carry no file label and are listed. The REST SharePoint folder route lists folders only. When Microsoft reports no label, the file is listed without its bytes being read, so its name can appear while Microsoft hasn't registered its label ([below](#a-label-microsoft-hasnt-registered-yet)) |
 | Event lists | `list_events` | `GET /api/calendar/events` | `msip_labels` per listed event; a blocked one is dropped, subject and all |
 | Subjects echoed by writes | `move_message`, `update_message`, `update_event` | `POST /api/mail/messages/{id}/move`, `PATCH /api/mail/messages/{id}`, `PATCH /api/calendar/events/{id}` | `msip_labels` on the item after the write (a moved message at its new id). The write goes ahead; `subject` is left out of the response when the label is blocked or can't be read, and the withholding is audited |
 | Free/busy | `get_schedule` | | Not read: a free/busy block carries no event id and no label. While any label is blocked, or the policy can't be read, no subjects are returned and each schedule carries `subjectsWithheld` |
@@ -122,6 +122,38 @@ is listed after one chunk, and one that does is read in full and judged by the
 label inside it. A file that can't be addressed, can't be read, or would need
 more than the inspection bound (32 MiB, or `MAX_READ_FILE_BYTES` when that is
 lower) is dropped, whatever its name.
+
+### A label Microsoft hasn't registered yet
+
+`extractSensitivityLabels` can answer `200` with an empty list for a file that
+does carry a label. Seen on a test tenant: files labelled in Word, and files
+uploaded with the label already inside them, came back with no label for
+hours, while the label was under a day old. Microsoft says to allow up to 24
+hours for a new label to reach every service, and documents the same gap for
+files labelled before label support was turned on (see
+[Tenant prerequisites](#tenant-prerequisites)). How often an established label
+does this isn't known yet.
+
+So an empty answer is not taken alone where the result carries the file's
+text or stands as a lasting verdict:
+
+- **A file read** already judges the label inside the bytes it downloads.
+- **A search hit** carries a summary drawn from the file's text. When
+  Microsoft reports no label, the file's content is read for the verdict only,
+  as for a file Graph can't label: bytes that open no label-capable format
+  keep the hit after one chunk, any other file is judged by the label inside
+  it, and one that can't be read within the inspection bound, or whose label
+  can't be read (an encrypted file, say), is dropped, summary and all.
+- **The index's check** ([index batch](index-batch.md)) reads the file's
+  label from its bytes in the same way, unless the index hands back the token
+  from the read that last judged those bytes and neither the file nor the
+  blocked-label list has changed since.
+- **A folder listing** takes Microsoft's answer. It returns names, sizes and
+  dates, never text, and checking every Office file's bytes costs a download
+  per file: on a 200-file page of Office files, about 155 MB pulled and twice
+  the time, where the lookup alone pulls nothing. **A file's name can appear
+  in a listing while Microsoft hasn't registered its label.** Reading it is
+  still refused, by the label inside the file.
 
 The label inside a file is read from `docProps/custom.xml` or
 `docMetadata/LabelInfo.xml` for Word, Excel, PowerPoint and Visio (Open XML);
@@ -197,7 +229,9 @@ carry ids and paths, never content, the same as every other audit row.
 With a label blocked, each checked file is one extra Graph call
 (`extractSensitivityLabels`), and each checked message or event is one extra
 `GET`. Lists check only the items they are about to return, five at a time. A
-search with `maxResults` 25 makes up to 26 extra calls. A folder listing makes
+search with `maxResults` 25 makes up to 26 extra calls, and reads the content
+of each hit Microsoft reports no label for, two at a time, never more than the
+inspection bound each. A folder listing makes
 one call per Office or PDF file in the page (up to 200 for `list_onedrive`), and
 `list_events` one per event. A listed file Graph can't label also costs a
 content read, usually a single chunk. An attachment list reads each file
@@ -247,8 +281,11 @@ The label check is only as good as what Microsoft 365 reports.
   returns is unverified (see the next section). If the bytes are the encrypted
   package, the label inside can't be read and the file is refused; if they come
   back decrypted, the label inside them is read and judged like any other.
-- **New labels replicate** to SharePoint over about an hour. A file labelled
-  before that may not report its label yet, and the same in-file check applies.
+- **New labels replicate** to SharePoint over about an hour, and Microsoft
+  says to allow up to 24 hours for one to reach every service. A file labelled
+  before then may not report its label yet. Reads, search hits and the index's
+  checks read the label inside the file; a folder listing doesn't
+  ([above](#a-label-microsoft-hasnt-registered-yet)).
 
 The Graph permission is already granted: `extractSensitivityLabels` needs
 `Files.Read.All` or higher, and the server holds `Files.ReadWrite.All`.
@@ -324,6 +361,10 @@ you find here.
 
 ## What it does not cover
 
+- **File names in listings while Microsoft hasn't registered a label.** A
+  folder listing drops a file whose label Microsoft reports, and lists one it
+  reports no label for, by name, size and date, without reading its bytes
+  ([above](#a-label-microsoft-hasnt-registered-yet)).
 - **Containers in listings.** Folder names in `list_onedrive` and
   `list_folders`, calendar names in `list_calendars` and mail folder names are
   listed: they carry no file label. A link attachment (`referenceAttachment`) is

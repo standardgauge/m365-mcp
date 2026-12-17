@@ -18,9 +18,11 @@ const read = (p: string): string => readFileSync(join(root, p), 'utf8');
 const KEY_VAULT_SECRETS = ['azure-client-secret', 'mcp-session-hmac-key', 'mcp-data-encryption-key'];
 
 // Templates that deploy the Container App, discovered by content as in
-// containerPortInvariant.test.ts.
+// containerPortInvariant.test.ts. The sync copy (infra/sync-copy.bicep) is left
+// out: it is given no secrets and no storage at all, which
+// scripts/sync-identity-check.js holds.
 const appTemplates = readdirSync(join(root, 'infra'))
-  .filter((f) => f.endsWith('.bicep'))
+  .filter((f) => f.endsWith('.bicep') && f !== 'sync-copy.bicep')
   .map((f) => join('infra', f))
   .filter((p) => /Microsoft\.App\/containerApps@/.test(read(p)));
 

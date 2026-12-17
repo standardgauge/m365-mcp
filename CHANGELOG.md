@@ -43,6 +43,67 @@ forward on its image alone.
   once. It adds no tool and no route, and with the setting off nothing
   changes.
 
+- The two-person access test for `search_by_meaning`
+  ([docs/search-by-meaning-access-test.md](docs/search-by-meaning-access-test.md)).
+  On every change, two people with different access ask through the endpoint
+  against a fake Graph that enforces it; any trace of an item the asker can't
+  open in an answer, error, count, citation or log line fails the build, and
+  CI checks that the test fails against a server with the live read removed,
+  with the wrong person's sign-in, or with a refused item counted
+  (`npm run check:access-mutations`). `scripts/access-check.js` runs the same
+  cases against a real tenant before a firm relies on the tool; it passes only
+  on answers that came through the meaning index, with each hidden item shown
+  to be in the index, and refuses a plan whose cases don't hide an item from
+  one of the two people. It sends both people's agent keys only to an
+  `https://` URL, refusing any other before a request, and follows no
+  redirect. Nothing in the server changes.
+- `search_by_meaning`, off by default (`SEARCH_BY_MEANING_ENABLED`); with the
+  setting off the tool list and every behaviour are unchanged
+  ([docs/search-by-meaning.md](docs/search-by-meaning.md)). It finds the
+  caller's own mail and the SharePoint files they can open by meaning,
+  through a chosen backend (`SEARCH_BY_MEANING_BACKEND`: an outside index over
+  HTTPS with the app's managed identity, or a not-yet-built Work IQ slot),
+  blended with keyword search. The places to search are built from the
+  session, never from the caller. Every hit is read again live as the caller
+  in the same call before it is returned, with the deny-list, allow-list, key
+  narrowing and label gate applied; a refused hit is never mentioned or
+  counted, and each refusal has a reason code that decides whether the index
+  is told to forget the item. When the backend is down, over a limit, busy or
+  slow, the answer is the keyword answer with the reason. Each person may ask
+  30 questions in ten minutes and 300 a day, counted in a new
+  `meaningQuestionCounts` table.
+- Batch read and batch check for an outside retrieval index's sync, off by
+  default (`INDEX_SYNC_ENABLED`) and not yet called by anything
+  ([docs/index-batch.md](docs/index-batch.md)). The read returns up to 20
+  messages or site files as clean text cut into numbered chunks, the same way
+  every time, with mail's quoted replies, signatures and footers removed. The
+  check says `allowed`, `removed` or `try_again` for each and returns no
+  content. Both apply the service switches, the site allow-list, the deny-list
+  and blocked labels before reading anything, and a label that can't be read
+  is `try_again`, never allowed. A batch read is bounded in what it holds: an
+  oversized item comes back with no chunks and `tooLarge`, and a batch past
+  2,000,000 characters of chunks answers the rest `try_again` (`batch_full`).
+  Neither is a tool or a route. Audit rows gain the source `sync`.
+
+- A sync-only copy, off by default ([docs/sync-copy.md](docs/sync-copy.md)).
+  `MCP_RUN_MODE=sync` runs the image with `GET /health` as its only route: no
+  MCP endpoint, tools, REST routes, console or sign-in, and no application
+  keys needed. An unknown `MCP_RUN_MODE` stops the container at startup. The
+  templates' new `syncCopy` parameter deploys it as a second Container App
+  with no ingress, no secrets and a managed identity of its own, and the
+  optional `SYNC_COPY_APP_NAME` deploy variable rolls it forward with each
+  deploy. A new CI check, `scripts/sync-identity-check.js`, fails if the
+  answering app is given that identity or any Graph application permission,
+  including by renaming one of the answering app's own identities to it or
+  through a nested module. It reads every template under `infra/` and fails
+  on any module, nested deployment, import or Bicep extension whose source it
+  cannot read. It also checks the templates as Bicep evaluates them: two new
+  snapshots under `infra/snapshots/` with `syncCopy` on must equal the
+  defaults plus the sync app and its identity, and that identity's id must
+  appear in no other resource.
+  With the option off, routes, tools and template output are unchanged. The
+  Functions worker's entry point is now `dist/startup/main.js`, which loads
+  the same function files the old glob did.
 - Automatic settings backup with point-in-time restore
   ([docs/settings-backup.md](docs/settings-backup.md)). After every settings
   change, at startup and hourly, the server writes a full JSON snapshot of the
@@ -88,6 +149,23 @@ forward on its image alone.
   first. [docs/zone-redundancy.md](docs/zone-redundancy.md) covers the option
   and the move, which keeps the storage account and keys so nobody signs in
   again, and its way back.
+- A `companionSubnets` parameter on `infra/main.bicep` and
+  `infra/container-app.bicep`, default off, for a companion service run beside
+  this server in its virtual network. On, with `zoneRedundant`, it adds three
+  subnets (one for the companion's own Container Apps environment, one
+  delegated to PostgreSQL flexible server, one for private endpoints) and a
+  security group on the first. The companion's environment subnet is delegated
+  to a workload profiles environment, whose platform dependencies fit the
+  rules: in, HTTPS from this server's subnet only; out, the database and
+  private endpoint subnets and the Azure platform services a container needs,
+  Entra included, with no other internet and no route back to this server. The
+  security group and the subnet ids come from a new module,
+  `infra/companion-subnets.bicep`, deployed only with the option on; the ids
+  are its deployment's outputs. Off deploys and outputs exactly what the
+  templates did before ([docs/zone-redundancy.md](docs/zone-redundancy.md#subnets-for-a-companion-service)).
+- `infra/snapshots/`: the templates evaluated offline by `bicep snapshot` for
+  each set of options, checked by a new CI job, Template Snapshots, so a
+  change in what a template deploys shows in the diff.
 - `scripts/work-iq-probe.js`, run by hand and never by the server: it calls
   Microsoft Work IQ's `retrieve` for mail, tries each result field as a Graph
   message id through `read_message` with a read-only agent key of the same
@@ -176,6 +254,20 @@ forward on its image alone.
 
 ### Security
 
+- Search hits and the index's checks no longer take an empty answer from
+  Microsoft's label lookup on its own. `extractSensitivityLabels` can answer
+  with no label for hours after a file is labelled, so with a label blocked a
+  file whose own bytes carried it could come back from `search_sharepoint` and
+  `GET /api/sharepoint/search`, summary included, and be confirmed by the
+  index's check. A hit Microsoft reports no label for is now judged by the
+  label inside the file, read up to the inspection bound, and dropped when that
+  can't be read. The index's check does the same unless the index passes back
+  the `labelCheck` token from the read that last judged the file, and the file
+  and the blocked-label list are unchanged since. Folder listings still take
+  the lookup's answer: a file's name can appear in one while Microsoft hasn't
+  registered its label
+  ([sensitivity labels](docs/sensitivity-labels.md#a-label-microsoft-hasnt-registered-yet)).
+  With no label blocked nothing changes.
 - Lost settings no longer lift every restriction. A settings table that is
   deleted, emptied or recreated read exactly like a new install: empty deny
   lists, no read-only services, outbound policy `allow`, draft mode not

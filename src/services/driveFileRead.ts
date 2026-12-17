@@ -59,30 +59,44 @@ export interface DriveFileMetadata {
  * Download the content at `contentPath` (a Graph `.../items/{id}/content` path), refusing
  * with FileTooLargeError when `metadata.size` or the streamed byte count exceeds the cap.
  * The caller has already fetched `metadata` and run the deny-list and is-a-file checks.
+ *
+ * `signal` cancels the download: the request is sent with it, and an abort while the body
+ * is streaming destroys the stream, so nothing more is pulled or held.
  */
 export async function readDriveFileContent(
   graph: GraphLike,
   contentPath: string,
   metadata: DriveFileMetadata,
   limit: number = maxReadFileBytes(),
+  signal?: AbortSignal,
 ): Promise<Buffer> {
   const name = metadata.name ?? '';
   if (typeof metadata.size === 'number' && metadata.size > limit) {
     throw new FileTooLargeError(name, metadata.size, limit);
   }
+  signal?.throwIfAborted();
 
+  const request = graph.api(contentPath);
   // Throwing out of for-await calls the iterator's return(), which destroys the stream.
-  const stream = (await graph.api(contentPath).getStream()) as AsyncIterable<unknown>;
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of stream) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-    total += buf.length;
-    // The metadata size can be stale or absent; don't trust it to bound the download.
-    if (total > limit) {
-      throw new FileTooLargeError(name, undefined, limit);
+  const stream = (await (signal ? request.option('signal', signal) : request).getStream()) as AsyncIterable<unknown> & { destroy?: (err?: Error) => void };
+  const onAbort = (): void => stream.destroy?.(signal?.reason instanceof Error ? signal.reason : new Error('aborted'));
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    signal?.throwIfAborted();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of stream) {
+      signal?.throwIfAborted();
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+      total += buf.length;
+      // The metadata size can be stale or absent; don't trust it to bound the download.
+      if (total > limit) {
+        throw new FileTooLargeError(name, undefined, limit);
+      }
+      chunks.push(buf);
     }
-    chunks.push(buf);
+    return Buffer.concat(chunks);
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
-  return Buffer.concat(chunks);
 }

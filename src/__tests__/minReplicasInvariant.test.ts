@@ -14,9 +14,11 @@ import { join } from 'path';
 const root = join(__dirname, '..', '..');
 const read = (p: string): string => readFileSync(join(root, p), 'utf8');
 
-// Discovered by content, as in containerPortInvariant.test.ts.
+// Discovered by content, as in containerPortInvariant.test.ts. The sync copy
+// (infra/sync-copy.bicep) is left out: it runs exactly one replica whatever
+// minReplicas says, which the test at the end holds.
 const bicep = readdirSync(join(root, 'infra'))
-  .filter((f) => f.endsWith('.bicep'))
+  .filter((f) => f.endsWith('.bicep') && f !== 'sync-copy.bicep')
   .map((f) => join('infra', f))
   .filter((f) => /^\s*scale:\s*\{/m.test(read(f)));
 
@@ -69,5 +71,11 @@ describe('minReplicas invariant', () => {
       .join('\n');
     expect(commands).not.toMatch(/--min-replicas|--max-replicas|--scale-rule|--yaml\b/);
     expect(commands).not.toMatch(/\bscale\b/i);
+  });
+
+  it('the sync copy runs exactly one replica', () => {
+    const src = read(join('infra', 'sync-copy.bicep'));
+    expect([...src.matchAll(/^\s*minReplicas:\s*(\S+)/gm)].map((m) => m[1])).toEqual(['1']);
+    expect([...src.matchAll(/^\s*maxReplicas:\s*(\S+)/gm)].map((m) => m[1])).toEqual(['1']);
   });
 });

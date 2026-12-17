@@ -102,7 +102,7 @@ async function searchSharepointHandler(
   const candidates = (await filterDeniedSearchHits(tenantId, userId, pathResolved)).slice(0, maxResults);
   // A hit carries a content summary: drop hits whose sensitivity label is blocked or unreadable.
   const allowed = await new LabelGate({ tenantId, session: auth.session, subject: userId, operation: 'sharepoint.get', source: 'http' })
-    .filterDriveItems(graph, candidates, (it) => searchHitItemPath(hits, it.id));
+    .filterDriveItems(graph, candidates, (it) => searchHitItemPath(hits, it.id), 'search');
 
   return { status: 200, jsonBody: { results: allowed, count: allowed.length } };
 }

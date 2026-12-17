@@ -22,6 +22,10 @@ An agent connected through this server can never:
 1. **Reach anything its user can't.** Every Microsoft Graph call uses the
    signed-in user's own delegated token. The app registration has no
    application permissions and there is no service account.
+   A deployment can run a second, sync-only copy with a managed identity of
+   its own ([sync-only copy](sync-copy.md)). No agent can reach it: it has no
+   tool, route or address, and CI fails if the app agents use is given that
+   identity or any application permission.
 2. **Hold more than the person it works for.** An agent key resolves to its
    owner's session and can only narrow it, to fewer services, more of them
    read-only, fewer SharePoint sites, or extra deny entries. An administrator can

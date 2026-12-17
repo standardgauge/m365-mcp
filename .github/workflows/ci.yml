@@ -36,6 +36,12 @@ jobs:
       - name: ESLint
         run: npx eslint . --max-warnings 0
 
+      # The sync copy's managed identity (infra/sync-copy.bicep) must never be
+      # attached to the answering app, and no template may grant the answering
+      # app a Graph application permission (docs/sync-copy.md).
+      - name: Sync identity stays off the answering app
+        run: node scripts/sync-identity-check.js
+
   dependency-audit:
     name: Dependency Audit
     runs-on: ubuntu-latest
@@ -88,6 +94,31 @@ jobs:
       - name: No deployment-specific identifiers in the tree
         run: bash scripts/identifier-scan.sh
 
+  # Evaluates the Bicep templates offline for each set of options under
+  # infra/snapshots/ and fails when what one would deploy no longer matches its
+  # committed snapshot (infra/snapshots/README.md). The Test job's Jest suite
+  # reads the same snapshots. The Bicep release is pinned by version and
+  # checksum, because a different release can evaluate differently.
+  template-snapshots:
+    name: Template Snapshots
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    env:
+      BICEP_VERSION: v0.48.1
+      BICEP_SHA256: b09ec25a9d376c1f8e33ede6ed22b587f915ad68488d5db77a6f9541748c7f6e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Bicep
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/bicep" \
+            "https://github.com/Azure/bicep/releases/download/${BICEP_VERSION}/bicep-linux-x64"
+          echo "${BICEP_SHA256}  $RUNNER_TEMP/bicep" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bicep"
+
+      - name: Templates deploy what their snapshots say
+        run: BICEP="$RUNNER_TEMP/bicep" bash scripts/bicep-snapshots.sh validate
+
   # A deployment that pins a release pins a tag and reads its CHANGELOG.md
   # section. The script holds the changelog's structure and package.json's
   # version together on every change, so cutting a release never starts with
@@ -106,8 +137,9 @@ jobs:
   # Contributions arrive under the repository's own licence with a Developer
   # Certificate of Origin sign-off on every commit (CONTRIBUTING.md). The script
   # walks base..head and fails on a commit with no Signed-off-by trailer, or one
-  # whose trailer names someone other than the author. Merge commits are skipped.
-  # It refuses a shallow range outright (exit 2), hence the full fetch.
+  # whose trailer names someone other than the author. Merge commits are checked
+  # like any other (`git merge --signoff` signs one), and only a real trailer
+  # counts. It refuses a shallow range outright (exit 2), hence the full fetch.
   dco:
     name: DCO Sign-off
     runs-on: ubuntu-latest
@@ -117,6 +149,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0  # the check walks base..head and exits 2 on a shallow cut
+
+      - name: The check catches what it should
+        run: bash scripts/test-dco-check.sh
 
       - name: Every commit is signed off by its author
         env:
@@ -185,6 +220,12 @@ jobs:
 
       - name: Run tests (exercises dist/install packaging path)
         run: npm test
+
+      # The two-person access test for search_by_meaning has to fail against
+      # a server with the live read removed, with the wrong person's sign-in,
+      # and with a refused item counted (docs/search-by-meaning-access-test.md).
+      - name: Access test catches what it should
+        run: npm run check:access-mutations
 
       - name: Verify dist/install packaging
         run: |
@@ -323,6 +364,53 @@ jobs:
           done
           echo "::error::/health did not answer within 120s"
           exit 1
+
+      # The same image as the sync copy (MCP_RUN_MODE=sync, docs/sync-copy.md):
+      # it starts with no application keys, answers /health, and serves no
+      # other route. Each path below answers in the answering container above;
+      # here every one must be a 404 from the host, not a refusal from a route
+      # that exists. The exception is /, which the Functions host answers
+      # itself: with its landing page off it sends an empty 204 and runs no
+      # function, so that is what is required there. An unknown mode must stop
+      # the container before the host.
+      - name: Sync copy serves /health and nothing else
+        run: |
+          set -euo pipefail
+          SYNC=m365-mcp-sync
+          # The two settings infra/sync-copy.bicep gives the sync app, and no keys.
+          docker run -d --name "$SYNC" -p 8081:8080 -e MCP_RUN_MODE=sync -e AzureWebJobsDisableHomepage=true "$IMAGE"
+          trap 'docker logs "$SYNC" 2>&1 | tail -n 50; docker rm -f "$SYNC" >/dev/null' EXIT
+          for i in $(seq 1 60); do
+            if body=$(curl -fsS --max-time 5 http://localhost:8081/health 2>/dev/null); then break; fi
+            [ "$(docker inspect -f '{{.State.Running}}' "$SYNC")" = "true" ] \
+              || { echo "::error::sync copy exited before /health answered"; exit 1; }
+            sleep 2
+          done
+          echo "$body" | jq -e --arg sha "$GITHUB_SHA" '.status == "ok" and .sha == $sha' > /dev/null \
+            || { echo "::error::sync copy /health did not answer ok for $GITHUB_SHA"; exit 1; }
+          fail=0
+          for spec in "POST /api/mcp" "GET /api/auth/login" "GET /api/auth/me" "GET /api/manage/settings-integrity" \
+                      "GET /" "GET /index.html" "GET /install" "GET /install.sh" "GET /api/extension-version" \
+                      "GET /api/mail/search" "GET /api/sharepoint/sites"; do
+            method=${spec%% *}; path=${spec#* }
+            want=$(curl -s -o /dev/null -w '%{http_code}' -X "$method" --max-time 10 "http://localhost:8080${path}")
+            got=$(curl -s -o /tmp/sync-body -w '%{http_code}' -X "$method" --max-time 10 "http://localhost:8081${path}")
+            size=$(wc -c < /tmp/sync-body)
+            echo "${spec}: answering ${want}, sync ${got} (${size} bytes)"
+            [ "$want" != "404" ] || { echo "::error::${spec} is 404 on the answering container too, so it proves nothing here"; fail=1; }
+            if [ "$path" = "/" ]; then
+              [ "$got" = "204" ] && [ "$size" -eq 0 ] || { echo "::error::/ answered ${got} with ${size} bytes on the sync copy; expected the host's empty 204"; fail=1; }
+            else
+              [ "$got" = "404" ] || { echo "::error::${spec} answered ${got} on the sync copy"; fail=1; }
+            fi
+          done
+          [ "$fail" -eq 0 ]
+          set +e
+          out=$(timeout 120 docker run --rm -e MCP_RUN_MODE=Sync "$IMAGE" 2>&1)
+          code=$?
+          set -e
+          [ "$code" -ne 0 ] && [ "$code" -ne 124 ] && echo "$out" | grep -q "FATAL: MCP_RUN_MODE is 'Sync'" \
+            || { echo "::error::an unknown MCP_RUN_MODE did not stop the container (exit $code)"; echo "$out" | tail -n 20; exit 1; }
 
       # format: "text" parses untrusted files in a child process run under the
       # Node permission model, reading pdf.js from the image's own

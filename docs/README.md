@@ -9,6 +9,10 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   check and a record entry per item
 - [Threat model](threat-model.md) — assets, trust boundaries, threats with
   current mitigations and gaps, and penetration test scope
+- [Threat review: index grants](index-grants-threat-review.md) — review of a
+  proposal to run a second, non-answering copy of this server that fills a
+  retrieval index from opted-in mail and chosen shared sites while their owners
+  are away; not a pass, with the changes it needs
 - [Entra setup](entra-setup.md) — the app registration, redirect URIs, client
   secret, and the delegated permissions to consent, in order
 - [Operations runbook](operations-runbook.md) — day-two operations: rotating
@@ -46,6 +50,21 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   feed of changes in one mail folder or drive for the server's own index
   sync: opaque cursors bound to grant and source, a policy revision, and
   every rule applied before an id leaves
+- [Index batch read and check](index-batch.md) — off by default: the internal
+  functions an outside index's sync uses to read mail and site files as clean,
+  numbered chunks and to check that what it holds is still allowed; no tool,
+  no route
+- [Search by meaning](search-by-meaning.md) — off by default: the
+  `search_by_meaning` tool, its backends, the partition list built from the
+  session, the live read of every hit, the refusal codes and the keyword
+  fallback
+- [Search by meaning: the access test](search-by-meaning-access-test.md) —
+  two people with different access, on every change against a fake Graph and
+  before go-live against a real site; what counts as a leak, and the mutants
+  CI proves it catches
+- [Sync-only copy](sync-copy.md) — running the image a second time with no
+  tools, routes, address or sign-in, as a separate app with its own managed
+  identity that the answering app never carries, and the checks that hold it
 - [Supply chain](supply-chain.md) — the SBOM and signed provenance on each
   release, the provenance on each deployed image, and how to verify both
 - [Installer release gates](installer-release-gates.md) — the three checks the

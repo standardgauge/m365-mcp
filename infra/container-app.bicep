@@ -49,6 +49,21 @@ param vnetAddressPrefix string = '10.40.0.0/16'
 @description('Infrastructure subnet for the environment, inside vnetAddressPrefix. A Consumption-only environment needs a /23 or larger.')
 param infrastructureSubnetPrefix string = '10.40.0.0/23'
 
+@description('Add three subnets for a companion service run beside this server in the same virtual network: one for its own Container Apps environment, one delegated to Azure Database for PostgreSQL flexible server and one for private endpoints, with security rules on the first. Off by default. Needs zoneRedundant, because the virtual network exists only then. The companion service\'s own templates take the subnet ids the <appName>-companion-subnets deployment outputs (docs/zone-redundancy.md, Subnets for a companion service).')
+param companionSubnets bool = false
+
+@description('The companion service\'s Container Apps environment subnet, inside vnetAddressPrefix. Used only when companionSubnets is true. Delegated to Microsoft.App/environments for a workload profiles environment, which needs a /27 or larger.')
+param companionEnvironmentSubnetPrefix string = '10.40.4.0/23'
+
+@description('The companion service\'s database subnet, delegated to PostgreSQL flexible server, inside vnetAddressPrefix. Used only when companionSubnets is true.')
+param companionDatabaseSubnetPrefix string = '10.40.2.0/24'
+
+@description('The companion service\'s private endpoint subnet, inside vnetAddressPrefix. Used only when companionSubnets is true.')
+param companionPrivateEndpointSubnetPrefix string = '10.40.3.0/24'
+
+@description('Also deploy the sync-only copy: the same image as a second Container App with MCP_RUN_MODE=sync, no address, no secrets and its own managed identity, which this app never gets (docs/sync-copy.md). Off by default; with it off nothing here changes.')
+param syncCopy bool = false
+
 // ── Secrets (passed in at deploy time — never hard-code) ──────────────────────
 @secure()
 param azureClientId string
@@ -83,6 +98,15 @@ var effectiveMinReplicas = zoneRedundant ? max(minReplicas, 2) : minReplicas
 
 var vnetName = '${appName}-vnet'
 var infrastructureSubnetName = 'container-apps'
+
+// The companion subnets live in the virtual network, which exists only with
+// zoneRedundant. Asking for them without it fails the deployment rather than
+// quietly building nothing.
+var companionSubnetsActive = companionSubnets ? (zoneRedundant ? true : fail('companionSubnets needs zoneRedundant=true: the subnets go in the virtual network that option creates')) : false
+var companionEnvironmentSubnetName = 'companion-apps'
+var companionDatabaseSubnetName = 'companion-database'
+var companionPrivateEndpointSubnetName = 'companion-private-endpoints'
+var companionNsgName = '${appName}-companion-nsg'
 
 // Startup, readiness and liveness probes against GET /health on the container
 // port. Kept in probes.json rather than inline because the deploy workflow
@@ -231,15 +255,80 @@ resource applicationInsights 'Microsoft.Insights/components@2020-02-02' = {
   }
 }
 
+// ── Companion service subnets (companionSubnets option only) ─────────────────
+// The security group and the subnet ids are in companion-subnets.bicep, a
+// module deployed only with the option on, so with it off this template's
+// resources and outputs are what they were before the option existed. The ids
+// are that deployment's outputs: az deployment group show -n
+// <appName>-companion-subnets (docs/zone-redundancy.md).
+module companionNetwork 'companion-subnets.bicep' = if (companionSubnetsActive) {
+  name: '${appName}-companion-subnets'
+  params: {
+    location: location
+    nsgName: companionNsgName
+    vnetName: vnetName
+    serverSubnetPrefix: infrastructureSubnetPrefix
+    environmentSubnetName: companionEnvironmentSubnetName
+    environmentSubnetPrefix: companionEnvironmentSubnetPrefix
+    databaseSubnetName: companionDatabaseSubnetName
+    databaseSubnetPrefix: companionDatabaseSubnetPrefix
+    privateEndpointSubnetName: companionPrivateEndpointSubnetName
+    privateEndpointSubnetPrefix: companionPrivateEndpointSubnetPrefix
+  }
+}
+
+// Empty unless companionSubnets is on, so the network's subnet list is what it
+// was before the option existed.
+var companionSubnetList = companionSubnetsActive ? [
+  {
+    // Delegated: the companion runs a workload profiles environment, whose
+    // outbound dependencies fit the rules in companion-subnets.bicep.
+    name: companionEnvironmentSubnetName
+    properties: {
+      addressPrefix: companionEnvironmentSubnetPrefix
+      networkSecurityGroup: {
+        id: resourceId('Microsoft.Network/networkSecurityGroups', companionNsgName)
+      }
+      delegations: [
+        {
+          name: 'container-apps-environments'
+          properties: {
+            serviceName: 'Microsoft.App/environments'
+          }
+        }
+      ]
+    }
+  }
+  {
+    name: companionDatabaseSubnetName
+    properties: {
+      addressPrefix: companionDatabaseSubnetPrefix
+      delegations: [
+        {
+          name: 'postgresql-flexible-server'
+          properties: {
+            serviceName: 'Microsoft.DBforPostgreSQL/flexibleServers'
+          }
+        }
+      ]
+    }
+  }
+  {
+    name: companionPrivateEndpointSubnetName
+    properties: {
+      addressPrefix: companionPrivateEndpointSubnetPrefix
+    }
+  }
+] : []
+
 // ── Virtual network (zone-redundant option only) ──────────────────────────────
 // Created only when zoneRedundant is true: Azure allows a zone-redundant
 // environment only inside a virtual network. The environment takes one /23
-// (Consumption-only environments need that much). Nothing else is placed in
-// the address space; the next /24 is left for a private database subnet a
-// companion service may add (docs/zone-redundancy.md, Network layout). Declare
-// any such subnet here, not beside the template: a re-run of this template
-// sends the network's whole subnet list and would try to remove one it does
-// not know about.
+// (Consumption-only environments need that much). With companionSubnets the
+// network also carries a companion service's three subnets, declared above
+// (docs/zone-redundancy.md, Network layout). Declare any subnet here, not
+// beside the template: a re-run of this template sends the network's whole
+// subnet list and would try to remove one it does not know about.
 resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = if (zoneRedundant) {
   name: vnetName
   location: location
@@ -249,7 +338,7 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = if (zoneRedundant
         vnetAddressPrefix
       ]
     }
-    subnets: [
+    subnets: concat([
       {
         // Not delegated: a Consumption-only environment takes an undelegated
         // subnet. Workload profiles environments are the ones that delegate.
@@ -258,8 +347,11 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = if (zoneRedundant
           addressPrefix: infrastructureSubnetPrefix
         }
       }
-    ]
+    ], companionSubnetList)
   }
+  dependsOn: [
+    companionNetwork
+  ]
 }
 
 // ── Container Apps Environment (Consumption) ───────────────────────────────────
@@ -422,6 +514,25 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
         ]
       }
     }
+  }
+}
+
+// ── Sync-only copy (syncCopy option, infra/sync-copy.bicep) ─────────────────
+// Its identity is declared inside the module and never passed back here: the
+// answering app above must not carry it (scripts/sync-identity-check.js).
+module syncCopyApp 'sync-copy.bicep' = if (syncCopy) {
+  name: '${appName}-sync-copy'
+  dependsOn: [
+    acrPullRoleAssignment
+  ]
+  params: {
+    location: location
+    appName: appName
+    answeringAppName: containerAppName
+    environmentId: cae.id
+    registryServer: acr.properties.loginServer
+    acrPullIdentityId: acrPullIdentity.id
+    imageTag: imageTag
   }
 }
 

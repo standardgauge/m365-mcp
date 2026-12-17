@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Microsoft 365 SharePoint + Exchange MCP server via Azure Functions with React admin UI",
   "license": "AGPL-3.0-only",
-  "main": "dist/functions/**/*.js",
+  "main": "dist/startup/main.js",
   "scripts": {
     "prebuild": "npm run clean",
     "build": "tsc -p tsconfig.json",
@@ -17,7 +17,8 @@
     "test": "jest",
     "test:watch": "jest --watch",
     "test:admin": "vitest run --config vitest.config.ts",
-    "check:two-replica": "node dev/two-replica-check.js"
+    "check:two-replica": "node dev/two-replica-check.js",
+    "check:access-mutations": "node dev/access-test-mutations.js"
   },
   "dependencies": {
     "@azure/data-tables": "^13.2.0",
