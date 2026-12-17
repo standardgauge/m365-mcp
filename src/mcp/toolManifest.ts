@@ -14,6 +14,7 @@
  */
 
 import { ATTENDEE_ITEM_SCHEMA, ATTENDEES_DESCRIPTION } from '../services/calendarAttendees.js';
+import { searchByMeaningEnabled } from '../services/meaningSettings.js';
 
 export interface McpToolParameter {
   name: string;
@@ -1665,8 +1666,30 @@ export const TOOLS: McpTool[] = [
   },
 ];
 
+/**
+ * search_by_meaning, listed only while SEARCH_BY_MEANING_ENABLED is true, so
+ * with the setting off the manifest is what it was before the tool existed.
+ * Kept in sync with the live tools/list schema in mcpEndpoint.ts.
+ */
+export const SEARCH_BY_MEANING_TOOL: McpTool = {
+  name: 'search_by_meaning',
+  description:
+    'Find your own mail and the shared SharePoint files you can open by what they mean. Every result is read again ' +
+    'as you before it is returned. Falls back to a keyword answer, with the reason, when meaning search is unavailable.',
+  parameters: [
+    { name: 'question', type: 'string', description: 'The question, in plain language. At most 1500 characters.', required: true },
+    { name: 'since', type: 'string', description: 'ISO-8601 date or date-time; only items dated on or after it.', required: false },
+    { name: 'until', type: 'string', description: 'ISO-8601 date or date-time; only items dated on or before it.', required: false },
+    { name: 'includeMail', type: 'boolean', description: 'Search your own mail too. Default true.', required: false },
+    { name: 'siteIds', type: 'array', items: 'string', maxItems: 50, description: 'Search only these SharePoint sites.', required: false },
+  ],
+  endpoint: '/api/mcp',
+  method: 'POST',
+};
+
 /** Returns the full MCP-compatible manifest object. */
 export function getManifest(): object {
+  const tools = searchByMeaningEnabled() ? [...TOOLS, SEARCH_BY_MEANING_TOOL] : TOOLS;
   return {
     schema_version: '1.0',
     name: process.env.MCP_INSTANCE_NAME ?? 'm365-mcp',
@@ -1681,7 +1704,7 @@ export function getManifest(): object {
       login_url: '/api/auth/login',
       callback_url: '/api/auth/callback',
     },
-    tools: TOOLS.map((tool) => ({
+    tools: tools.map((tool) => ({
       name: tool.name,
       description: tool.description,
       inputSchema: {

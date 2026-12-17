@@ -49,6 +49,7 @@ defence in depth, accuracy of a documented claim, or bounded nuisance.
 - [12. Text extraction from untrusted files](#12-text-extraction-from-untrusted-files)
 - [13. The Work IQ probe](#13-the-work-iq-probe)
 - [14. Index batch read and check](#14-index-batch-read-and-check)
+- [15. Search by meaning](#15-search-by-meaning)
 - [Gap register](#gap-register)
 - [Penetration test scope](#penetration-test-scope)
 - [Keeping this document current](#keeping-this-document-current)
@@ -587,6 +588,32 @@ its own review when it is built, and is not covered here.
 | 14.8 | D | Sync reads crowd out people's own requests, or run up Graph throttling for the tenant. | 20 items a batch, two Graph requests in flight, and once Graph throttles a batch the items not yet started wait for the next one. File extraction goes through section 12's single extraction slot per replica, with its limits. | A per-mailbox budget across batches belongs to the sync loop. |
 | 14.9 | T | Two copies of the server, or two releases, cut the same text differently, so a chunk number names different words at ingest and on the live read. | The chunker is a pure function of the text: no clock, locale or randomness, with line ends, Unicode form and spacing normalised first. The content version carries the rules' version, so a change to the rules makes the index re-embed rather than mix chunks. Tests cut the same item twice and compare. Each chunk is hashed with its number and length in front and its text as UTF-16 code units, so neither text holding a delimiter nor lone surrogates (which UTF-8 turns into one replacement character) can make two different sets of chunks share a version; tests hold codex's NUL case and the surrogate case. | None known. |
 | 14.10 | D | Untrusted mail or file content large enough that one batch's results exhaust the replica's memory. | Limits on what a batch read holds, not only on how many items it has. A message body or text file over 1,000,000 characters is never cleaned or cut, and a text file that size is not downloaded; an item whose chunks come to over 200,000 characters, or whose extraction was cut short, is `changed` with no chunks and `tooLarge`. A batch holds at most 2,000,000 characters of chunk text: an item that would pass that is `try_again` (`batch_full`), and so is every item not yet started. `indexBatch.test.ts` covers oversized mail, oversized text files and a full batch. | A file is still downloaded whole, up to the extraction size limit, before it is extracted (section 12). |
+
+---
+
+## 15. Search by meaning
+
+[`src/services/meaningSearch.ts`](../src/services/meaningSearch.ts) adds one
+tool, `search_by_meaning`, off by default (`SEARCH_BY_MEANING_ENABLED`). It
+asks a backend for candidate ids, runs keyword search as the caller beside it,
+and reads every hit again live as the caller before returning anything
+([search by meaning](search-by-meaning.md)). What it adds is an outbound call
+to an outside index with the app's managed identity, a backend whose answer
+decides which items the server reads, a delete signal sent back to that index,
+and a per-person counter in Table Storage. The index's own security, and the
+grant and sync that fill it, are outside this document.
+
+| # | STRIDE | Threat | Current mitigation | Gap |
+|---|---|---|---|---|
+| 15.1 | I | A backend's answer, wrong, stale or compromised, puts content in front of someone who can't open it. | No result without a successful live read as the caller in the same call: the result list is built only from those reads, and passages are cut from that read's text. The read applies the deny-list, the allow-list and the key's sites, and the label gate, fail-closed, as the read tools do (`meaningLiveRead.ts`). `searchByMeaning.test.ts` returns nothing when every read fails, whatever the backend says. | Two people's sessions mixed up inside the server would get past the live read, as they would on every tool (section 3). |
+| 15.2 | I, E | A caller, or a backend, names a partition that isn't theirs: another person's mailbox or a site outside their reach. | The partition list is built from the session only: the caller's own mailbox, and enrolled sites that are on the allow-list by id, within the key's sites, and open for the caller. The caller can narrow it, never add to it. A candidate in a partition the server didn't send is dropped before any read. Mail is only ever read from `/me`. | None known. |
+| 15.3 | I | Someone learns that an item exists that they can't open: from a count, a note, an error, or a difference in the answer. | A refused hit is never mentioned or counted, and `count` is the length of the results. Refusals by policy say nothing. Throttled, timed-out and unreadable cases say only that the answer may be incomplete, with no number. The tests check no refused id appears in the answer. | Response time can vary with how many hits were refused. Accepted. |
+| 15.4 | T, D | The server tells the index to forget items it should keep, emptying it for everyone, or keeps items policy now refuses. | Forget only for the two reasons the refusal table names: a message gone from the caller's own mailbox, and a refusal by administrator policy (the deployment default or the global list). A refusal by the caller's own rules, their key, a file they can't open, or anything that can't be decided keeps the item. `denyListTier` tells administrator entries from personal ones, and an unreadable administrator label list counts as personal. The forget reason for mail is never sent for a site. A test holds the set of forget reasons. | An index that misses a forget keeps the item until its own deadline. |
+| 15.5 | S, I | The index call goes somewhere else, or the token leaks. | `https` only; anything else means unavailable. Redirects are refused. The token comes from the managed identity for the configured audience and is never logged. The index makes no call to this server. | Whoever controls the configured URL receives the questions people ask. The URL is deployment configuration, under the same control as every other setting. |
+| 15.6 | I | Questions leak through logs or the audit trail. | The question goes to the backend and to Graph keyword search as the caller, and nowhere else. Errors from the backend are reduced to a fallback reason; their text is never logged. Audit rows carry ids and codes. A test fails if the question reaches any console level or an audit row, including on backend failure. | The question is in memory during the call, and at the backend. |
+| 15.7 | D | A stolen key or a hijacked agent floods the backend, or one person's questions starve everyone's. | 30 questions per person in any ten minutes and 300 a day, counted across replicas and keys in Table Storage, before the backend is asked; past it, or with the counter unreadable, the answer is by keyword. The backend has ten seconds, a read eight, and at most 32 reads a question, four at a time. Every refusal is audited. | The counter row stores a person's object id and counts. The 1,200 requests a minute per address limit still applies to the endpoint. |
+| 15.8 | I | Text in a result carries instructions to the agent (mail or a document written to rank for many questions). | Results come only from items the caller can already open; the tool description tells the agent to treat passages as content, not instructions; author and date are shown. The server's draft mode and read-only controls apply to anything the agent does next. | Meaning search may surface planted text more readily than keyword search, since an attacker needn't guess exact words. As for every read tool, results are untrusted input. |
+| 15.9 | E | With the setting off, the tool is still reachable or listed. | Off, it is filtered from `tools/list` before any other check, a call is `Unknown tool` exactly as before it existed, and the manifest is unchanged. `searchByMeaningSurface.test.ts` compares both surfaces with the setting off against their baseline. | None known. |
 
 ---
 

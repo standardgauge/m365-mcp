@@ -46,6 +46,10 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   functions an outside index's sync uses to read mail and site files as clean,
   numbered chunks and to check that what it holds is still allowed; no tool,
   no route
+- [Search by meaning](search-by-meaning.md) — off by default: the
+  `search_by_meaning` tool, its backends, the partition list built from the
+  session, the live read of every hit, the refusal codes and the keyword
+  fallback
 - [Supply chain](supply-chain.md) — the SBOM and signed provenance on each
   release, the provenance on each deployed image, and how to verify both
 - [Installer release gates](installer-release-gates.md) — the three checks the
