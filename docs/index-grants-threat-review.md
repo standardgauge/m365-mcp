@@ -1,6 +1,10 @@
 # Threat review: index grants
 
-Status: review of a proposal. Nothing here is built. December 2026.
+Status: review of a proposal. December 2026. Nothing here is built except the
+sync copy's empty shell: its mode, its app and its own identity, with the build
+check that keeps that identity off the answering copy ([sync-only
+copy](sync-copy.md), threat model section 16). The shell holds no session, key
+or grant and reads nothing.
 
 **Result: not a pass.** The current design is much smaller than the one this
 review first looked at. This server now makes every call: nothing outside it
@@ -399,7 +403,9 @@ window for anything the tripwire can't see.
 
 1. **Separate from the runtime identity,** and attached only to the sync copy.
    A build check fails if the answering copy's deployment has the identity, or
-   any app role assignment on Microsoft Graph.
+   any app role assignment on Microsoft Graph. Built: the identity is A15 and
+   `scripts/sync-identity-check.js` is the check (threat model rows 16.1 and
+   16.2). The build that grants A15 `Sites.Selected` keeps that check passing.
 2. **System-assigned, or Managed Identity Operator kept to the trusted set**
    from row 6.2.
 3. **The wider tripwire above,** a set-aside site, mailbox and OneDrive, run
@@ -491,9 +497,10 @@ question for the whole system.
 | C9 | Fail sync reads closed on audit, cap reads per grant and per site per day, alert on reads without matching index writes, and show each person their count. | Medium | An unattended copy reading everyone's mail needs a record that can't silently stop, and one half of it has to be outside the copy. |
 | C10 | With the feature off: no grants, the image refuses to start as a sync copy, no Graph app role on any identity, and a `tools/list` identical to today's, each proven by a test. | Medium | Off by default has to be a tested property. |
 | C11 | Ship the guarantee changes above in the same pull request as the feature. | Low | A published claim that stops being true is a finding of its own. |
-| C12 | Write down that code running in the sync copy holds every stored session, not only grants, and that each carries the person's full delegated access, write and send included. Then either accept it, or narrow it: split the grant rows from the session store so the sync copy can't decrypt other sessions, and take grants through a separate app registration consented for delegated `Mail.Read` only, so a grant's refresh token can't be redeemed for more. Splitting the store alone still leaves every opted-in person's full delegated access in the sync copy. | Medium | Its compromise is a compromise of this server plus the sites: read, send, write and delete as every signed-in person. The proposal describes it as a copy that only fills the index. |
+| C12 | Write down that code running in the sync copy holds every stored session (today's shell has neither the session store nor its key, row 16.5; the build that fills the index gives it both), not only grants, and that each carries the person's full delegated access, write and send included. Then either accept it, or narrow it: split the grant rows from the session store so the sync copy can't decrypt other sessions, and take grants through a separate app registration consented for delegated `Mail.Read` only, so a grant's refresh token can't be redeemed for more. Splitting the store alone still leaves every opted-in person's full delegated access in the sync copy. | Medium | Its compromise is a compromise of this server plus the sites: read, send, write and delete as every signed-in person. The proposal describes it as a copy that only fills the index. |
 
-C3, C4's first and third items, C6, C7 and C10 are this server's to build.
+C4's first item is built (rows 16.1 and 16.2). C3, C4's third item, C6, C7 and
+C10 are this server's to build.
 C4's Entra and Exchange halves, both alerts included, and C8's site step are
 deployment rules. C9 is shared with the index, and so is the restore step in
 C7.
@@ -527,6 +534,8 @@ C7.
 
 ## Threat model
 
-The [threat model](threat-model.md) describes the code on `main`, and none of
-this is built, so its tables don't change yet. It lists this review under
-proposals, with the assets, boundary and rows a build would add.
+The [threat model](threat-model.md) describes the code on `main`. The sync
+copy's shell is there already, as asset A15 and section 16. The rest of this is
+not built, so those tables don't change yet. The model lists this review under
+proposals, with the assets, boundary and rows a build would add, including the
+change to row 16.5 once the sync copy holds sessions and a grant.
