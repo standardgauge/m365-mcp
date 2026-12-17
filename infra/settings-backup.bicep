@@ -11,8 +11,10 @@
 //
 //   - Entra sign-in only. No account key, connection string or key-signed SAS
 //     is accepted.
-//   - Versioned, with a version-level time-based retention policy: a snapshot
-//     cannot be changed or deleted, by anyone, until it is retentionDays old.
+//   - Versioned, with a version-level time-based retention policy: what was
+//     written cannot be changed or deleted, by anyone, until it is
+//     retentionDays old. Writing over a snapshot's name is accepted, and adds
+//     a version beside the original; a restore reads the original.
 //     The policy is created Unlocked (Azure allows nothing else) and is locked
 //     as a go-live step; once Locked it can be lengthened and never shortened
 //     or removed. See docs/customer-go-live.md.
@@ -22,7 +24,7 @@
 //
 // The runtime identity gets Storage Blob Data Contributor on the snapshot
 // container only. It can write new snapshots and read old ones; the retention
-// policy is what stops it rewriting or deleting them.
+// policy is what stops it changing or deleting what is already there.
 //
 // Deployed by main.bicep and container-app.bicep, and on its own for an
 // existing install (docs/operations-runbook.md, Settings backup):
@@ -190,8 +192,11 @@ resource noSnapshotAlert 'Microsoft.Insights/scheduledQueryRules@2023-03-15-prev
     scopes: [
       logAnalyticsWorkspaceId
     ]
+    // The window is twice the frequency because a row takes several minutes to
+    // reach the workspace. Were the two equal, a row that arrived after its own
+    // window had been checked would fall between two checks and never alert.
     evaluationFrequency: 'PT15M'
-    windowSize: 'PT15M'
+    windowSize: 'PT30M'
     criteria: {
       allOf: [
         {

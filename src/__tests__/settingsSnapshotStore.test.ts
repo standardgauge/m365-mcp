@@ -71,6 +71,35 @@ describe('BlobSnapshotStore', () => {
     expect(second.searchParams.get('prefix')).toBe('snapshots/');
   });
 
+  it('reads the version first written, not one written over it later', async () => {
+    const name = snapshotName('2026-03-02T09:00:00.000Z', 'change', 1);
+    const version = (id: string, current = false) =>
+      `<Blob><Name>${name}</Name><VersionId>${id}</VersionId>${current ? '<IsCurrentVersion>true</IsCurrentVersion>' : ''}<Properties/></Blob>`;
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    fetchMock
+      .mockResolvedValueOnce(new Response(`<EnumerationResults><Blobs>${version('2026-03-05T00:00:00.0000000Z', true)}</Blobs><NextMarker>p2</NextMarker></EnumerationResults>`))
+      .mockResolvedValueOnce(new Response(`<EnumerationResults><Blobs>${version('2026-03-02T09:00:01.0000000Z')}</Blobs><NextMarker/></EnumerationResults>`))
+      .mockResolvedValueOnce(new Response('original'));
+    await expect(store().get(name)).resolves.toBe('original');
+    const listing = new URL(String(fetchMock.mock.calls[0][0]));
+    expect(listing.searchParams.get('include')).toBe('versions');
+    expect(listing.searchParams.get('prefix')).toBe(name);
+    const read = new URL(String(fetchMock.mock.calls[2][0]));
+    expect(read.pathname).toBe(`/settings-snapshots/${name}`);
+    expect(read.searchParams.get('versionid')).toBe('2026-03-02T09:00:01.0000000Z');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('written 2 times'));
+    warn.mockRestore();
+  });
+
+  it('reads a snapshot from an account without versioning', async () => {
+    const name = snapshotName('2026-03-02T09:00:00.000Z', 'change', 1);
+    fetchMock
+      .mockResolvedValueOnce(new Response(`<EnumerationResults><Blobs><Blob><Name>${name}</Name></Blob></Blobs><NextMarker/></EnumerationResults>`))
+      .mockResolvedValueOnce(new Response('only'));
+    await expect(store().get(name)).resolves.toBe('only');
+    expect(new URL(String(fetchMock.mock.calls[1][0])).searchParams.has('versionid')).toBe(false);
+  });
+
   it('will not fetch a name it did not write', async () => {
     await expect(store().get('snapshots/../../other/blob')).rejects.toThrow(/Not a snapshot name/);
     expect(fetchMock).not.toHaveBeenCalled();
