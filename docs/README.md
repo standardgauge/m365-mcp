@@ -39,6 +39,9 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   an app or agent, bound to their own session; policy, lifecycle, routes
 - [SharePoint MCP server spec](sharepoint-mcp-server-spec.md) — the SharePoint
   tool surface
+- [Retrieval hooks](retrieval-hooks.md) — proposal: why there is no
+  retrieval index in this server, an optional tool on Microsoft's Retrieval
+  API, and the change feed and live re-read an outside index would use
 - [Supply chain](supply-chain.md) — the SBOM and signed provenance on each
   release, the provenance on each deployed image, and how to verify both
 - [Installer release gates](installer-release-gates.md) — the three checks the
