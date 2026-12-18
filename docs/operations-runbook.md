@@ -530,7 +530,10 @@ az storage blob list --auth-mode login --account-name stm365mcpbak -c settings-s
 #   M365McpAudit_CL | where Operation == "settings.backup" and Result == "denied"
 
 # The storage account sees the writes, which is what the stale-snapshot alert
-# reads. Expect a recent time, under about 75 minutes old.
+# reads. Expect a recent time, under about 75 minutes old. No rows means no write
+# has been logged (the alert counts that as zero and fires). A "Failed to
+# resolve table" error means the workspace does not know the table at all;
+# settings-backup.bicep declares StorageBlobLogs so that cannot happen.
 #   StorageBlobLogs | where AccountName == "stm365mcpbak" and OperationName == "PutBlob"
 #     and StatusCode == "201" | summarize newest = max(TimeGenerated)
 

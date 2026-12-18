@@ -12,9 +12,9 @@ import { join } from 'path';
 const src = readFileSync(join(__dirname, '..', '..', 'infra', 'settings-backup.bicep'), 'utf8');
 
 function resourceBlock(name: string): string {
-  const start = src.search(new RegExp(`^resource ${name} `, 'm'));
+  const start = src.search(new RegExp(`^(resource|module) ${name} `, 'm'));
   expect(start).toBeGreaterThanOrEqual(0);
-  const next = src.slice(start + 1).search(/^(resource|output) /m);
+  const next = src.slice(start + 1).search(/^(resource|module|output) /m);
   return next < 0 ? src.slice(start) : src.slice(start, start + 1 + next);
 }
 
@@ -36,20 +36,27 @@ describe('settings backup stale-snapshot alert', () => {
 
   it('reads the storage write log, not the app audit table', () => {
     expect(alert).toMatch(/query: staleSnapshotQuery$/m);
-    expect(query).toMatch(/\(StorageBlobLogs\)/);
+    expect(query).toMatch(/^StorageBlobLogs \| where /);
     expect(query).toMatch(/OperationName == "PutBlob"/);
     expect(query).not.toMatch(/M365McpAudit_CL/);
   });
 
-  it('still counts 0 before StorageBlobLogs exists, instead of failing', () => {
+  it('declares StorageBlobLogs before the rule, so it evaluates before the first row', () => {
     // A query naming a missing table fails to evaluate and never fires. The
-    // fuzzy union with an empty datatable keeps it valid on an install that
-    // has never written a snapshot.
-    expect(query).toMatch(/^union isfuzzy=true \(datatable\(/);
-    for (const col of ['TimeGenerated: datetime', 'AccountName: string', 'OperationName: string', 'StatusCode: string', 'ObjectKey: string']) {
-      expect(query).toContain(col);
-    }
-    expect(query).toMatch(/\) \[\]\), \(StorageBlobLogs\) \| where /);
+    // table is declared ahead of the rule instead, because Azure Monitor
+    // refuses union (and search) in a single-workspace log alert rule.
+    expect(query).not.toMatch(/\bunion\b|\bsearch\b/);
+    const table = resourceBlock('storageBlobLogsTable');
+    expect(table).toMatch(/^module storageBlobLogsTable 'storage-blob-logs-table\.bicep' = if \(!empty\(logAnalyticsWorkspaceId\)\)/);
+    expect(alert).toMatch(/dependsOn: \[[^\]]*storageBlobLogsTable[^\]]*\]/);
+    const tableSrc = readFileSync(join(__dirname, '..', '..', 'infra', 'storage-blob-logs-table.bicep'), 'utf8');
+    expect(tableSrc).toMatch(/'Microsoft\.OperationalInsights\/workspaces\/tables@[^']+'/);
+    expect(tableSrc).toMatch(/name: 'StorageBlobLogs'/);
+    // A log alert cannot query a Basic-plan table.
+    expect(tableSrc).toMatch(/plan: 'Analytics'/);
+    // Deployment validation runs the query, so it proves the table resolves on
+    // a workspace that has no StorageBlobLogs rows yet.
+    expect(alert).not.toMatch(/skipQueryValidation/);
   });
 
   it('fires on zero snapshots in the window', () => {

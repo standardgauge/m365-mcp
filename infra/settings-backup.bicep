@@ -251,13 +251,30 @@ resource snapshotWriteLogs 'Microsoft.Insights/diagnosticSettings@2021-05-01-pre
   }
 }
 
-// StorageBlobLogs does not exist in the workspace until its first row lands, and
-// a log alert whose query names a missing table fails to evaluate: it neither
-// fires nor resolves, and Azure disables it after a week of failures. That is
-// exactly the install that never writes a snapshot. A fuzzy union with an empty
-// table of the same columns skips the missing table instead of failing, so the
-// query counts 0 and the rule fires.
-var staleSnapshotQuery = 'union isfuzzy=true (datatable(TimeGenerated: datetime, AccountName: string, OperationName: string, StatusCode: string, ObjectKey: string) []), (StorageBlobLogs) | where AccountName == "${accountName}" and OperationName == "PutBlob" and StatusCode == "201" and ObjectKey startswith "/${accountName}/${containerName}/snapshots/"'
+// A log alert whose query names a table the workspace cannot resolve fails to
+// evaluate: it neither fires nor resolves, and Azure disables it after a week
+// of failures. Microsoft documents that a resource log table appears only with
+// its first row, which is exactly the install that never writes a snapshot. So
+// the table is declared here, before the rule (storage-blob-logs-table.bicep),
+// and the query starts with it. It uses no union: Microsoft lists union as
+// unsupported in a log alert rule that reads one workspace.
+//
+// On a new workspace tested 2026-12-17 the table already resolved, empty, and
+// a union was accepted. The template relies on neither (docs/settings-backup.md).
+//
+// The workspace id is split only when it is set; the fallback keeps the
+// module's scope well formed when the module is skipped.
+var workspaceIdParts = split(empty(logAnalyticsWorkspaceId) ? '${resourceGroup().id}/providers/Microsoft.OperationalInsights/workspaces/none' : logAnalyticsWorkspaceId, '/')
+
+module storageBlobLogsTable 'storage-blob-logs-table.bicep' = if (!empty(logAnalyticsWorkspaceId)) {
+  name: '${accountName}-storage-blob-logs'
+  scope: resourceGroup(workspaceIdParts[2], workspaceIdParts[4])
+  params: {
+    workspaceName: last(workspaceIdParts)
+  }
+}
+
+var staleSnapshotQuery = 'StorageBlobLogs | where AccountName == "${accountName}" and OperationName == "PutBlob" and StatusCode == "201" and ObjectKey startswith "/${accountName}/${containerName}/snapshots/"'
 
 // Fires when no snapshot has been stored for staleSnapshotHours, whatever the
 // cause, and resolves on its own once snapshots are logged again. A stateful
@@ -276,6 +293,7 @@ resource staleSnapshotAlert 'Microsoft.Insights/scheduledQueryRules@2023-03-15-p
   location: location
   dependsOn: [
     snapshotWriteLogs
+    storageBlobLogsTable
   ]
   properties: {
     displayName: 'Settings snapshots stopped'
@@ -288,10 +306,9 @@ resource staleSnapshotAlert 'Microsoft.Insights/scheduledQueryRules@2023-03-15-p
     ]
     evaluationFrequency: 'PT15M'
     windowSize: 'PT${staleSnapshotHours}H'
-    // StorageBlobLogs exists in the workspace only once the first row lands,
-    // so validating the query at deployment could fail on a new install. The
-    // query itself runs either way: see staleSnapshotQuery.
-    skipQueryValidation: true
+    // Query validation stays on: StorageBlobLogs is declared before this rule
+    // (see staleSnapshotQuery), so deployment checks the query as it does the
+    // other rule's, and a query that cannot run fails the deploy.
     criteria: {
       allOf: [
         {
