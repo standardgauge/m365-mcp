@@ -202,11 +202,34 @@ the alert](operations-runbook.md#who-the-alert-reaches)).
   window holds two hourly snapshots more than it needs, so that delay cannot
   make it fire while snapshots are being written.
 
-The workspace has no `StorageBlobLogs` table until the first write is logged,
-and a log alert whose query names a missing table fails rather than counting
-zero. The rule's query unions the table with an empty one of the same columns
-(`union isfuzzy=true`), so it still runs and counts 0 before then. An install
-that never writes a snapshot therefore fires it and keeps it firing.
+A log alert whose query names a table the workspace cannot resolve fails
+rather than counting zero, and Microsoft's documentation says a resource log
+table appears only once its first row is logged. So the module declares
+`StorageBlobLogs` in the workspace (`infra/storage-blob-logs-table.bicep`)
+before it creates the rule, and the rule's query starts with it. The rule's
+query is validated when it is deployed, so a workspace where the table still
+does not resolve fails the deployment instead of leaving a rule that never
+evaluates. An install that never writes a snapshot therefore fires it and
+keeps it firing.
+
+This was checked on a new, empty workspace on 2026-12-17, with this template
+and no snapshot ever written:
+
+| Check | Result |
+|---|---|
+| Deploy with query validation on | Accepted |
+| First evaluation, no snapshot ever written | Fired, about 8 minutes after the deployment finished |
+| One blob written under `snapshots/` | Logged in `StorageBlobLogs` 4.5 minutes later, matching the rule's filter |
+| Alert after that write | Resolved on its own, 43 minutes after the write |
+| Delete that blob while the retention policy applies | Refused |
+| The same rule on a table name that does not exist | Deployment refused with validation on. With validation skipped it deployed, and had not fired 40 minutes later |
+
+On that workspace `StorageBlobLogs` already resolved, with no rows, before
+anything declared it, and a rule without the declaration fired too. A rule
+using `union isfuzzy=true` was also accepted and fired, although Microsoft's
+documentation lists `union` as unsupported in a log alert that reads one
+workspace. The module depends on neither: it declares the table and uses no
+`union`, so it holds on a workspace that behaves as documented.
 
 Right after the module is first applied to an existing install the stale rule
 has no write log to read yet, so it fires once and clears after the next

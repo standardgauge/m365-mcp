@@ -602,6 +602,15 @@
       "type": "Microsoft.Insights/diagnosticSettings"
     },
     {
+      "apiVersion": "2022-10-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.OperationalInsights/workspaces/m365-mcp-logs/tables/StorageBlobLogs",
+      "name": "m365-mcp-logs/StorageBlobLogs",
+      "properties": {
+        "plan": "Analytics"
+      },
+      "type": "Microsoft.OperationalInsights/workspaces/tables"
+    },
+    {
       "apiVersion": "2023-03-15-preview",
       "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Insights/scheduledQueryRules/stm365mcpbak-snapshot-stale",
       "location": "westus3",
@@ -619,7 +628,7 @@
                 "numberOfEvaluationPeriods": 1
               },
               "operator": "LessThan",
-              "query": "union isfuzzy=true (datatable(TimeGenerated: datetime, AccountName: string, OperationName: string, StatusCode: string, ObjectKey: string) []), (StorageBlobLogs) | where AccountName == \"stm365mcpbak\" and OperationName == \"PutBlob\" and StatusCode == \"201\" and ObjectKey startswith \"/stm365mcpbak/settings-snapshots/snapshots/\"",
+              "query": "StorageBlobLogs | where AccountName == \"stm365mcpbak\" and OperationName == \"PutBlob\" and StatusCode == \"201\" and ObjectKey startswith \"/stm365mcpbak/settings-snapshots/snapshots/\"",
               "threshold": 1,
               "timeAggregation": "Count"
             }
@@ -633,7 +642,6 @@
           "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.OperationalInsights/workspaces/m365-mcp-logs"
         ],
         "severity": 2,
-        "skipQueryValidation": true,
         "windowSize": "PT3H"
       },
       "type": "Microsoft.Insights/scheduledQueryRules"
