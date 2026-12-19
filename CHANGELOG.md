@@ -267,7 +267,12 @@ forward on its image alone.
   stop record, on their audit row and on a per-person daily cap
   (`MCP_INDEX_GRANT_DAILY_OPERATIONS`, `IndexGrantUsage`). The console page and
   the sync loop that use grants are not part of this release. With the setting
-  off, behaviour, routes and the tool list are unchanged.
+  off, behaviour, routes and the tool list are unchanged, every grant function
+  refuses before it reaches storage or Entra, and the image refuses to start as
+  the sync copy. Renewing a grant takes a fresh consent from the person, so the
+  answering copy never decrypts a stored grant.
+- The sync app's template sets `MCP_INDEX_GRANTS_ENABLED=true`, because the
+  image no longer starts in sync mode without it.
 - The sync identity check now fails if the sync app's template or snapshot
   names `MCP_DATA_ENCRYPTION_KEY` or `MCP_SESSION_HMAC_KEY`.
 

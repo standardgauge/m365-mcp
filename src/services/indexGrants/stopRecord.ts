@@ -1,6 +1,6 @@
 import { randomBytes } from 'crypto';
 import { getTableClient } from '../storageClient.js';
-import { GrantRefused } from './config.js';
+import { GrantRefused, requireGrantsEnabled } from './config.js';
 
 /**
  * This server's own record of stopped and ended grants.
@@ -92,6 +92,7 @@ export async function writeStop(
   entry: { kind: StopKind; reason: string; source: StopSource; coversThrough: number; grantId?: string },
   now: number = Date.now(),
 ): Promise<string> {
+  requireGrantsEnabled();
   if (!Number.isSafeInteger(entry.coversThrough) || entry.coversThrough < 0) throw new Error('coversThrough must be a non-negative integer');
   const stopId = `${String(now).padStart(15, '0')}_${randomBytes(8).toString('hex')}`;
   try {
@@ -115,6 +116,7 @@ export async function writeStop(
 
 /** Note that the index has recorded a pending stop. Adds a row; the stop row itself is never changed. */
 export async function confirmStop(tenantId: string, ownerId: string, stopId: string, now: number = Date.now()): Promise<void> {
+  requireGrantsEnabled();
   if (!/^\d{15}_[0-9a-f]{16}$/.test(stopId)) throw new Error('not a stop id');
   await ensureTable();
   try {
@@ -155,6 +157,7 @@ function parse(rows: StopEntity[]): StopEntry[] {
  * when the record can't be read: the caller reads nothing.
  */
 export async function readStops(tenantId: string, ownerId: string): Promise<StopEntry[]> {
+  requireGrantsEnabled();
   const pk = stopTarget(tenantId, ownerId);
   const rows: StopEntity[] = [];
   try {

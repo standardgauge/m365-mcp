@@ -63,6 +63,16 @@ export function indexGrantsEnabled(env: NodeJS.ProcessEnv = process.env): boolea
 }
 
 /**
+ * Refuse with `disabled` unless grants are on. Every exported grant function
+ * that reaches storage or Entra calls this first, so with grants off none of
+ * them creates a table, reads a row or sends a request
+ * (indexGrants.test.ts, "with grants off").
+ */
+export function requireGrantsEnabled(env: NodeJS.ProcessEnv = process.env): void {
+  if (!indexGrantsEnabled(env)) throw new GrantRefused('disabled', 'index grants are off on this instance');
+}
+
+/**
  * Why a grant was refused. Every refusal is whole: nothing is read.
  *
  *  - `disabled`: grants are off on this instance.

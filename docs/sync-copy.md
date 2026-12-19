@@ -22,7 +22,7 @@ anything uses it.
 | Value | Mode |
 |---|---|
 | unset, empty or `answer` | The answering copy, as every deployment has always run. |
-| `sync` | The sync copy. |
+| `sync` | The sync copy. It also needs `MCP_INDEX_GRANTS_ENABLED=true`, which the template sets; without it the container exits before the Functions host starts. |
 | anything else | Refused. The container exits before the Functions host starts. |
 
 An unknown value is refused, not defaulted. A typo in the sync app's setting

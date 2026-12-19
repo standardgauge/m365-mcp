@@ -19,6 +19,8 @@
  */
 import { jest } from '@jest/globals';
 import { randomBytes } from 'crypto';
+import { readdirSync, readFileSync } from 'fs';
+import { join } from 'path';
 
 jest.mock('@azure/data-tables', () => jest.requireActual<{ dataTablesModule: unknown }>('./fixtures/memoryTables').dataTablesModule);
 jest.mock('../services/telemetry.js', () => ({}));
@@ -38,7 +40,7 @@ import {
   DAILY_OPERATIONS_ENV,
   type GrantLifetime,
 } from '../services/indexGrants/config.js';
-import { grantConsentUrl, redeemGrantConsent, setGrantTokenFetchForTests, type RedeemedConsent } from '../services/indexGrants/grantRegistration.js';
+import { grantConsentUrl, redeemGrantConsent, refreshGrantToken, setGrantTokenFetchForTests, type RedeemedConsent } from '../services/indexGrants/grantRegistration.js';
 import {
   createGrant,
   describeGrant,
@@ -49,9 +51,10 @@ import {
   recordIndexStop,
   renewGrant,
   resetGrantStoreForTests,
+  storeRotatedToken,
 } from '../services/indexGrants/grantStore.js';
-import { confirmStop, readStops, resetStopRecordForTests } from '../services/indexGrants/stopRecord.js';
-import { grantOperationsToday, resetUsageForTests } from '../services/indexGrants/usage.js';
+import { confirmStop, readStops, resetStopRecordForTests, writeStop } from '../services/indexGrants/stopRecord.js';
+import { grantOperationsToday, reserveGrantOperation, resetUsageForTests } from '../services/indexGrants/usage.js';
 import { openGrantForSync, restrictToOwnMail, setGrantGraphFactoryForTests } from '../services/indexGrants/grantUse.js';
 import { setEnabledServices } from '../services/serviceSettings.js';
 
@@ -287,9 +290,20 @@ describe('with grants off', () => {
     expect(await refusal(endGrantsForOwner(undefined, OWNER))).toBe('disabled');
     expect(await refusal(redeemGrantConsent({ code: 'c', codeVerifier: 'v', expect: { tenantId: TENANT, userId: OWNER } }))).toBe('disabled');
     expect(() => grantConsentUrl({ state: 'a'.repeat(16), codeChallenge: 'b'.repeat(43) })).toThrow(GrantRefused);
+    expect(await refusal(renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: c, lifetime: '90d', optInNumber: 2 }))).toBe('disabled');
+    expect(await refusal(endGrant(undefined, OWNER, 'opted-out'))).toBe('disabled');
+    expect(await refusal(recordIndexStop(undefined, OWNER, 2))).toBe('disabled');
+    expect(await refusal(grantOperationsToday(TENANT, OWNER))).toBe('disabled');
+    expect(await refusal(readStops(TENANT, OWNER))).toBe('disabled');
+    expect(await refusal(writeStop(TENANT, OWNER, { kind: 'stop', reason: 'admin', source: 'server', coversThrough: 1 }))).toBe('disabled');
+    expect(await refusal(confirmStop(TENANT, OWNER, `${'0'.repeat(15)}_${'a'.repeat(16)}`))).toBe('disabled');
     asSyncCopy();
     expect(await refusal(openGrantForSync({ ownerId: OWNER, optInNumber: 1 }))).toBe('disabled');
     expect(await refusal(loadGrantSecret(TENANT, OWNER))).toBe('disabled');
+    expect(await refusal(storeRotatedToken(TENANT, OWNER, 'ig1_x', undefined, 'rt'))).toBe('disabled');
+    expect(await refusal(noteGrantSyncSucceeded(TENANT, OWNER, 'ig1_x'))).toBe('disabled');
+    expect(await refusal(reserveGrantOperation(TENANT, OWNER))).toBe('disabled');
+    expect(await refusal(refreshGrantToken('rt'))).toBe('disabled');
     expect([...memoryTables.tables.keys()].sort()).toEqual(tablesBefore);
     expect(entra.requests).toHaveLength(0);
     expect(calls).toHaveLength(0);
@@ -738,15 +752,15 @@ describe('renewing', () => {
   it('only the person, signed in, can renew; an agent key can\'t', async () => {
     await optInGrant();
     asAnsweringCopy();
-    expect(await refusal(renewGrant({ by: { userId: OTHER }, ownerId: OWNER, lifetime: '365d', optInNumber: optIn + 1 }))).toBe('identity-mismatch');
-    expect(await refusal(renewGrant({ by: { userId: OWNER, agentKey: { keyId: 'k' } }, ownerId: OWNER, lifetime: '365d', optInNumber: optIn + 1 }))).toBe('identity-mismatch');
+    expect(await refusal(renewGrant({ by: { userId: OTHER }, ownerId: OWNER, consent: await consent(), lifetime: '365d', optInNumber: optIn + 1 }))).toBe('identity-mismatch');
+    expect(await refusal(renewGrant({ by: { userId: OWNER, agentKey: { keyId: 'k' } }, ownerId: OWNER, consent: await consent(), lifetime: '365d', optInNumber: optIn + 1 }))).toBe('identity-mismatch');
   });
 
   it('counts the new lifetime from now, so a shorter choice takes effect at once', async () => {
     await optInGrant({ lifetime: '365d' });
     asAnsweringCopy();
     clockMs = T0 + 20 * DAY;
-    const view = await renewGrant({ by: { userId: OWNER }, ownerId: OWNER, lifetime: '14d', optInNumber: optIn + 1, now: clockMs });
+    const view = await renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: await consent(), lifetime: '14d', optInNumber: optIn + 1, now: clockMs });
     optIn += 1;
     expect(view.expiresAt).toBe(iso(T0 + 34 * DAY));
     clockMs = T0 + 34 * DAY;
@@ -756,9 +770,51 @@ describe('renewing', () => {
   it('needs a newer opt-in number, and can\'t bring back an expired grant', async () => {
     await optInGrant({ lifetime: '14d' });
     asAnsweringCopy();
-    expect(await refusal(renewGrant({ by: { userId: OWNER }, ownerId: OWNER, lifetime: '30d', optInNumber: optIn, now: clockMs }))).toBe('opt-in-mismatch');
+    expect(await refusal(renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: await consent(), lifetime: '30d', optInNumber: optIn, now: clockMs }))).toBe('opt-in-mismatch');
     clockMs = T0 + 15 * DAY;
-    expect(await refusal(renewGrant({ by: { userId: OWNER }, ownerId: OWNER, lifetime: '30d', optInNumber: optIn + 1, now: clockMs }))).toBe('expired');
+    expect(await refusal(renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: await consent(), lifetime: '30d', optInNumber: optIn + 1, now: clockMs }))).toBe('expired');
     expect(await describeGrant(undefined, OWNER)).toBeNull();
+  });
+
+  it('needs a fresh consent from the person renewing, not someone else\'s', async () => {
+    await optInGrant();
+    const theirs = await consent(OTHER);
+    asAnsweringCopy();
+    expect(await refusal(renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: theirs, lifetime: '30d', optInNumber: optIn + 1, now: clockMs }))).toBe('identity-mismatch');
+    const forged = Object.freeze({ tenantId: TENANT, ownerId: OWNER, scopes: ['Mail.Read'] }) as RedeemedConsent;
+    expect(await refusal(renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: forged, lifetime: '30d', optInNumber: optIn + 1, now: clockMs }))).toBe('identity-mismatch');
+  });
+
+  // Only the sync copy decrypts a stored grant (loadGrantSecret). Renewal runs
+  // in the answering copy, so it must replace the token without opening it.
+  it('never decrypts the stored token: renewing over a row whose token can\'t be decrypted still works', async () => {
+    await optInGrant();
+    const firstToken = [...entra.live][0];
+    // Break the stored ciphertext. Any decrypt of it would fail authentication.
+    const stored = memoryTables.table('IndexGrants');
+    for (const [k, row] of stored) stored.set(k, { ...row, ciphertext: Buffer.from('not the token').toString('base64') });
+    asSyncCopy();
+    expect(await refusal(loadGrantSecret(TENANT, OWNER))).toBe('record-unavailable');
+    asAnsweringCopy();
+    const fresh = await consent();
+    const view = await renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: fresh, lifetime: '30d', optInNumber: optIn + 1, now: clockMs });
+    optIn += 1;
+    expect(view.lifetime).toBe('30d');
+    // The sync copy opens the renewed grant with the token from the new consent.
+    entra.live.delete(firstToken);
+    await expect(open()).resolves.toBeDefined();
+  });
+
+  it('decryptWithKey appears once in the grant code, in loadGrantSecret after assertSyncCopy', () => {
+    const dir = join(__dirname, '..', 'services', 'indexGrants');
+    const hits = readdirSync(dir).flatMap((f) => {
+      const src = readFileSync(join(dir, f), 'utf8');
+      return [...src.matchAll(/decryptWithKey\(/g)].map((m) => ({ f, src, at: m.index ?? 0 }));
+    });
+    expect(hits.map((h) => h.f)).toEqual(['grantStore.ts']);
+    const { src, at } = hits[0];
+    const fn = src.lastIndexOf('export async function', at);
+    expect(src.slice(fn, fn + 60)).toMatch(/^export async function loadGrantSecret\(/);
+    expect(src.slice(fn, at)).toMatch(/assertSyncCopy\(\);/);
   });
 });

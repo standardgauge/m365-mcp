@@ -8,8 +8,8 @@ import {
   grantKey,
   GrantRefused,
   grantTenant,
-  indexGrantsEnabled,
   isGrantLifetime,
+  requireGrantsEnabled,
   type GrantLifetime,
 } from './config.js';
 import { consentRefreshToken, type RedeemedConsent } from './grantRegistration.js';
@@ -21,8 +21,9 @@ import { coveringStop, pendingStops, readStops, writeStop, type StopKind } from 
  * the session store's key.
  *
  * The answering copy creates, renews and ends grants here and never uses one.
- * Only the sync copy decrypts a refresh token (loadGrantSecret), and it checks
- * that it is the sync copy before it does.
+ * It seals a refresh token from a fresh consent and never decrypts a stored
+ * one: only the sync copy decrypts a refresh token (loadGrantSecret), and it
+ * checks that it is the sync copy before it does.
  *
  * The lifetime is anchored on the time the person last chose it: at opt-in,
  * and again each time they renew or change it while signed in to the console.
@@ -87,10 +88,6 @@ const STOP_REASONS: ReadonlySet<EndReason> = new Set(['opted-out', 'admin', 'web
 
 function statusOf(err: unknown): number | undefined {
   return (err as { statusCode?: number } | null)?.statusCode;
-}
-
-function requireEnabled(): void {
-  if (!indexGrantsEnabled()) throw new GrantRefused('disabled', 'index grants are off on this instance');
 }
 
 let tableReady = false;
@@ -179,7 +176,7 @@ export async function createGrant(input: {
   optInNumber: number;
   now?: number;
 }): Promise<GrantView> {
-  requireEnabled();
+  requireGrantsEnabled();
   const now = input.now ?? Date.now();
   const tenantId = grantTenant(input.tenantId);
   assertOptInNumber(input.optInNumber);
@@ -227,21 +224,33 @@ export async function createGrant(input: {
  * The lifetime counts again from now, so a shorter choice takes effect at
  * once. A renewal is a new entry in the index's record, so it carries a newer
  * opt-in number. An expired grant can't be renewed; the person opts in again.
+ *
+ * Renewal runs in the answering copy, which never opens a stored grant. So the
+ * person consents again (`consent`, from redeemGrantConsent) and the row is
+ * sealed afresh around that new refresh token. The stored token is replaced
+ * without being decrypted: only the sync copy decrypts a grant
+ * (loadGrantSecret).
  */
 export async function renewGrant(input: {
   tenantId?: string;
   by: { userId: string; agentKey?: unknown };
   ownerId: string;
+  consent: RedeemedConsent;
   lifetime: GrantLifetime;
   optInNumber: number;
   now?: number;
 }): Promise<GrantView> {
-  requireEnabled();
+  requireGrantsEnabled();
   const now = input.now ?? Date.now();
   const tenantId = grantTenant(input.tenantId);
   if (input.by.agentKey || input.by.userId !== input.ownerId) throw new GrantRefused('identity-mismatch', 'only the person, signed in, can renew their grant');
   assertOptInNumber(input.optInNumber);
   if (!isGrantLifetime(input.lifetime)) throw new Error('unknown grant lifetime');
+  const refreshToken = consentRefreshToken(input.consent);
+  if (!refreshToken) throw new GrantRefused('identity-mismatch', 'the consent was not redeemed by this server');
+  if (input.consent.ownerId !== input.ownerId || input.consent.tenantId !== tenantId) {
+    throw new GrantRefused('identity-mismatch', 'the consent belongs to someone else');
+  }
 
   const row = await readRow(tenantId, input.ownerId);
   if (!row) throw new GrantRefused('not-found', 'no grant to renew');
@@ -255,7 +264,6 @@ export async function renewGrant(input: {
   const stops = await readStops(tenantId, input.ownerId);
   if (coveringStop(stops, view.optInNumber) || coveringStop(stops, input.optInNumber)) throw new GrantRefused('stopped', 'the grant has been stopped');
 
-  const refreshToken = decryptWithKey(grantKey(), row, aad(row));
   const next = seal({
     partitionKey: row.partitionKey,
     rowKey: row.rowKey,
@@ -293,6 +301,7 @@ export async function endGrant(
   reason: EndReason,
   opts: { coversThrough?: number; source?: 'server' | 'index'; now?: number } = {},
 ): Promise<{ ended: boolean; stopId: string }> {
+  requireGrantsEnabled();
   const tenantId = grantTenant(tenantIdIn);
   const now = opts.now ?? Date.now();
   const row = await readRow(tenantId, ownerId);
@@ -321,7 +330,7 @@ export async function endGrant(
  * grant still live.
  */
 export async function endGrantsForOwner(tenantId: string | undefined, ownerId: string): Promise<void> {
-  requireEnabled();
+  requireGrantsEnabled();
   await endGrant(tenantId, ownerId, 'signed-out');
 }
 
@@ -332,7 +341,7 @@ export async function endGrantsForOwner(tenantId: string | undefined, ownerId: s
  * its opt-in is older than the stop.
  */
 export async function recordIndexStop(tenantId: string | undefined, ownerId: string, recordNumber: number, now: number = Date.now()): Promise<{ ended: boolean }> {
-  requireEnabled();
+  requireGrantsEnabled();
   assertOptInNumber(recordNumber);
   const { ended } = await endGrant(tenantId, ownerId, 'index-stopped', { coversThrough: recordNumber - 1, source: 'index', now });
   return { ended };
@@ -340,7 +349,7 @@ export async function recordIndexStop(tenantId: string | undefined, ownerId: str
 
 /** A person's grant as the console shows it, or null. Never the token. */
 export async function describeGrant(tenantId: string | undefined, ownerId: string): Promise<GrantView | null> {
-  requireEnabled();
+  requireGrantsEnabled();
   const row = await readRow(grantTenant(tenantId), ownerId);
   return row ? viewOf(row) : null;
 }
@@ -351,7 +360,7 @@ export async function describeGrant(tenantId: string | undefined, ownerId: strin
  * decrypted anywhere else. A row whose bound columns were edited fails here.
  */
 export async function loadGrantSecret(tenantId: string, ownerId: string): Promise<{ view: GrantView; refreshToken: string; etag: string | undefined } | null> {
-  requireEnabled();
+  requireGrantsEnabled();
   assertSyncCopy();
   const row = await readRow(tenantId, ownerId);
   if (!row) return null;
@@ -367,6 +376,7 @@ export async function loadGrantSecret(tenantId: string, ownerId: string): Promis
 
 /** Sync copy only: keep the refresh token Entra rotated to. Nothing else on the row changes. */
 export async function storeRotatedToken(tenantId: string, ownerId: string, grantId: string, etag: string | undefined, refreshToken: string): Promise<string | undefined> {
+  requireGrantsEnabled();
   assertSyncCopy();
   const row = await readRow(tenantId, ownerId);
   if (!row || row.grantId !== grantId || row.etag !== etag) throw new GrantRefused('try-again', 'the grant changed while it was in use');
@@ -386,7 +396,7 @@ export async function storeRotatedToken(tenantId: string, ownerId: string, grant
  * It doesn't move the lifetime's anchor.
  */
 export async function noteGrantSyncSucceeded(tenantId: string | undefined, ownerId: string, grantId: string, now: number = Date.now()): Promise<void> {
-  requireEnabled();
+  requireGrantsEnabled();
   assertSyncCopy();
   const t = grantTenant(tenantId);
   const row = await readRow(t, ownerId);

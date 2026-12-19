@@ -879,6 +879,10 @@
                   "value": "sync"
                 },
                 {
+                  "name": "MCP_INDEX_GRANTS_ENABLED",
+                  "value": "true"
+                },
+                {
                   "name": "AzureWebJobsDisableHomepage",
                   "value": "true"
                 },

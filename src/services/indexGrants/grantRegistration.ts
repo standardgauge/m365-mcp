@@ -1,4 +1,4 @@
-import { GrantRefused, grantRegistration, indexGrantsEnabled, GRANT_REDIRECT_URI_ENV, type GrantRegistration } from './config.js';
+import { GrantRefused, grantRegistration, requireGrantsEnabled, GRANT_REDIRECT_URI_ENV, type GrantRegistration } from './config.js';
 
 /**
  * The separate app registration a grant is issued to.
@@ -79,7 +79,7 @@ export function checkGrantScopes(scope: unknown): string[] {
 
 /** The authorization URL the console sends a person to, to consent to the grant registration. */
 export function grantConsentUrl(opts: { state: string; codeChallenge: string; loginHint?: string }): string {
-  if (!indexGrantsEnabled()) throw new GrantRefused('disabled', 'index grants are off on this instance');
+  requireGrantsEnabled();
   if (!/^[A-Za-z0-9_-]{16,256}$/.test(opts.state)) throw new Error('state must be 16 to 256 URL-safe characters');
   if (!/^[A-Za-z0-9_-]{43}$/.test(opts.codeChallenge)) throw new Error('codeChallenge must be an S256 challenge');
   const reg = grantRegistration();
@@ -152,7 +152,7 @@ async function post(reg: GrantRegistration, body: URLSearchParams): Promise<Reco
  * and PKCE verifier, so the ID token came straight from Entra.
  */
 export async function redeemGrantConsent(opts: { code: string; codeVerifier: string; expect: { tenantId: string; userId: string } }): Promise<RedeemedConsent> {
-  if (!indexGrantsEnabled()) throw new GrantRefused('disabled', 'index grants are off on this instance');
+  requireGrantsEnabled();
   const reg = grantRegistration();
   const json = await post(reg, new URLSearchParams({
     client_id: reg.clientId,
@@ -183,6 +183,7 @@ export interface RefreshedGrant {
 
 /** Redeem a grant's refresh token for a `Mail.Read` access token. */
 export async function refreshGrantToken(refreshToken: string): Promise<RefreshedGrant> {
+  requireGrantsEnabled();
   const reg = grantRegistration();
   const json = await post(reg, new URLSearchParams({
     client_id: reg.clientId,

@@ -34,7 +34,7 @@ import {
   GrantRefused,
   grantRegistration,
   grantTenant,
-  indexGrantsEnabled,
+  requireGrantsEnabled,
   mailWindowDays,
   NO_SYNC_STOP_MS,
   dailyOperationCap,
@@ -270,7 +270,7 @@ function validFolder(folder: GrantFolder, excluded: ReadonlySet<string>): string
  * where the refusal means it is over.
  */
 export async function openGrantForSync(input: { tenantId?: string; ownerId: string; optInNumber: number; now?: () => number }): Promise<GrantSession> {
-  if (!indexGrantsEnabled()) throw new GrantRefused('disabled', 'index grants are off on this instance');
+  requireGrantsEnabled();
   assertSyncCopy();
   // Settings first, so a deployment missing one refuses before anything is read.
   grantKey();

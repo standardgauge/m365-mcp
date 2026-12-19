@@ -1,5 +1,5 @@
 import { getTableClient } from '../storageClient.js';
-import { dailyOperationCap, GrantRefused } from './config.js';
+import { dailyOperationCap, GrantRefused, requireGrantsEnabled } from './config.js';
 
 /**
  * How many sync operations each person's grant has run today (UTC): change
@@ -65,6 +65,7 @@ async function read(client: Awaited<ReturnType<typeof table>>, partition: string
 
 /** Reserve one operation for the person's grant today. Throws `cap-reached` past the cap. */
 export async function reserveGrantOperation(tenantId: string, ownerId: string, now: number = Date.now()): Promise<number> {
+  requireGrantsEnabled();
   const cap = dailyOperationCap();
   const partition = pk(tenantId, ownerId);
   const day = dayOf(now);
@@ -92,6 +93,7 @@ export async function reserveGrantOperation(tenantId: string, ownerId: string, n
 
 /** Operations the person's grant has run today, for their console page. */
 export async function grantOperationsToday(tenantId: string, ownerId: string, now: number = Date.now()): Promise<number> {
+  requireGrantsEnabled();
   const row = await read(await table(), pk(tenantId, ownerId), dayOf(now));
   return row ? countOf(row) : 0;
 }

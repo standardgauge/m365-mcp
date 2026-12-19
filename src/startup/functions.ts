@@ -1,6 +1,7 @@
 import { readdirSync } from 'fs';
 import { extname, join, relative, sep } from 'path';
 import { resolveRunMode, type RunMode } from '../services/runMode.js';
+import { INDEX_GRANTS_ENV, indexGrantsEnabled } from '../services/indexGrants/config.js';
 
 /**
  * Loads the Functions worker's routes. main.ts, the worker's entry point
@@ -42,6 +43,8 @@ export function functionModulesFor(mode: RunMode, dir: string, ext: string = ext
 /** Load the function modules for the mode in `env`. Returns what it loaded. */
 export function loadFunctions(env: NodeJS.ProcessEnv = process.env, dir: string = join(__dirname, '..', 'functions')): string[] {
   const mode = resolveRunMode(env);
+  // Backstop for the startup check (checkKeys.ts): no sync copy with grants off.
+  if (mode === 'sync' && !indexGrantsEnabled(env)) throw new Error(`sync copy: ${INDEX_GRANTS_ENV} is not true; refusing to load`);
   const modules = functionModulesFor(mode, dir);
   for (const name of modules) {
     require(join(dir, name));

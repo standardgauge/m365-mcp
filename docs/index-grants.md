@@ -87,6 +87,12 @@ when they renew or change it.
   their console session and refuses anyone else and any agent key. A renewal
   carries a newer opt-in number, because it is a new entry in the index's
   record.
+- **Renewing is consenting again.** The answering copy never decrypts a stored
+  grant, so it can't carry the old refresh token over. The person consents to
+  the grant registration again, as at opt-in, and `renewGrant` seals the new
+  refresh token from that consent in place of the old one, which it replaces
+  without opening. A consent by anyone else, or one this server didn't redeem,
+  is refused.
 - **Use never extends it.** Nothing the sync copy does moves the anchor. The
   sync copy only records when a sync last succeeded, which the 14-day rule
   counts from, and that is a separate field.
@@ -212,8 +218,26 @@ and neither key to the session store:
 - the code that uses a grant never imports the session store, its MSAL cache
   or the sign-in registration's client (`src/__tests__/indexGrantsNoSurface.test.ts`).
 
-The answering copy creates, renews and ends grants, and never decrypts one.
-The function that does refuses to run outside the sync copy.
+The answering copy creates, renews and ends grants, and never decrypts one:
+creating and renewing seal a refresh token from a fresh consent. The one
+function that decrypts a grant, `loadGrantSecret`, refuses to run outside the
+sync copy, and a test fails if a decrypt appears anywhere else in the grant
+code.
+
+## With grants off
+
+Every exported grant function that reaches storage or Entra refuses with
+`disabled` before it does anything, so no grant table is created or read and
+no token request is sent. That includes the console's calls (`createGrant`,
+`renewGrant`, `endGrant`, `describeGrant`, `grantOperationsToday`), the stop
+record, the daily count and the sync copy's own calls. A test calls each one
+with grants off and checks that no table appeared and nothing was sent.
+
+The image also refuses to start as the sync copy (`MCP_RUN_MODE=sync`) while
+`MCP_INDEX_GRANTS_ENABLED` is not `true`: the startup check exits before the
+Functions host starts, and the function loader throws as a backstop. The sync
+copy exists only to read through grants, and the sync app's template sets the
+switch on, so deploying that app is what turns grants on there.
 
 ## Tables
 

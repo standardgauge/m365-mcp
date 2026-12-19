@@ -1,5 +1,6 @@
 import { cryptoKeyProblems } from '../services/credentialCrypto.js';
 import { resolveRunMode, RunModeError } from '../services/runMode.js';
+import { INDEX_GRANTS_ENV, indexGrantsEnabled } from '../services/indexGrants/config.js';
 
 /**
  * Container startup gate for the application keys.
@@ -13,7 +14,10 @@ import { resolveRunMode, RunModeError } from '../services/runMode.js';
  *
  * It also checks MCP_RUN_MODE (src/services/runMode.ts) and refuses a value it
  * does not know. The sync copy loads no route that uses the keys and is
- * deployed without them, so in that mode they are not required.
+ * deployed without them, so in that mode they are not required. The sync copy
+ * exists only to fill the index from index grants, so it refuses to start
+ * while grants are off (MCP_INDEX_GRANTS_ENABLED; threat review C10): with
+ * the feature off, the image never runs as a sync copy.
  *
  * Lives outside src/functions so the Functions host never loads it as an entry
  * point, and so tests can call it without spawning a process.
@@ -24,6 +28,11 @@ export function runStartupKeyCheck(
 ): number {
   try {
     if (resolveRunMode(env) === 'sync') {
+      if (!indexGrantsEnabled(env)) {
+        log(`[startup] FATAL: MCP_RUN_MODE is sync but ${INDEX_GRANTS_ENV} is not true. The sync copy only runs with index grants on.`);
+        log('[startup] Refusing to start.');
+        return 1;
+      }
       log('[startup] MCP_RUN_MODE is sync: health check only, application keys not required');
       return 0;
     }
