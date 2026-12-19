@@ -419,6 +419,13 @@ resource nested '${type}@2022-09-01' = {
       expect(checkTemplates(files)).toEqual([expect.stringMatching(/carries secrets/)]);
     });
 
+    it('fails when given either session store key', () => {
+      for (const key of ['MCP_DATA_ENCRYPTION_KEY', 'MCP_SESSION_HMAC_KEY']) {
+        const files = withEdit(file, "{ name: 'MCP_RUN_MODE',                value: 'sync' }", `{ name: 'MCP_RUN_MODE',                value: 'sync' }\n            { name: '${key}', value: 'x' }`);
+        expect(checkTemplates(files)).toEqual([expect.stringMatching(new RegExp(`names ${key}; it must hold no session store key`))]);
+      }
+    });
+
     it('fails without MCP_RUN_MODE=sync', () => {
       const files = withEdit(file, "{ name: 'MCP_RUN_MODE',                value: 'sync' }", "{ name: 'MCP_RUN_MODE',                value: 'answer' }");
       expect(checkTemplates(files)).toEqual([expect.stringMatching(/does not set MCP_RUN_MODE to 'sync'/)]);
@@ -549,6 +556,13 @@ resource nested '${type}@2022-09-01' = {
         expect(checkSnapshots(snaps)).toEqual(
           expect.arrayContaining([expect.stringMatching(/must carry exactly one identity of its own besides its image-pull identity, carries 0/)]),
         );
+      });
+
+      it('gives the sync app a session store key', () => {
+        const snaps = copy();
+        const app = snaps[name].predictedResources.find((r) => isApp(r, 'm365-mcp-sync'))!;
+        app.properties.template.containers[0].env.push({ name: 'mcp_data_encryption_key', value: 'x' });
+        expect(checkSnapshots(snaps)).toEqual(expect.arrayContaining([expect.stringMatching(/names mcp_data_encryption_key; it must hold no session store key/)]));
       });
 
       it('gives the sync app an ingress or secrets', () => {

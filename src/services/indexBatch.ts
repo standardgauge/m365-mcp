@@ -61,6 +61,7 @@ import { extractText, textExtractionLimits, textFormatOf, TextExtractionError, t
 import { assertOpaqueId, ValidationError } from './opaqueId.js';
 import { contentVersionOf, cutChunks, type TextChunk } from './indexChunks.js';
 import { cleanMailBody } from './indexMailText.js';
+import { isExcludedFolder, isInWindow, type MailBounds } from './mailBounds.js';
 
 type GraphLike = Pick<Client, 'api'>;
 
@@ -112,6 +113,12 @@ export interface IndexBatchContext {
   tenantId: string;
   /** The person whose grant this is: whose per-user lists apply, and who the audit rows name. */
   owner: { userId: string; email: string };
+  /**
+   * The grant's own limits on the owner's mail: an excluded folder is refused
+   * whole and mail outside the window is `removed` before its body is read.
+   * Set by the grant (indexGrants/grantUse.ts), never by what the index sent.
+   */
+  bounds?: MailBounds;
 }
 
 /** Why an item has no verdict yet. A code, never content. */
@@ -250,6 +257,7 @@ function chunked(itemId: string, text: string, itemDate: string, names: Names): 
 interface MailMeta {
   id?: string;
   parentFolderId?: string;
+  receivedDateTime?: string;
   singleValueExtendedProperties?: Array<{ id?: string; value?: string }>;
 }
 
@@ -271,6 +279,8 @@ async function mailRun(ctx: IndexBatchContext, folderId: string, mode: Mode, gat
     return { verdict: graphFailure(err, () => undefined) };
   }
   if (!folder.id) return { verdict: REMOVED };
+  const bounds = ctx.bounds;
+  if (bounds && isExcludedFolder(bounds, folderId, folder.id)) return { verdict: REMOVED };
   const deny = await denyListVerdict(ctx.tenantId, ctx.owner.userId, 'mail', folder.displayName ?? '');
   if (deny === 'denied') return { verdict: REMOVED };
   if (deny === 'unavailable') return { verdict: tryAgain('policy_unavailable') };
@@ -284,12 +294,14 @@ async function mailRun(ctx: IndexBatchContext, folderId: string, mode: Mode, gat
       // Metadata and label first; the body is read only for an item that passes.
       let meta: MailMeta;
       try {
-        const req = ctx.graph.api(path).select('id,parentFolderId');
+        const req = ctx.graph.api(path).select(bounds ? 'id,parentFolderId,receivedDateTime' : 'id,parentFolderId');
         meta = (await (labelsOn ? req.expand(LABEL_PROPERTIES_EXPAND) : req).get()) as MailMeta;
       } catch (err) {
         return { itemId, ...graphFailure(err, throttle) };
       }
       if (meta.parentFolderId !== folderCanonicalId) return { itemId, ...REMOVED };
+      // Outside the grant's window: removed before the label or the body is read.
+      if (bounds && !isInWindow(bounds, meta.receivedDateTime)) return { itemId, ...REMOVED };
       const label = labelOutcome(await gate.outlookItemVerdict(path, meta));
       if (label) return { itemId, ...label };
       if (mode === 'check') return { itemId, outcome: 'allowed' };
@@ -303,6 +315,7 @@ async function mailRun(ctx: IndexBatchContext, folderId: string, mode: Mode, gat
       // Moved between the two reads: the new folder hasn't been checked, so nothing from it is returned.
       if (message.parentFolderId !== folderCanonicalId) return { itemId, ...REMOVED };
       if (!message.receivedDateTime) return { itemId, ...tryAgain('graph_error') };
+      if (bounds && !isInWindow(bounds, message.receivedDateTime)) return { itemId, ...REMOVED };
       const names = { subject: message.subject ?? '' };
       // The raw body is capped before cleaning, so an oversized message is never parsed.
       if ((message.body?.content?.length ?? 0) > INDEX_ITEM_MAX_INPUT_CHARS) return tooLarge(itemId, message.receivedDateTime, names);

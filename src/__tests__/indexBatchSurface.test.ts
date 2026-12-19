@@ -35,7 +35,9 @@ const MODULES = ['indexBatch', 'indexChunks', 'indexMailText'];
  * behind search_by_meaning, which cuts text the same way so a chunk number
  * means the same words at both ends (meaningLiveRead.ts).
  */
-const ALLOWED_IMPORTERS = new Set(['services/indexBatch.ts', 'services/indexMailText.ts', 'services/meaningLiveRead.ts']);
+// grantUse.ts is the sync copy's grant session, which runs the batch read and
+// check with the grant's own bounds; nothing a request reaches imports it.
+const ALLOWED_IMPORTERS = new Set(['services/indexBatch.ts', 'services/indexMailText.ts', 'services/meaningLiveRead.ts', 'services/indexGrants/grantUse.ts']);
 
 function sourceFiles(dir: string): string[] {
   const out: string[] = [];

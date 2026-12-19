@@ -38,7 +38,11 @@ which loads that same set in the answering copy and only `health` in the sync
 copy.
 
 The sync copy doesn't need `MCP_SESSION_HMAC_KEY` or `MCP_DATA_ENCRYPTION_KEY`,
-since nothing in it uses them, and the template doesn't give it them.
+since nothing in it uses them, and it must never have them: they decrypt
+people's sessions, and the sync copy reads mail through [index
+grants](index-grants.md) instead, under a key of their own. The template
+doesn't give it them, the template check fails if it names either, and the
+grant functions refuse to run in a process that holds one.
 
 `/` is the one path the Functions host answers by itself. In the answering copy
 the console route claims it. In the sync copy nothing does, so the host would
@@ -94,7 +98,7 @@ It costs one always-on replica at 0.5 vCPU and 1 GiB.
 | The identity sets are exact, not just allowed: the answering app carries both of its user-assigned identities and the sync app carries both the image-pull identity and its own, each once. Every template deploying the module passes it `acrPullIdentity.id` as the image-pull identity. | the same check |
 | No template outside the sync module grants or declares a Microsoft Graph application permission (a Graph Bicep resource, an app role assignment, required resource access, Graph's app id), and no template runs a deployment script. In the sync module a Graph resource is allowed only if it is granted to the sync identity. | the same check |
 | The check covers everything the templates deploy. It reads every `.bicep` file under `infra/`, at any depth, and fails on a module that isn't one of them (a registry, template-spec, JSON or out-of-tree module), on a `Microsoft.Resources` nested deployment, template spec or deployment stack, on an import from outside them, and on any Bicep extension outside the sync module. A grant passed down a module chain lands in a file it checks. Resource types are matched in any case, as Bicep matches them, so `microsoft.resources/deployments` or `microsoft.app/containerapps` is held to the same rules. | the same check |
-| The sync app has no ingress and no secrets, sets `MCP_RUN_MODE=sync` and turns the host's landing page off. It is deployed only behind `syncCopy`, which defaults to `false`. | the same check |
+| The sync app has no ingress and no secrets, names neither session store key (`MCP_SESSION_HMAC_KEY`, `MCP_DATA_ENCRYPTION_KEY`), sets `MCP_RUN_MODE=sync` and turns the host's landing page off. It is deployed only behind `syncCopy`, which defaults to `false`. | the same check |
 | The same holds in what the templates evaluate to, not only in how they're written. `infra/snapshots/` has `main` and `container-app` evaluated offline by `bicep snapshot` with every option at its default and with `syncCopy` on. Turning `syncCopy` on must add exactly the sync app and its own identity and leave every other resource unchanged, and the sync identity's resource id must appear in no other resource: nothing else carries it, grants to it or reads it. No snapshot may hold a Graph or `Microsoft.Resources` resource or an app role assignment. Bicep has already resolved every symbol, condition, module and `resourceId()` there, and types, keys and ids are compared without regard to case, so this half doesn't depend on reading Bicep source correctly. | the same check, on `infra/snapshots/*.snapshot.json`; CI's *Template Snapshots* job fails when a template no longer evaluates to its committed snapshot |
 
 `src/__tests__/syncIdentityCheck.test.ts` runs the check against copies of the

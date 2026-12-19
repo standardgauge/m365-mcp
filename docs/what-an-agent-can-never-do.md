@@ -25,7 +25,10 @@ An agent connected through this server can never:
    A deployment can run a second, sync-only copy with a managed identity of
    its own ([sync-only copy](sync-copy.md)). No agent can reach it: it has no
    tool, route or address, and CI fails if the app agents use is given that
-   identity or any application permission.
+   identity or any application permission. Where a deployment turns on [index
+   grants](index-grants.md), that copy reads the mail of people who opt in, as
+   them, through a second app registration that holds delegated `Mail.Read`,
+   no application permission, and no service account.
 2. **Hold more than the person it works for.** An agent key resolves to its
    owner's session and can only narrow it, to fewer services, more of them
    read-only, fewer SharePoint sites, or extra deny entries. An administrator can
@@ -54,6 +57,12 @@ An agent connected through this server can never:
    be read, for a file type that carries labels or an encrypted message, the item
    is refused. Users and agent keys can add labels; only an administrator removes
    the administrator's. See [sensitivity label blocking](sensitivity-labels.md).
+10. **Use an index grant, or read anyone's mail through one who hasn't opted
+   in.** Where index grants are on, a grant is read-only, has no bearer, tool or
+   route, and is used only by the copy that fills the index. Nobody's mail is
+   read after they opt out, sign out everywhere, leave, or reach the end of the
+   lifetime they chose. Only the person, signed in, can renew it, and using it
+   never extends it. See [index grants](index-grants.md).
 
 ## What gets recorded
 
@@ -80,6 +89,14 @@ These are gaps, stated so nobody reads them as covered.
 - **Conditional Access is evaluated at sign-in**, not each time an agent key is
   used, so a copied key keeps working from a non-compliant device until it is
   revoked or expires.
+- **Index grants, where they are on.** Conditional Access is evaluated when
+  the person consents, not each time the copy that fills the index uses their
+  grant, the same gap agent keys have. A person who picks "always" keeps their
+  grant until they opt out, sign out everywhere or leave. A token already
+  issued to a grant works for up to an hour after Entra disables the account.
+  And code running in that copy, from a compromised dependency or image, could
+  read every opted-in person's mail in full, past the window, the excluded
+  folders and the deny lists, though not send, write or delete.
 - **No DLP.** Nothing inspects content for regulated data before it reaches
   the model. Sensitivity label blocking (item 9) checks labels, not content, so
   unlabelled content is returned as Graph gives it to the user.
@@ -126,9 +143,9 @@ point to. It never means the requirement is met.
 | (a)(1) Access control | Delegated tokens only, so Graph applies each user's own permissions. Deny lists, per-service read-only, the SharePoint allow-list and agent keys narrow what an agent reaches below that. Blocked sensitivity labels keep labelled content from agents altogether. | Who has access to what in Microsoft 365 itself is the tenant's configuration, and labelling the content is the tenant's Purview programme. |
 | (a)(2)(i) Unique user identification | Every user signs in individually through Entra. Each device gets its own session, and each agent key is named on its audit rows. | None in the server. |
 | (a)(2)(ii) Emergency access procedure | Nothing specific. | Gap. Yours to define. |
-| (a)(2)(iii) Automatic logoff | 30-day absolute session cap; keys expire on their chosen lifetime; logout and key revocation end a session on every replica within 30 seconds while storage is reachable. | Gap: no idle timeout. |
+| (a)(2)(iii) Automatic logoff | 30-day absolute session cap; keys expire on their chosen lifetime; logout and key revocation end a session on every replica within 30 seconds while storage is reachable. An index grant ends on the lifetime the person chose, and signing out ends it too. | Gap: no idle timeout. An index grant set to "always" has no end date. |
 | (a)(2)(iv) Encryption and decryption | Access tokens and the token cache are AES-256-GCM encrypted at rest under a key held in Key Vault; session tokens are stored only as a keyed hash. The server stores no mail or file content. | Encryption of the content itself is Microsoft 365's. |
-| (b) Audit controls | Allowed and denied calls, authentication events and admin policy changes, to Log Analytics and Table Storage in your subscription. | Gap: writes fail open, and the table copy is not tamper-evident. |
+| (b) Audit controls | Allowed and denied calls, authentication events and admin policy changes, to Log Analytics and Table Storage in your subscription. A read through an index grant is refused when its audit row can't be written. | Gap: writes for people's own calls fail open, and the table copy is not tamper-evident. |
 | (c)(1) Integrity | Draft mode, read-only services and the outbound policy limit what an agent can change or send. Credential records are authenticated, so one moved or edited in storage fails to decrypt. | Gap: no integrity mechanism for content. Microsoft 365 is the system of record. |
 | (d) Person or entity authentication | Entra sign-in, with the tenant's own MFA and Conditional Access. An agent key acts only as its owner. | Gap: Conditional Access is not re-checked when a key is used. |
 | (e)(1) Transmission security | HTTPS only at the ingress; the storage account the full-stack template creates requires TLS 1.2 or later; Graph is called over HTTPS. | The leg from the MCP client to the model provider is outside the server. |

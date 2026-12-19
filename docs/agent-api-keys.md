@@ -26,6 +26,11 @@ call under it is made as that user and bounded by what they can reach.
 Everything in the README's authentication model still holds: no service
 account, no app-only Graph scope, no client-supplied user id.
 
+Keys are not [index grants](index-grants.md). A grant carries no bearer, can't
+be minted, held or used by an agent or a key, and is used only by the sync
+copy that fills an index. A key can't renew or create one: renewing takes the
+person's own console session and refuses a key.
+
 On top of the user's and the tenant's policy, a key carries its own:
 
 | Field | Meaning | Can only |

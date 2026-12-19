@@ -226,9 +226,19 @@ function aadBytes(aad: string): Buffer {
  * and aren't worth it at our scale.
  */
 export function encryptWithDek(plaintext: string, aad: string): EnvelopeCiphertext {
-  const dek = getDek();
+  return encryptWithKey(getDek(), plaintext, aad);
+}
+
+/**
+ * encryptWithDek under a key the caller holds instead of the DEK. For a store
+ * kept apart from the session store under its own key (the index grant store,
+ * services/indexGrants), so a holder of that key can't read sessions and the
+ * reverse.
+ */
+export function encryptWithKey(key: Buffer, plaintext: string, aad: string): EnvelopeCiphertext {
+  if (key.length !== 32) throw new Error('AES-256-GCM key must be 32 bytes');
   const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', dek, iv);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
   cipher.setAAD(aadBytes(aad));
   const enc = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const authTag = cipher.getAuthTag();
@@ -251,6 +261,12 @@ export function encryptWithDek(plaintext: string, aad: string): EnvelopeCipherte
  */
 export function decryptWithDek(envelope: EnvelopeCiphertext, aad: string): string {
   return decryptEnvelope(envelope, aadBytes(aad));
+}
+
+/** decryptWithDek under a key the caller holds (encryptWithKey). */
+export function decryptWithKey(key: Buffer, envelope: EnvelopeCiphertext, aad: string): string {
+  if (key.length !== 32) throw new Error('AES-256-GCM key must be 32 bytes');
+  return decryptEnvelope(envelope, aadBytes(aad), key);
 }
 
 /**
@@ -309,8 +325,8 @@ export function decryptWithDekMigrating(
   }
 }
 
-function decryptEnvelope(envelope: EnvelopeCiphertext, aad: Buffer | null): string {
-  const dek = getDek();
+function decryptEnvelope(envelope: EnvelopeCiphertext, aad: Buffer | null, key?: Buffer): string {
+  const dek = key ?? getDek();
   const iv = Buffer.from(envelope.iv, 'base64');
   const ciphertext = Buffer.from(envelope.ciphertext, 'base64');
   const authTag = Buffer.from(envelope.authTag, 'base64');

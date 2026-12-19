@@ -49,6 +49,7 @@ Both functions apply, in this order, before a body or a file is read:
 | Site allow-list | | The site must be on the list by id |
 | Deny-list | The folder's name, as `read_message` checks it | The file's path, as `read_file` checks it |
 | Sensitivity labels | The label Exchange stamps on the message | The label Graph reports, and the label inside the file's bytes (below) |
+| A grant's own bounds, when an [index grant](index-grants.md) hands them over | Junk Email, Deleted Items and Drafts are refused whole; a message received before the grant's window is `removed` before its label or body is read | |
 
 The allow-list is read more strictly than on the live path. A read tool treats
 an empty allow-list as every site. Here a site has to be on the list, so

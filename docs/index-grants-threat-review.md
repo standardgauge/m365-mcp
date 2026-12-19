@@ -1,10 +1,13 @@
 # Threat review: index grants
 
-Status: review of a proposal. December 2026. Nothing here is built except the
-sync copy's empty shell: its mode, its app and its own identity, with the build
-check that keeps that identity off the answering copy ([sync-only
-copy](sync-copy.md), threat model section 16). The shell holds no session, key
-or grant and reads nothing.
+Status: review of a proposal. December 2026. Built since: the sync copy's
+shell (its mode, its app and its own identity, with the build check that keeps
+that identity off the answering copy; [sync-only copy](sync-copy.md), threat
+model section 16), and the mail grants themselves with C3, C6, C7 and C12,
+this server's half of C9, and C10 except the sync copy refusing to start with
+the index off, which belongs with the switch that turns the index on ([index
+grants](index-grants.md), threat model section 18). The site identity, C4, C8,
+and the sync loop and console page that use grants are not built.
 
 **Result: not a pass.** The current design is much smaller than the one this
 review first looked at. This server now makes every call: nothing outside it

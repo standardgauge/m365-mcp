@@ -126,6 +126,46 @@ export function logAccess(input: AuditEntry): void {
   maybePurgeAuditLog();
 }
 
+/**
+ * An audit write that fails closed. Resolves once the row is in the auditLog
+ * table and rejects when it can't be written, or when no storage account is
+ * configured.
+ *
+ * logAccess fails open, which is the right trade for a person's own call. The
+ * sync copy reads mail for people who aren't present, so its reads use this
+ * and are refused when their row can't be written (services/indexGrants).
+ */
+export async function logAccessStrict(input: AuditEntry): Promise<void> {
+  if (!storageConfigured) throw new Error('No storage account is configured for the audit log');
+  const entry: AuditEntry = { ...input, ip: input.ip ?? currentClientAddress() };
+  const timestamp = new Date().toISOString();
+  const rowKey = makeReverseRowKey();
+  await ensureAuditTable();
+  await getAuditTable().createEntity({
+    partitionKey: entry.tenantId,
+    rowKey,
+    tenantId: entry.tenantId,
+    userId: entry.userId,
+    userEmail: entry.userEmail,
+    deviceLabel: entry.deviceLabel ?? null,
+    operation: entry.operation,
+    resource: entry.resource ?? null,
+    result: entry.result,
+    reason: entry.reason ?? null,
+    source: entry.source,
+    ip: entry.ip ?? null,
+    before: null,
+    after: null,
+    timestamp,
+  });
+  try {
+    sendToLogAnalytics(toLogAnalyticsRecord(entry, timestamp, rowKey));
+  } catch (err: unknown) {
+    console.error('[auditLog] Failed to queue audit entry for Log Analytics:', err instanceof Error ? err.message : err);
+  }
+  maybePurgeAuditLog();
+}
+
 // ── Retention ────────────────────────────────────────────────────────────────
 //
 // Rows older than AUDIT_LOG_RETENTION_DAYS are deleted by a purge that runs at

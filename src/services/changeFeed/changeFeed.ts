@@ -44,6 +44,7 @@ import { preferHeader, withImmutableIds, type GraphLike } from './immutableIds.j
 import { getPolicyRevision } from './policyRevision.js';
 import { GRANT_CONCURRENCY, limitToGrant } from './grantLimiter.js';
 import { holdGrant } from './grantLease.js';
+import { isExcludedFolder, isInWindow, type MailBounds } from '../mailBounds.js';
 
 /**
  * An index grant: a narrowed, read-only session the sync loop acts through for
@@ -56,6 +57,12 @@ export interface FeedGrant {
   ownerId: string;
   ownerEmail: string;
   graph: GraphLike;
+  /**
+   * The grant's own limits on the owner's mail: excluded folders are refused
+   * whole and mail outside the window is reported `removed`. Set by the grant
+   * (indexGrants/grantUse.ts), never by what the index sent.
+   */
+  bounds?: MailBounds;
 }
 
 export type FeedSource =
@@ -168,6 +175,9 @@ async function bindMailFolder(grant: FeedGrant, graph: GraphLike, folderId: stri
     if (status === 404 || status === 403) throw new ChangeFeedRefused('source-refused', 'the folder could not be read');
     throw err;
   }
+  if (grant.bounds && isExcludedFolder(grant.bounds, folderId, typeof folder?.id === 'string' ? folder.id : undefined)) {
+    throw new ChangeFeedRefused('source-refused', 'the folder is one a grant never reads');
+  }
   const name = typeof folder?.displayName === 'string' ? folder.displayName : '';
   // Read fresh each page, not from the tools' name cache: a folder renamed into
   // a denied name is refused from its next page. Read strictly, as above:
@@ -229,6 +239,8 @@ async function judgeMail(grant: FeedGrant, gate: LabelGate, graph: GraphLike, it
   for (const item of items) {
     if (typeof item?.id !== 'string' || item.id === '') continue;
     if (item['@removed']) changes.push({ id: item.id, change: 'removed' });
+    // Outside the grant's window: reported as gone, and its label isn't read.
+    else if (grant.bounds && !isInWindow(grant.bounds, item.receivedDateTime)) changes.push({ id: item.id, change: 'removed' });
     else candidates.push(item);
   }
   const kept = new Set((await gate.filterOutlookItems(graph, '/me/messages', candidates)).map((m) => m.id));
