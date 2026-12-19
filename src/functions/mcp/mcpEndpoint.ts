@@ -1239,10 +1239,14 @@ const tools: ToolDef[] = [
   },
   {
     name: 'read_message',
-    description: 'Fetch full email content including body, recipients, and metadata',
+    description: 'Fetch full email content including body, recipients, and metadata. Set includeHeaders to also return the message\u2019s internet headers (Received chain, authentication results, any header the sender added).',
     inputSchema: {
       type: 'object',
-      properties: { messageId: prop('string', 'Message ID'), mailboxId: prop('string', 'Mailbox (default: me)') },
+      properties: {
+        messageId: prop('string', 'Message ID'),
+        mailboxId: prop('string', 'Mailbox (default: me)'),
+        includeHeaders: prop('boolean', 'When true, add internetMessageHeaders: every { name, value } header Graph returns for the message, in order. Graph has headers only for messages that came in over SMTP, so a draft or a message you sent returns an empty list. Default false.'),
+      },
       required: ['messageId'],
     },
     handler: async (args, session) => {
@@ -1258,7 +1262,12 @@ const tools: ToolDef[] = [
         if (folderName && await isPathDenied(tenantId, denySubject, 'mail', folderName)) throw new ToolCallError('Access restricted by deny list');
       }
       await labelGate(session, 'read_message', denySubject).assertOutlookItem(graph, `${base}/messages/${args.messageId}`);
-      return msg;
+      // Graph leaves internetMessageHeaders out of a message's default properties, so ask for
+      // them on their own, and only once the deny list and label gate have passed.
+      if (args.includeHeaders !== true) return msg;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const withHeaders: any = await graph.api(`${base}/messages/${args.messageId}`).select('internetMessageHeaders').get();
+      return { ...msg, internetMessageHeaders: withHeaders.internetMessageHeaders ?? [] };
     },
   },
   {

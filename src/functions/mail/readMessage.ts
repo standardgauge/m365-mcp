@@ -19,6 +19,7 @@ async function readMessageHandler(
 
   const messageId = request.params['messageId'];
   const mailboxId = request.query.get('mailboxId') ?? 'me';
+  const includeHeaders = request.query.get('includeHeaders') === 'true';
 
   if (!messageId) {
     return { status: 400, jsonBody: { error: 'messageId path param is required' } };
@@ -54,6 +55,14 @@ async function readMessageHandler(
   const gate = new LabelGate({ tenantId: await getTenantId(userId), session: auth.session, subject: denySubject, operation: 'mail.get', source: 'http' });
   await gate.assertOutlookItem(graph, `${base}/messages/${messageId}`);
 
+  // Fetched separately, after both gates, so a refused message never has its headers read.
+  let internetMessageHeaders: Array<{ name: string; value: string }> | undefined;
+  if (includeHeaders) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const withHeaders: any = await graph.api(`${base}/messages/${messageId}`).select('internetMessageHeaders').get();
+    internetMessageHeaders = withHeaders.internetMessageHeaders ?? [];
+  }
+
   return {
     status: 200,
     jsonBody: {
@@ -76,6 +85,7 @@ async function readMessageHandler(
       importance: message.importance ?? 'normal',
       categories: message.categories ?? [],
       folderId: message.parentFolderId ?? null,
+      ...(internetMessageHeaders ? { internetMessageHeaders } : {}),
     },
   };
 }
