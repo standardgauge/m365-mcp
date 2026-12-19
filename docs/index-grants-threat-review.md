@@ -509,8 +509,8 @@ technicality. A new item belongs in the short list:
 
 Its gaps section gains three lines: Conditional Access doesn't see a grant's
 use (the same gap keys already have), it doesn't apply to the site identity at
-all, and a stolen site token can't be revoked, only waited out or cut off at
-the sites.
+all, and a stolen site token can't be revoked, only waited out for up to 24
+hours or cut off at the sites.
 
 **[Agent API keys](agent-api-keys.md).** "No service account, no app-only
 Graph scope" still holds for keys. It should say that grants are not keys: they
@@ -552,10 +552,14 @@ C7.
   the record. What remains: a person who picks "always" keeps their mail
   readable by the sync copy, through their own refreshing token, until they
   opt out, sign out everywhere or leave. Nothing ends it on a schedule.
-- **The site identity's residual.** With C4 in place, a token taken from the
-  identity reads the chosen sites for up to 24 hours from anywhere, and
-  Conditional Access doesn't apply. I'd accept it. The reader account it
-  replaced was worse on every count.
+- **The site identity's residual.** Accepted by the operator, 2026-12-18.
+  With C4 in place, a token taken from the identity reads the chosen sites for
+  up to 24 hours from anywhere, and Conditional Access doesn't apply. The
+  reach is the sites the firm chose, read-only, and no mailbox. The reader
+  account it replaced was worse on every count. The acceptance rests on C4
+  being built as written: the tripwire before each sync run and the alerts on
+  the identity's permissions. The published guarantee about application
+  permissions has to state the 24 hours (C11).
 - **The detection window without the alerts.** Decided by the operator,
   2026-12-17: a firm that hasn't set up both the Entra and the Exchange alerts
   can't turn the index on. There is no monthly or weekly residual to accept,
