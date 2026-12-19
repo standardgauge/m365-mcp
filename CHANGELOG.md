@@ -246,6 +246,44 @@ forward on its image alone.
   before. [docs/threat-model.md](docs/threat-model.md) section 12 covers the
   new surface. Adds the `pdfjs-dist` dependency.
 
+- Index grants ([docs/index-grants.md](docs/index-grants.md)), off unless
+  `MCP_INDEX_GRANTS_ENABLED=true`. A person who opts in lets the sync-only
+  copy read their mail for a retrieval index, through a separate app
+  registration that carries delegated `Mail.Read` and nothing else
+  (`MCP_INDEX_GRANT_CLIENT_ID`, `MCP_INDEX_GRANT_CLIENT_SECRET`,
+  `MCP_INDEX_GRANT_REDIRECT_URI`). The refresh token is kept in `IndexGrants`
+  under a key of its own (`MCP_INDEX_GRANT_KEY`), never a session store key. A
+  grant has no bearer, route or tool: only the sync copy's own loop opens one,
+  in a process that holds neither session store key, and every read goes
+  through a Graph client that sends only GET requests for the owner's own mail.
+  Junk Email, Deleted Items, Drafts and mail older than
+  `MCP_INDEX_MAIL_WINDOW_DAYS` are never read. The person picks 14, 30, 90, 180
+  or 365 days or always; only they can renew, and use never extends it. A grant
+  ends on opt-out, sign-out everywhere (logout ends it before the sessions),
+  Entra refusing its token, expiry, a stop the index reports, a mismatched
+  opt-in number, 14 days without a sync, or a token carrying more than
+  `Mail.Read`. An append-only stop record (`IndexGrantStops`) is checked before
+  every read, so a restored grant row stays refused. Reads fail closed on the
+  stop record, on their audit row and on a per-person daily cap
+  (`MCP_INDEX_GRANT_DAILY_OPERATIONS`, `IndexGrantUsage`). The console page and
+  the sync loop that use grants are not part of this release. With the setting
+  off, behaviour, routes and the tool list are unchanged, every grant function
+  refuses before it reaches storage or Entra, and the image refuses to start as
+  the sync copy. Renewing a grant takes a fresh consent from the person, so the
+  answering copy never decrypts a stored grant.
+- The sync app's template sets `MCP_INDEX_GRANTS_ENABLED=true`, because the
+  image no longer starts in sync mode without it.
+- The sync identity check now fails if the sync app's template or snapshot
+  names `MCP_DATA_ENCRYPTION_KEY` or `MCP_SESSION_HMAC_KEY`.
+
+### Changed
+
+- The change feed's cursors are encrypted under `MCP_INDEX_GRANT_KEY` instead
+  of the session store's data key, so the sync copy that runs the feed needs
+  no session store key. The feed has no caller yet, so no stored cursor is
+  affected. The change feed and the batch read take a grant's own bounds (its
+  window and excluded folders) when a grant hands them over.
+
 ### Fixed
 
 - `read_file` and `read_onedrive_file` decoded every file typed

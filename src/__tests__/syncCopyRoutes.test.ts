@@ -92,7 +92,8 @@ const answerEnv = (): NodeJS.ProcessEnv => ({
 
 describe('function loader', () => {
   const answer = load(answerEnv());
-  const sync = load({ MCP_RUN_MODE: 'sync' });
+  const syncEnv = (): NodeJS.ProcessEnv => ({ MCP_RUN_MODE: 'sync', MCP_INDEX_GRANTS_ENABLED: 'true' });
+  const sync = load(syncEnv());
 
   describe('answering copy (default)', () => {
     it('loads every file under functions/, as the glob it replaces did', () => {
@@ -160,8 +161,14 @@ describe('function loader', () => {
     });
 
     it('tolerates surrounding whitespace in the setting', () => {
-      expect(load({ MCP_RUN_MODE: ' sync\n' }).modules).toEqual(['health']);
+      expect(load({ ...syncEnv(), MCP_RUN_MODE: ' sync\n' }).modules).toEqual(['health']);
     });
+  });
+
+  it('refuses to load the sync copy while index grants are off, registering nothing (C10)', () => {
+    registrations.length = 0;
+    expect(() => load({ MCP_RUN_MODE: 'sync' })).toThrow(/MCP_INDEX_GRANTS_ENABLED/);
+    expect(registrations).toEqual([]);
   });
 
   describe('unknown mode', () => {

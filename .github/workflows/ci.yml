@@ -372,13 +372,14 @@ jobs:
       # that exists. The exception is /, which the Functions host answers
       # itself: with its landing page off it sends an empty 204 and runs no
       # function, so that is what is required there. An unknown mode must stop
-      # the container before the host.
+      # the container before the host, and so must sync mode with index grants
+      # off (threat review C10).
       - name: Sync copy serves /health and nothing else
         run: |
           set -euo pipefail
           SYNC=m365-mcp-sync
-          # The two settings infra/sync-copy.bicep gives the sync app, and no keys.
-          docker run -d --name "$SYNC" -p 8081:8080 -e MCP_RUN_MODE=sync -e AzureWebJobsDisableHomepage=true "$IMAGE"
+          # The settings infra/sync-copy.bicep gives the sync app, and no keys.
+          docker run -d --name "$SYNC" -p 8081:8080 -e MCP_RUN_MODE=sync -e MCP_INDEX_GRANTS_ENABLED=true -e AzureWebJobsDisableHomepage=true "$IMAGE"
           trap 'docker logs "$SYNC" 2>&1 | tail -n 50; docker rm -f "$SYNC" >/dev/null' EXIT
           for i in $(seq 1 60); do
             if body=$(curl -fsS --max-time 5 http://localhost:8081/health 2>/dev/null); then break; fi
@@ -411,6 +412,12 @@ jobs:
           set -e
           [ "$code" -ne 0 ] && [ "$code" -ne 124 ] && echo "$out" | grep -q "FATAL: MCP_RUN_MODE is 'Sync'" \
             || { echo "::error::an unknown MCP_RUN_MODE did not stop the container (exit $code)"; echo "$out" | tail -n 20; exit 1; }
+          set +e
+          out=$(timeout 120 docker run --rm -e MCP_RUN_MODE=sync -e AzureWebJobsDisableHomepage=true "$IMAGE" 2>&1)
+          code=$?
+          set -e
+          [ "$code" -ne 0 ] && [ "$code" -ne 124 ] && echo "$out" | grep -q "FATAL: MCP_RUN_MODE is sync but MCP_INDEX_GRANTS_ENABLED is not true" \
+            || { echo "::error::sync mode with index grants off did not stop the container (exit $code)"; echo "$out" | tail -n 20; exit 1; }
 
       # format: "text" parses untrusted files in a child process run under the
       # Node permission model, reading pdf.js from the image's own

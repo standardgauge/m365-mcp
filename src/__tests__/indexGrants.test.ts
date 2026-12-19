@@ -1,0 +1,820 @@
+/**
+ * Index grants (services/indexGrants): a person's opt-in that lets the sync
+ * copy read their mail for an outside index, through a separate registration
+ * that carries delegated Mail.Read only.
+ *
+ * What these tests hold:
+ *  - with the feature off, nothing runs and nothing is written;
+ *  - a grant can't be used from anywhere but the sync copy's own loop, and
+ *    not by a process holding a session store key;
+ *  - a grant is refused for any write and for anything but its owner's mail,
+ *    and never reads Junk, Deleted Items, Drafts or mail outside the window;
+ *  - a grant is refused after every way it can end: opt-out, sign-out
+ *    everywhere, departure (Entra refusing the token), expiry, a stop the
+ *    index reports, an opt-in number that doesn't match, 14 days without a
+ *    sync, and a registration that issues more than Mail.Read. A copy of the
+ *    row restored from a backup stays refused;
+ *  - every read fails closed when the stop record, the audit row or the
+ *    day's count can't be written or read.
+ */
+import { jest } from '@jest/globals';
+import { randomBytes } from 'crypto';
+import { readdirSync, readFileSync } from 'fs';
+import { join } from 'path';
+
+jest.mock('@azure/data-tables', () => jest.requireActual<{ dataTablesModule: unknown }>('./fixtures/memoryTables').dataTablesModule);
+jest.mock('../services/telemetry.js', () => ({}));
+
+process.env.AZURE_STORAGE_CONNECTION_STRING = 'UseDevelopmentStorage=true';
+process.env.AZURE_TENANT_ID = 'tenant-a';
+
+import { memoryTables } from './fixtures/memoryTables';
+import {
+  GrantRefused,
+  INDEX_GRANTS_ENV,
+  GRANT_KEY_ENV,
+  GRANT_CLIENT_ID_ENV,
+  GRANT_CLIENT_SECRET_ENV,
+  GRANT_REDIRECT_URI_ENV,
+  MAIL_WINDOW_DAYS_ENV,
+  DAILY_OPERATIONS_ENV,
+  type GrantLifetime,
+} from '../services/indexGrants/config.js';
+import { grantConsentUrl, redeemGrantConsent, refreshGrantToken, setGrantTokenFetchForTests, type RedeemedConsent } from '../services/indexGrants/grantRegistration.js';
+import {
+  createGrant,
+  describeGrant,
+  endGrant,
+  endGrantsForOwner,
+  loadGrantSecret,
+  noteGrantSyncSucceeded,
+  recordIndexStop,
+  renewGrant,
+  resetGrantStoreForTests,
+  storeRotatedToken,
+} from '../services/indexGrants/grantStore.js';
+import { confirmStop, readStops, resetStopRecordForTests, writeStop } from '../services/indexGrants/stopRecord.js';
+import { grantOperationsToday, reserveGrantOperation, resetUsageForTests } from '../services/indexGrants/usage.js';
+import { openGrantForSync, restrictToOwnMail, setGrantGraphFactoryForTests } from '../services/indexGrants/grantUse.js';
+import { setEnabledServices } from '../services/serviceSettings.js';
+
+const TENANT = 'tenant-a';
+const OWNER = '11111111-1111-1111-1111-111111111111';
+const OTHER = '22222222-2222-2222-2222-222222222222';
+const DAY = 24 * 60 * 60 * 1000;
+const T0 = Date.parse('2026-12-01T00:00:00Z');
+const DEK = randomBytes(32).toString('hex');
+const HMAC = randomBytes(32).toString('hex');
+
+// ── Environment ──
+
+function baseEnv(): void {
+  process.env[INDEX_GRANTS_ENV] = 'true';
+  process.env[GRANT_KEY_ENV] = randomBytes(32).toString('hex');
+  process.env.AZURE_CLIENT_ID = 'main-registration';
+  process.env[GRANT_CLIENT_ID_ENV] = 'grant-registration';
+  process.env[GRANT_CLIENT_SECRET_ENV] = 'grant-secret';
+  process.env[GRANT_REDIRECT_URI_ENV] = 'https://mcp.example.com/api/index/grant/callback';
+  process.env[MAIL_WINDOW_DAYS_ENV] = '365';
+  process.env.MCP_CHANGE_FEED_ENABLED = 'true';
+  process.env.INDEX_SYNC_ENABLED = 'true';
+  delete process.env[DAILY_OPERATIONS_ENV];
+}
+
+/** The answering copy: answers people, holds both session store keys. */
+function asAnsweringCopy(): void {
+  delete process.env.MCP_RUN_MODE;
+  process.env.MCP_SESSION_HMAC_KEY = HMAC;
+  process.env.MCP_DATA_ENCRYPTION_KEY = DEK;
+}
+
+/** The sync copy: no session store key. */
+function asSyncCopy(): void {
+  process.env.MCP_RUN_MODE = 'sync';
+  delete process.env.MCP_SESSION_HMAC_KEY;
+  delete process.env.MCP_DATA_ENCRYPTION_KEY;
+}
+
+// ── A fake Entra token endpoint ──
+
+interface Entra {
+  requests: URLSearchParams[];
+  /** Refresh tokens Entra still honours. */
+  live: Set<string>;
+  scope: string;
+  idClaims: { oid: string; tid: string };
+  status?: number;
+  error?: string;
+}
+
+let entra: Entra;
+
+function installEntra(): void {
+  entra = { requests: [], live: new Set(), scope: 'https://graph.microsoft.com/Mail.Read openid offline_access', idClaims: { oid: OWNER, tid: TENANT } };
+  setGrantTokenFetchForTests(async (_url, body) => {
+    entra.requests.push(body);
+    if (entra.status) return { status: entra.status, json: { error: entra.error } };
+    if (body.get('grant_type') === 'authorization_code') {
+      const rt = `rt-${randomBytes(6).toString('hex')}`;
+      entra.live.add(rt);
+      const idToken = `x.${Buffer.from(JSON.stringify(entra.idClaims)).toString('base64url')}.y`;
+      return { status: 200, json: { access_token: 'at', refresh_token: rt, id_token: idToken, scope: entra.scope } };
+    }
+    const rt = body.get('refresh_token') ?? '';
+    if (!entra.live.has(rt)) return { status: 400, json: { error: 'invalid_grant' } };
+    entra.live.delete(rt);
+    const next = `rt-${randomBytes(6).toString('hex')}`;
+    entra.live.add(next);
+    return { status: 200, json: { access_token: `at-${next}`, refresh_token: next, scope: entra.scope } };
+  });
+}
+
+function refreshes(): number {
+  return entra.requests.filter((b) => b.get('grant_type') === 'refresh_token').length;
+}
+
+// ── A fake mailbox behind Graph ──
+
+interface Call { path: string; method: string }
+let calls: Call[];
+
+const NOW_MS = () => clockMs;
+let clockMs = T0;
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+function graphError(statusCode: number): Error {
+  return Object.assign(new Error(`Graph ${statusCode}`), { statusCode });
+}
+
+const FOLDERS: Record<string, { id: string; name: string }> = {
+  inbox: { id: 'inbox1', name: 'Inbox' },
+  inbox1: { id: 'inbox1', name: 'Inbox' },
+  junkemail: { id: 'junk1', name: 'Junk Email' },
+  junk1: { id: 'junk1', name: 'Junk Email' },
+  deleteditems: { id: 'deleted1', name: 'Deleted Items' },
+  deleted1: { id: 'deleted1', name: 'Deleted Items' },
+  drafts: { id: 'drafts1', name: 'Drafts' },
+  drafts1: { id: 'drafts1', name: 'Drafts' },
+};
+
+function messages(): Record<string, { parentFolderId: string; receivedDateTime: string }> {
+  return {
+    'm-new': { parentFolderId: 'inbox1', receivedDateTime: iso(T0 - DAY) },
+    'm-old': { parentFolderId: 'inbox1', receivedDateTime: iso(T0 - 400 * DAY) },
+  };
+}
+
+function route(path: string): unknown {
+  let m = /^\/me\/mailFolders\/([^/?]+)$/.exec(path);
+  if (m) {
+    const f = Object.prototype.hasOwnProperty.call(FOLDERS, decodeURIComponent(m[1])) ? FOLDERS[decodeURIComponent(m[1])] : undefined;
+    if (!f) throw graphError(404);
+    return { id: f.id, displayName: f.name };
+  }
+  m = /^\/me\/messages\/([^/?]+)$/.exec(path);
+  if (m) {
+    const msg = messages()[decodeURIComponent(m[1])];
+    if (!msg) throw graphError(404);
+    return { id: m[1], ...msg, subject: 'Quarterly numbers', body: { contentType: 'text', content: 'The numbers are in the attached sheet.' } };
+  }
+  if (/\/v1\.0\/me\/mailFolders\/inbox1\/messages\/delta/.test(path)) {
+    return {
+      value: Object.entries(messages()).map(([id, msg]) => ({ id, lastModifiedDateTime: msg.receivedDateTime, receivedDateTime: msg.receivedDateTime })),
+      '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox1/messages/delta?$deltatoken=1',
+    };
+  }
+  throw new Error(`unexpected Graph path ${path}`);
+}
+
+function fakeGraph() {
+  return {
+    api(path: string) {
+      const run = (method: string) => {
+        calls.push({ path, method });
+        try {
+          return Promise.resolve(route(path));
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      };
+      const chain: Record<string, unknown> = {
+        header: () => chain,
+        select: () => chain,
+        expand: () => chain,
+        top: () => chain,
+        get: () => run('GET'),
+        post: () => run('POST'),
+        patch: () => run('PATCH'),
+        put: () => run('PUT'),
+        delete: () => run('DELETE'),
+      };
+      return chain;
+    },
+  } as never;
+}
+
+// ── Helpers ──
+
+let optIn = 10;
+
+async function consent(owner = OWNER): Promise<RedeemedConsent> {
+  entra.idClaims = { oid: owner, tid: TENANT };
+  return redeemGrantConsent({ code: 'code', codeVerifier: 'verifier', expect: { tenantId: TENANT, userId: owner } });
+}
+
+async function optInGrant(opts: { lifetime?: GrantLifetime; owner?: string; number?: number } = {}) {
+  asAnsweringCopy();
+  const owner = opts.owner ?? OWNER;
+  optIn = opts.number ?? optIn + 1;
+  const view = await createGrant({ owner: { userId: owner, email: 'owner@fabrikam.com' }, consent: await consent(owner), lifetime: opts.lifetime ?? '90d', optInNumber: optIn, now: clockMs });
+  asSyncCopy();
+  return view;
+}
+
+function open(over: { optInNumber?: number; ownerId?: string } = {}) {
+  asSyncCopy();
+  return openGrantForSync({ ownerId: over.ownerId ?? OWNER, optInNumber: over.optInNumber ?? optIn, now: NOW_MS });
+}
+
+async function refusal(p: Promise<unknown>): Promise<string> {
+  try {
+    await p;
+  } catch (err) {
+    if (err instanceof GrantRefused) return err.reason;
+    throw err;
+  }
+  throw new Error('expected a refusal');
+}
+
+const INBOX = { folderId: 'inbox1' };
+
+function grantRows() {
+  return memoryTables.rows('IndexGrants');
+}
+
+beforeEach(async () => {
+  memoryTables.clear();
+  memoryTables.beforeWrite = null;
+  memoryTables.beforeGet = null;
+  memoryTables.beforeList = null;
+  resetGrantStoreForTests();
+  resetStopRecordForTests();
+  resetUsageForTests();
+  baseEnv();
+  asAnsweringCopy();
+  installEntra();
+  calls = [];
+  clockMs = T0;
+  setGrantGraphFactoryForTests(() => fakeGraph());
+  await setEnabledServices(TENANT, ['mail', 'calendar', 'sharepoint', 'onedrive']);
+});
+
+afterAll(() => {
+  setGrantTokenFetchForTests();
+  setGrantGraphFactoryForTests();
+});
+
+// ── Off by default ──
+
+describe('with grants off', () => {
+  it('refuses every entry point and writes nothing', async () => {
+    const c = await consent();
+    delete process.env[INDEX_GRANTS_ENV];
+    entra.requests = [];
+    const tablesBefore = [...memoryTables.tables.keys()].sort();
+    expect(await refusal(createGrant({ owner: { userId: OWNER, email: 'o@fabrikam.com' }, consent: c, lifetime: '90d', optInNumber: 1 }))).toBe('disabled');
+    expect(await refusal(describeGrant(undefined, OWNER))).toBe('disabled');
+    expect(await refusal(endGrantsForOwner(undefined, OWNER))).toBe('disabled');
+    expect(await refusal(redeemGrantConsent({ code: 'c', codeVerifier: 'v', expect: { tenantId: TENANT, userId: OWNER } }))).toBe('disabled');
+    expect(() => grantConsentUrl({ state: 'a'.repeat(16), codeChallenge: 'b'.repeat(43) })).toThrow(GrantRefused);
+    expect(await refusal(renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: c, lifetime: '90d', optInNumber: 2 }))).toBe('disabled');
+    expect(await refusal(endGrant(undefined, OWNER, 'opted-out'))).toBe('disabled');
+    expect(await refusal(recordIndexStop(undefined, OWNER, 2))).toBe('disabled');
+    expect(await refusal(grantOperationsToday(TENANT, OWNER))).toBe('disabled');
+    expect(await refusal(readStops(TENANT, OWNER))).toBe('disabled');
+    expect(await refusal(writeStop(TENANT, OWNER, { kind: 'stop', reason: 'admin', source: 'server', coversThrough: 1 }))).toBe('disabled');
+    expect(await refusal(confirmStop(TENANT, OWNER, `${'0'.repeat(15)}_${'a'.repeat(16)}`))).toBe('disabled');
+    asSyncCopy();
+    expect(await refusal(openGrantForSync({ ownerId: OWNER, optInNumber: 1 }))).toBe('disabled');
+    expect(await refusal(loadGrantSecret(TENANT, OWNER))).toBe('disabled');
+    expect(await refusal(storeRotatedToken(TENANT, OWNER, 'ig1_x', undefined, 'rt'))).toBe('disabled');
+    expect(await refusal(noteGrantSyncSucceeded(TENANT, OWNER, 'ig1_x'))).toBe('disabled');
+    expect(await refusal(reserveGrantOperation(TENANT, OWNER))).toBe('disabled');
+    expect(await refusal(refreshGrantToken('rt'))).toBe('disabled');
+    expect([...memoryTables.tables.keys()].sort()).toEqual(tablesBefore);
+    expect(entra.requests).toHaveLength(0);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+// ── Who can use one ──
+
+describe('only the sync copy can use a grant', () => {
+  it('the answering copy can create one and can\'t open it or read its token', async () => {
+    await optInGrant();
+    asAnsweringCopy();
+    expect(await refusal(openGrantForSync({ ownerId: OWNER, optInNumber: optIn }))).toBe('not-sync-copy');
+    expect(await refusal(loadGrantSecret(TENANT, OWNER))).toBe('not-sync-copy');
+    expect(refreshes()).toBe(0);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('a sync copy holding either session store key is refused', async () => {
+    await optInGrant();
+    for (const [name, value] of [['MCP_DATA_ENCRYPTION_KEY', DEK], ['MCP_SESSION_HMAC_KEY', HMAC]]) {
+      asSyncCopy();
+      process.env[name] = value;
+      expect(await refusal(openGrantForSync({ ownerId: OWNER, optInNumber: optIn }))).toBe('session-key-present');
+    }
+    expect(refreshes()).toBe(0);
+  });
+
+  it('an unknown run mode is refused', async () => {
+    await optInGrant();
+    process.env.MCP_RUN_MODE = 'syncc';
+    expect(await refusal(openGrantForSync({ ownerId: OWNER, optInNumber: optIn }))).toBe('not-sync-copy');
+  });
+
+  it('no bearer or token is handed out, and the stored token is encrypted', async () => {
+    const view = await optInGrant();
+    const issued = [...entra.live][0];
+    expect(JSON.stringify(view)).not.toContain(issued);
+    asAnsweringCopy();
+    expect(JSON.stringify(await describeGrant(undefined, OWNER))).not.toContain(issued);
+    expect(JSON.stringify(grantRows())).not.toContain(issued);
+  });
+
+  it('a grant row edited in storage to live longer fails authentication', async () => {
+    await optInGrant({ lifetime: '14d' });
+    const row = grantRows()[0];
+    memoryTables.table('IndexGrants').set(`${row.partitionKey}\u0000${row.rowKey}`, { ...row, lifetime: 'always' });
+    expect(await refusal(open())).toBe('record-unavailable');
+    expect(refreshes()).toBe(0);
+  });
+});
+
+// ── The separate registration ──
+
+describe('the grant registration', () => {
+  it('must not be the registration people sign in through', async () => {
+    process.env[GRANT_CLIENT_ID_ENV] = process.env.AZURE_CLIENT_ID;
+    expect(await refusal(redeemGrantConsent({ code: 'c', codeVerifier: 'v', expect: { tenantId: TENANT, userId: OWNER } }))).toBe('misconfigured');
+  });
+
+  it('the grant key must not be a session store key', async () => {
+    process.env[GRANT_KEY_ENV] = DEK;
+    const c = await consent();
+    expect(await refusal(createGrant({ owner: { userId: OWNER, email: 'o@fabrikam.com' }, consent: c, lifetime: '90d', optInNumber: 1 }))).toBe('misconfigured');
+  });
+
+  it('asks Entra for Mail.Read and nothing else', () => {
+    const url = new URL(grantConsentUrl({ state: 'a'.repeat(16), codeChallenge: 'b'.repeat(43) }));
+    expect(url.searchParams.get('client_id')).toBe('grant-registration');
+    expect(url.searchParams.get('scope')).toBe('openid offline_access https://graph.microsoft.com/Mail.Read');
+    expect(url.searchParams.get('code_challenge_method')).toBe('S256');
+  });
+
+  it('refuses a consent that carries more than Mail.Read', async () => {
+    entra.scope = 'https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Mail.Send offline_access';
+    expect(await refusal(consent())).toBe('scope-refused');
+    entra.scope = 'https://graph.microsoft.com/Mail.ReadWrite offline_access';
+    expect(await refusal(consent())).toBe('scope-refused');
+  });
+
+  it('refuses a consent given by someone else', async () => {
+    entra.idClaims = { oid: OTHER, tid: TENANT };
+    expect(await refusal(redeemGrantConsent({ code: 'c', codeVerifier: 'v', expect: { tenantId: TENANT, userId: OWNER } }))).toBe('identity-mismatch');
+  });
+
+  it('stores only a consent this server redeemed, for the person it names', async () => {
+    const forged = { tenantId: TENANT, ownerId: OWNER, scopes: ['Mail.Read'] } as RedeemedConsent;
+    expect(await refusal(createGrant({ owner: { userId: OWNER, email: 'o@fabrikam.com' }, consent: forged, lifetime: '90d', optInNumber: 1 }))).toBe('identity-mismatch');
+    const others = await consent(OTHER);
+    expect(await refusal(createGrant({ owner: { userId: OWNER, email: 'o@fabrikam.com' }, consent: others, lifetime: '90d', optInNumber: 1 }))).toBe('identity-mismatch');
+    expect(memoryTables.tables.has('IndexGrants') ? grantRows() : []).toHaveLength(0);
+  });
+});
+
+// ── Reading ──
+
+describe('reading through a grant', () => {
+  it('reads the owner\'s mail inside the window, with GET requests only', async () => {
+    await optInGrant();
+    const session = await open();
+    const page = await session.readChanges(INBOX);
+    expect(page.changes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'm-new', change: 'upsert' }),
+      { id: 'm-old', change: 'removed' },
+    ]));
+    const read = await session.batchRead(INBOX, ['m-new', 'm-old']);
+    expect(read[0]).toEqual(expect.objectContaining({ itemId: 'm-new', outcome: 'changed' }));
+    expect(read[1]).toEqual({ itemId: 'm-old', outcome: 'removed' });
+    expect(await session.batchCheck(INBOX, ['m-new', 'm-old'])).toEqual([
+      { itemId: 'm-new', outcome: 'allowed' },
+      { itemId: 'm-old', outcome: 'removed' },
+    ]);
+    // The old message's body was never fetched.
+    expect(calls.filter((c) => c.path === '/me/messages/m-old').length).toBe(2);
+    expect(calls.every((c) => c.method === 'GET')).toBe(true);
+    expect(calls.every((c) => /^(\/me\/|https:\/\/graph\.microsoft\.com\/v1\.0\/me\/)/.test(c.path))).toBe(true);
+  });
+
+  it('writes an audit row naming the grant for every operation', async () => {
+    const view = await optInGrant();
+    const session = await open();
+    await session.readChanges(INBOX);
+    await session.batchRead(INBOX, ['m-new']);
+    const ops = memoryTables.rows('auditLog').filter((r) => String(r.operation).startsWith('index.grant_')).map((r) => [r.operation, r.reason, r.source]);
+    expect(ops).toEqual(expect.arrayContaining([
+      ['index.grant_open', `grant ${view.grantId}`, 'sync'],
+      ['index.grant_changes', `grant ${view.grantId}`, 'sync'],
+      ['index.grant_read', `grant ${view.grantId}`, 'sync'],
+    ]));
+  });
+
+  it('never reads Junk, Deleted Items or Drafts, by name or by id', async () => {
+    await optInGrant();
+    const session = await open();
+    calls = [];
+    for (const folderId of ['junkemail', 'junk1', 'deleteditems', 'deleted1', 'drafts', 'drafts1', 'JunkEmail']) {
+      expect(await refusal(session.readChanges({ folderId }))).toBe('folder-refused');
+      expect(await refusal(session.batchRead({ folderId }, ['m-new']))).toBe('folder-refused');
+    }
+    expect(calls.filter((c) => /junk|deleted|drafts/i.test(c.path))).toHaveLength(0);
+  });
+
+  it('lets the sync loop note a success without moving the expiry', async () => {
+    const view = await optInGrant({ lifetime: '14d' });
+    clockMs = T0 + 3 * DAY;
+    await noteGrantSyncSucceeded(undefined, OWNER, view.grantId, clockMs);
+    asAnsweringCopy();
+    const after = await describeGrant(undefined, OWNER);
+    expect(after?.lastSyncAt).toBe(iso(T0 + 3 * DAY));
+    expect(after?.expiresAt).toBe(view.expiresAt);
+  });
+});
+
+describe('the grant\'s Graph client', () => {
+  const graph = () => {
+    calls = [];
+    return restrictToOwnMail(fakeGraph(), OWNER);
+  };
+
+  it('refuses every write before it is sent', async () => {
+    for (const method of ['post', 'patch', 'put', 'delete', 'update', 'del', 'create', 'putStream'] as const) {
+      const req = graph().api('/me/messages/m-new') as unknown as Record<string, () => unknown>;
+      expect(() => req[method]()).toThrow(expect.objectContaining({ reason: 'write-refused' }));
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('refuses everything but the owner\'s mail before it is sent', () => {
+    for (const path of [
+      '/me/sendMail',
+      '/me/messages/m-new/send',
+      '/me/messages/m-new/attachments',
+      '/me/events',
+      '/me/drive/root/children',
+      '/me/contacts',
+      `/users/${OTHER}/messages`,
+      `/users/${OTHER}/mailFolders/inbox/messages/delta`,
+      '/sites/site-1/drives',
+      '/drives/d1/root/delta',
+      '/$batch',
+      '/users',
+      'https://graph.microsoft.com/beta/me/messages',
+      'https://evil.example/v1.0/me/messages',
+      'https://graph.microsoft.com:8443/v1.0/me/messages',
+      '/me/mailFolders/inbox1/childFolders',
+      '/me/mailFolders/inbox1/messages/m-new/move',
+    ]) {
+      expect(() => graph().api(path)).toThrow(expect.objectContaining({ reason: 'service-refused' }));
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('allows the owner\'s folders, messages and delta links', async () => {
+    const g = graph();
+    for (const path of [
+      '/me/mailFolders/inbox1',
+      '/me/messages/m-new',
+      `/users/${OWNER}/mailFolders/inbox1/messages/delta`,
+      'https://graph.microsoft.com/v1.0/me/mailFolders/inbox1/messages/delta?$deltatoken=1',
+      "https://graph.microsoft.com/v1.0/me/mailFolders('inbox1')/messages/microsoft.graph.delta()",
+    ]) {
+      expect(() => g.api(path)).not.toThrow();
+    }
+  });
+});
+
+// ── How it ends ──
+
+describe('a grant is refused after every way it can end', () => {
+  /** Put a grant row back as it was, as a restored backup would. */
+  function restore(row: Record<string, unknown>) {
+    const t = memoryTables.tables.get('IndexGrants')!;
+    t.set(`${String(row.partitionKey)}\u0000${String(row.rowKey)}`, row as never);
+  }
+
+  it('opting out', async () => {
+    await optInGrant();
+    const backup = grantRows()[0];
+    const session = await open();
+    asAnsweringCopy();
+    await endGrant(undefined, OWNER, 'opted-out');
+    expect(await describeGrant(undefined, OWNER)).toBeNull();
+    asSyncCopy();
+    calls = [];
+    // An open session stops at its next operation, before any Graph request.
+    expect(await refusal(session.readChanges(INBOX))).toBe('stopped');
+    expect(calls).toHaveLength(0);
+    expect(await refusal(open())).toBe('not-found');
+    // A backup of the grant table taken before the stop is still refused.
+    restore(backup);
+    expect(await refusal(open())).toBe('stopped');
+    expect(refreshes()).toBe(1);
+    const stop = (await readStops(TENANT, OWNER)).find((s) => s.reason === 'opted-out');
+    expect(stop).toEqual(expect.objectContaining({ kind: 'stop', coversThrough: optIn, confirmed: false }));
+  });
+
+  it('signing out everywhere', async () => {
+    await optInGrant();
+    const backup = grantRows()[0];
+    asAnsweringCopy();
+    await endGrantsForOwner(undefined, OWNER);
+    expect(await refusal(open())).toBe('not-found');
+    restore(backup);
+    expect(await refusal(open())).toBe('stopped');
+    expect(refreshes()).toBe(0);
+  });
+
+  it('leaving the firm, or anything else that makes Entra refuse the token', async () => {
+    await optInGrant();
+    entra.live.clear();
+    expect(await refusal(open())).toBe('refresh-refused');
+    asAnsweringCopy();
+    expect(await describeGrant(undefined, OWNER)).toBeNull();
+    expect((await readStops(TENANT, OWNER)).map((s) => s.reason)).toContain('refresh-refused');
+  });
+
+  it('the chosen lifetime running out, which use never extends', async () => {
+    const view = await optInGrant({ lifetime: '14d' });
+    for (let day = 1; day <= 13; day++) {
+      clockMs = T0 + day * DAY;
+      const s = await open();
+      await s.batchCheck(INBOX, ['m-new']);
+      await noteGrantSyncSucceeded(undefined, OWNER, view.grantId, clockMs);
+    }
+    clockMs = T0 + 14 * DAY;
+    expect(await refusal(open())).toBe('expired');
+    asAnsweringCopy();
+    expect(await describeGrant(undefined, OWNER)).toBeNull();
+  });
+
+  it('expiry is checked before every operation, not only at open', async () => {
+    await optInGrant({ lifetime: '14d' });
+    clockMs = T0 + 14 * DAY - 1000;
+    const session = await open();
+    clockMs = T0 + 14 * DAY;
+    calls = [];
+    expect(await refusal(session.batchRead(INBOX, ['m-new']))).toBe('expired');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('"always" has no end date and still ends every other way', async () => {
+    const view = await optInGrant({ lifetime: 'always' });
+    expect(view.expiresAt).toBeNull();
+    for (let day = 10; day <= 400; day += 10) {
+      clockMs = T0 + day * DAY;
+      await open();
+      await noteGrantSyncSucceeded(undefined, OWNER, view.grantId, clockMs);
+    }
+    asAnsweringCopy();
+    await endGrantsForOwner(undefined, OWNER);
+    expect(await refusal(open())).toBe('not-found');
+  });
+
+  it('14 days without a successful sync', async () => {
+    await optInGrant({ lifetime: 'always' });
+    clockMs = T0 + 14 * DAY + 1;
+    expect(await refusal(open())).toBe('no-recent-sync');
+    const stop = (await readStops(TENANT, OWNER)).find((s) => s.reason === 'no-recent-sync');
+    expect(stop?.kind).toBe('stop');
+    expect(refreshes()).toBe(0);
+  });
+
+  it('the index reporting the target stopped', async () => {
+    await optInGrant();
+    const backup = grantRows()[0];
+    await recordIndexStop(undefined, OWNER, optIn + 1);
+    expect(await refusal(open())).toBe('not-found');
+    restore(backup);
+    expect(await refusal(open())).toBe('stopped');
+  });
+
+  it('an opt-in number that doesn\'t match the index\'s', async () => {
+    await optInGrant();
+    expect(await refusal(open({ optInNumber: optIn + 5 }))).toBe('opt-in-mismatch');
+    asAnsweringCopy();
+    expect(await describeGrant(undefined, OWNER)).toBeNull();
+    expect(refreshes()).toBe(0);
+  });
+
+  it('the registration issuing more than Mail.Read on refresh', async () => {
+    await optInGrant();
+    entra.scope = 'https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Mail.ReadWrite offline_access';
+    expect(await refusal(open())).toBe('scope-refused');
+    asAnsweringCopy();
+    expect(await describeGrant(undefined, OWNER)).toBeNull();
+    expect(calls).toHaveLength(0);
+  });
+
+  it('a newer opt-in replaces the older grant, and the older number stays refused', async () => {
+    const first = await optInGrant();
+    const backup = grantRows()[0];
+    const second = await optInGrant();
+    expect(second.grantId).not.toBe(first.grantId);
+    restore(backup);
+    expect(await refusal(open({ optInNumber: first.optInNumber }))).toBe('stopped');
+  });
+});
+
+// ── Fails closed ──
+
+describe('every read fails closed', () => {
+  it('when the stop record can\'t be read', async () => {
+    await optInGrant();
+    memoryTables.beforeList = (table) => {
+      if (table === 'IndexGrantStops') throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
+    };
+    expect(await refusal(open())).toBe('record-unavailable');
+    expect(refreshes()).toBe(0);
+  });
+
+  it('when the stop record fails mid-session', async () => {
+    await optInGrant();
+    const session = await open();
+    memoryTables.beforeList = (table) => {
+      if (table === 'IndexGrantStops') throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
+    };
+    calls = [];
+    expect(await refusal(session.readChanges(INBOX))).toBe('record-unavailable');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('when the audit row can\'t be written', async () => {
+    await optInGrant();
+    const session = await open();
+    memoryTables.beforeWrite = (table) => {
+      if (table === 'auditLog') throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
+    };
+    calls = [];
+    expect(await refusal(session.batchRead(INBOX, ['m-new']))).toBe('audit-unavailable');
+    expect(calls).toHaveLength(0);
+    expect(await refusal(open())).toBe('audit-unavailable');
+  });
+
+  it('past the day\'s cap, and the person can see their count', async () => {
+    process.env[DAILY_OPERATIONS_ENV] = '2';
+    await optInGrant();
+    const session = await open();
+    await session.batchCheck(INBOX, ['m-new']);
+    await session.batchCheck(INBOX, ['m-new']);
+    calls = [];
+    expect(await refusal(session.batchCheck(INBOX, ['m-new']))).toBe('cap-reached');
+    expect(calls).toHaveLength(0);
+    expect(await grantOperationsToday(TENANT, OWNER, clockMs)).toBe(2);
+    clockMs = T0 + DAY;
+    await session.batchCheck(INBOX, ['m-new']);
+  });
+
+  it('when the day\'s count can\'t be written', async () => {
+    await optInGrant();
+    const session = await open();
+    memoryTables.beforeWrite = (table) => {
+      if (table === 'IndexGrantUsage') throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
+    };
+    expect(await refusal(session.batchCheck(INBOX, ['m-new']))).toBe('record-unavailable');
+  });
+
+  it('when the window isn\'t set: the deployment has to choose one', async () => {
+    await optInGrant();
+    delete process.env[MAIL_WINDOW_DAYS_ENV];
+    expect(await refusal(open())).toBe('misconfigured');
+  });
+});
+
+// ── The stop record ──
+
+describe('the stop record', () => {
+  it('is append-only', async () => {
+    const ops: string[] = [];
+    memoryTables.beforeWrite = (table, op) => {
+      if (table === 'IndexGrantStops') ops.push(op);
+    };
+    await optInGrant();
+    asAnsweringCopy();
+    await endGrant(undefined, OWNER, 'opted-out');
+    const [stop] = await readStops(TENANT, OWNER);
+    await confirmStop(TENANT, OWNER, stop.stopId);
+    await recordIndexStop(undefined, OWNER, 99);
+    expect(ops.length).toBeGreaterThan(0);
+    expect(new Set(ops)).toEqual(new Set(['create']));
+  });
+
+  it('holds a new opt-in back while a stop waits for the index, and refuses a covered number for good', async () => {
+    await optInGrant();
+    asAnsweringCopy();
+    await endGrant(undefined, OWNER, 'opted-out');
+    const c = await consent();
+    expect(await refusal(createGrant({ owner: { userId: OWNER, email: 'o@fabrikam.com' }, consent: c, lifetime: '90d', optInNumber: optIn + 1 }))).toBe('stopped');
+    const [stop] = await readStops(TENANT, OWNER);
+    await confirmStop(TENANT, OWNER, stop.stopId);
+    expect(await refusal(createGrant({ owner: { userId: OWNER, email: 'o@fabrikam.com' }, consent: c, lifetime: '90d', optInNumber: optIn }))).toBe('stopped');
+    const view = await createGrant({ owner: { userId: OWNER, email: 'o@fabrikam.com' }, consent: c, lifetime: '90d', optInNumber: optIn + 1 });
+    optIn = view.optInNumber;
+    await expect(open()).resolves.toBeDefined();
+  });
+
+  it('a row this build can\'t read covers every opt-in', async () => {
+    await optInGrant();
+    memoryTables.table('IndexGrantStops').set('x', { partitionKey: `mail:${TENANT}:${OWNER}`, rowKey: 'stop_x', stopId: 'x', kind: 'stop', coversThrough: 'garbled' } as never);
+    expect(await refusal(open())).toBe('stopped');
+  });
+});
+
+// ── Renewal ──
+
+describe('renewing', () => {
+  it('only the person, signed in, can renew; an agent key can\'t', async () => {
+    await optInGrant();
+    asAnsweringCopy();
+    expect(await refusal(renewGrant({ by: { userId: OTHER }, ownerId: OWNER, consent: await consent(), lifetime: '365d', optInNumber: optIn + 1 }))).toBe('identity-mismatch');
+    expect(await refusal(renewGrant({ by: { userId: OWNER, agentKey: { keyId: 'k' } }, ownerId: OWNER, consent: await consent(), lifetime: '365d', optInNumber: optIn + 1 }))).toBe('identity-mismatch');
+  });
+
+  it('counts the new lifetime from now, so a shorter choice takes effect at once', async () => {
+    await optInGrant({ lifetime: '365d' });
+    asAnsweringCopy();
+    clockMs = T0 + 20 * DAY;
+    const view = await renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: await consent(), lifetime: '14d', optInNumber: optIn + 1, now: clockMs });
+    optIn += 1;
+    expect(view.expiresAt).toBe(iso(T0 + 34 * DAY));
+    clockMs = T0 + 34 * DAY;
+    expect(await refusal(open())).toBe('expired');
+  });
+
+  it('needs a newer opt-in number, and can\'t bring back an expired grant', async () => {
+    await optInGrant({ lifetime: '14d' });
+    asAnsweringCopy();
+    expect(await refusal(renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: await consent(), lifetime: '30d', optInNumber: optIn, now: clockMs }))).toBe('opt-in-mismatch');
+    clockMs = T0 + 15 * DAY;
+    expect(await refusal(renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: await consent(), lifetime: '30d', optInNumber: optIn + 1, now: clockMs }))).toBe('expired');
+    expect(await describeGrant(undefined, OWNER)).toBeNull();
+  });
+
+  it('needs a fresh consent from the person renewing, not someone else\'s', async () => {
+    await optInGrant();
+    const theirs = await consent(OTHER);
+    asAnsweringCopy();
+    expect(await refusal(renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: theirs, lifetime: '30d', optInNumber: optIn + 1, now: clockMs }))).toBe('identity-mismatch');
+    const forged = Object.freeze({ tenantId: TENANT, ownerId: OWNER, scopes: ['Mail.Read'] }) as RedeemedConsent;
+    expect(await refusal(renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: forged, lifetime: '30d', optInNumber: optIn + 1, now: clockMs }))).toBe('identity-mismatch');
+  });
+
+  // Only the sync copy decrypts a stored grant (loadGrantSecret). Renewal runs
+  // in the answering copy, so it must replace the token without opening it.
+  it('never decrypts the stored token: renewing over a row whose token can\'t be decrypted still works', async () => {
+    await optInGrant();
+    const firstToken = [...entra.live][0];
+    // Break the stored ciphertext. Any decrypt of it would fail authentication.
+    const stored = memoryTables.table('IndexGrants');
+    for (const [k, row] of stored) stored.set(k, { ...row, ciphertext: Buffer.from('not the token').toString('base64') });
+    asSyncCopy();
+    expect(await refusal(loadGrantSecret(TENANT, OWNER))).toBe('record-unavailable');
+    asAnsweringCopy();
+    const fresh = await consent();
+    const view = await renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: fresh, lifetime: '30d', optInNumber: optIn + 1, now: clockMs });
+    optIn += 1;
+    expect(view.lifetime).toBe('30d');
+    // The sync copy opens the renewed grant with the token from the new consent.
+    entra.live.delete(firstToken);
+    await expect(open()).resolves.toBeDefined();
+  });
+
+  it('decryptWithKey appears once in the grant code, in loadGrantSecret after assertSyncCopy', () => {
+    const dir = join(__dirname, '..', 'services', 'indexGrants');
+    const hits = readdirSync(dir).flatMap((f) => {
+      const src = readFileSync(join(dir, f), 'utf8');
+      return [...src.matchAll(/decryptWithKey\(/g)].map((m) => ({ f, src, at: m.index ?? 0 }));
+    });
+    expect(hits.map((h) => h.f)).toEqual(['grantStore.ts']);
+    const { src, at } = hits[0];
+    const fn = src.lastIndexOf('export async function', at);
+    expect(src.slice(fn, fn + 60)).toMatch(/^export async function loadGrantSecret\(/);
+    expect(src.slice(fn, at)).toMatch(/assertSyncCopy\(\);/);
+  });
+});

@@ -90,6 +90,11 @@ resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
           probes: probes
           env: [
             { name: 'MCP_RUN_MODE',                value: 'sync' }
+            // The image refuses to start in sync mode with index grants off
+            // (threat review C10). This app exists only to fill the index from
+            // grants, so deploying it, which syncCopy leaves off by default,
+            // turns them on here. The answering app's own switch is separate.
+            { name: 'MCP_INDEX_GRANTS_ENABLED',    value: 'true' }
             // The Functions host serves a landing page at / when no route
             // claims it. The answering app's console route does; here nothing
             // does, so turn the page off. The host then answers / with an

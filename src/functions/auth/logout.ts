@@ -6,11 +6,14 @@ import { checkBrowserOrigin, expiredConsoleCookie } from '../../services/console
 import { resolveFrontendUrl } from '../../services/frontendUrl.js';
 import { auditActor, logAccess } from '../../services/auditLog.js';
 import { SessionStoreUnavailableError, SESSION_STORE_RETRY_AFTER_S } from '../../services/sessionStoreError.js';
+import { indexGrantsEnabled } from '../../services/indexGrants/config.js';
+import { endGrantsForOwner } from '../../services/indexGrants/grantStore.js';
 
 /**
  * POST /api/auth/logout
  *
- * Ends the server session: deletes the stored session(s) for the user and
+ * Ends the server session: ends the user's index grant when grants are on
+ * (services/indexGrants), deletes the stored session(s) for the user and
  * expires the browser cookies (`mcp_session`, `mcp_console`, `user_id`,
  * `user_name`), then
  * redirects to the Microsoft identity-platform logout so the upstream SSO
@@ -50,6 +53,17 @@ async function logout(
       return { status: 403, jsonBody: { error: 'Forbidden' } };
     }
     if (auth) {
+      // Signing out everywhere ends the person's index grant too. It goes
+      // first: if it fails, the sessions are still there to retry with.
+      if (indexGrantsEnabled()) {
+        try {
+          await endGrantsForOwner(auth.session.tenantId, auth.userId);
+        } catch (err) {
+          context.error('[logout] index grant not ended; sessions left in place:', err instanceof Error ? err.message : err);
+          logAccess({ ...auditActor(auth.session), operation: 'auth.logout', result: 'denied', reason: 'index grant could not be ended; still signed in', source: 'http' });
+          return { status: 503, headers: { 'Retry-After': String(SESSION_STORE_RETRY_AFTER_S) }, jsonBody: { error: 'Sign-out could not finish, retry shortly' } };
+        }
+      }
       await deleteAllUserSessions(auth.userId);
       logAccess({ ...auditActor(auth.session), operation: 'auth.logout', result: 'allowed', source: 'http' });
     }

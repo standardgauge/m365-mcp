@@ -18,7 +18,7 @@ Every allowed and denied call, every sign-in and every policy change is written 
 
 ### One instance per tenant
 
-Each deployment is its own Container App, Entra app registration, keys and storage, inside the Azure subscription and tenant it serves. Nothing routes through a third party, Standard Gauge included. Every Graph call uses the signed-in user's own delegated token, with no service account and no application permission, so the server can only reach what that user could reach themselves.
+Each deployment is its own Container App, Entra app registration, keys and storage, inside the Azure subscription and tenant it serves. Nothing routes through a third party, Standard Gauge included. Every Graph call uses the signed-in user's own delegated token, with no service account and no application permission, so the server can only reach what that user could reach themselves. A deployment that turns on [index grants](docs/index-grants.md) also reads the mail of people who opt in while they're away, as them, through a separate registration that holds delegated `Mail.Read` and nothing else.
 
 An internal CTO runs one instance for their firm. An MSP or fractional CTO runs one per client. Either way the deployment tracks this repository's `main` rather than diverging from it, and everything tenant-specific lives in deployment configuration, not in code (see [`AGENTS.md`](AGENTS.md)). A fix made for one firm reaches every firm on its next sync.
 
@@ -87,6 +87,8 @@ Microsoft Graph
 Each user authenticates once through the standard Microsoft sign-in page. The resulting refresh token is held in the MSAL cache in Azure Table Storage, so sessions survive container restarts and redeploys without forcing everyone to sign in again.
 
 Because every token is **delegated**, the server's reach is bounded by the user's own permissions. A user who cannot open a SharePoint site cannot reach it through this server either. There are no application (app-only) Graph permissions anywhere in the registration, which is what rules out a back-door service account with tenant-wide access.
+
+When [index grants](docs/index-grants.md) are turned on, a second copy of this server, which answers nobody, reads the mail of each person who opts in, for as long as they chose. It reads through a separate app registration that holds delegated `Mail.Read` and nothing else, so it can't send, write or delete, and it never holds anyone's sign-in session. Nothing an agent or a request can reach uses a grant, and the grant ends when the person opts out, signs out everywhere, leaves, or reaches the end of the lifetime they picked. That registration has no application permissions either.
 
 Calls carry a random session token issued at sign-in (`Authorization: Bearer`, or the `mcp_session` cookie in the browser). The server stores only a keyed HMAC of it and looks the session up by that hash; a client-supplied user ID is never trusted. A request with no valid session gets no Graph access. The admin API (`/api/manage/*`) takes only the admin UI's browser session: a short-lived, HttpOnly `mcp_console` cookie set at interactive sign-in, so the token an MCP client holds is not an admin credential.
 

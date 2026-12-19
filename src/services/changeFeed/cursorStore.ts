@@ -11,9 +11,11 @@
  *    grant is simply not found;
  *  - its row names the source it was issued for, and a call that names another
  *    source is refused;
- *  - the URL is encrypted with AES-GCM under the server's data key, with the
- *    table, grant, handle, source, owner and parent bound in as additional data,
- *    so a row edited or copied in storage fails to decrypt.
+ *  - the URL is encrypted with AES-GCM under the grant key
+ *    (MCP_INDEX_GRANT_KEY), with the table, grant, handle, source, owner and
+ *    parent bound in as additional data, so a row edited or copied in storage
+ *    fails to decrypt. Not the session store's data key: the sync copy, which
+ *    uses the feed, must not hold that one (indexGrants/config.ts).
  *
  * A handle stays valid until 8 days after its successor is first used. Until
  * then a sync pass that crashed can repeat a step, and an index restored from
@@ -27,7 +29,8 @@
 import { randomBytes } from 'crypto';
 import { odata } from '@azure/data-tables';
 import { getTableClient } from '../storageClient.js';
-import { boundColumnsAad, decryptWithDek, encryptWithDek, envelopeAad } from '../credentialCrypto.js';
+import { boundColumnsAad, decryptWithKey, encryptWithKey, envelopeAad } from '../credentialCrypto.js';
+import { grantKey } from '../indexGrants/config.js';
 import { ChangeFeedRefused } from './config.js';
 
 const TABLE = 'IndexChangeCursors';
@@ -100,7 +103,7 @@ export async function mintCursor(scope: CursorScope, link: string, kind: LinkKin
   await ensureTable();
   const handle = HANDLE_PREFIX + randomBytes(32).toString('base64url');
   const bound = { source: scope.source, ownerId: scope.ownerId, parent, linkKind: kind };
-  const envelope = encryptWithDek(link, aad(scope.grantId, handle, bound));
+  const envelope = encryptWithKey(grantKey(), link, aad(scope.grantId, handle, bound));
   const entity: CursorEntity = {
     partitionKey: scope.grantId,
     rowKey: handle,
@@ -140,7 +143,7 @@ export async function loadCursor(scope: CursorScope, handle: unknown, now: numbe
   }
   let link: string;
   try {
-    link = decryptWithDek({ ciphertext: row.ciphertext, iv: row.iv, authTag: row.authTag }, aad(scope.grantId, handle, row));
+    link = decryptWithKey(grantKey(), { ciphertext: row.ciphertext, iv: row.iv, authTag: row.authTag }, aad(scope.grantId, handle, row));
   } catch {
     throw new ChangeFeedRefused('cursor-invalid', 'the cursor failed authentication');
   }

@@ -28,9 +28,13 @@ source, as the grant's owner, and returns:
 | `complete` | True when the handle stands for Graph's delta link: the source is caught up, and the next call returns only new changes. |
 | `policyRevision` | The policy revision current when this page's rules were read. |
 
-A *grant* is the narrowed, read-only session the sync loop acts through. The
-feed takes its id, its owner's object id and email, and a Graph client holding
-the owner's own delegated token. No application permission is used.
+A *grant* is a person's opt-in that the sync loop reads through
+([index grants](index-grants.md)). The feed takes its id, its owner's object id
+and email, a Graph client holding the owner's own delegated token, and the
+grant's own bounds. No application permission is used. With bounds, a folder
+the grant never reads (Junk Email, Deleted Items, Drafts) is refused as
+`source-refused`, and a message received before the grant's window is reported
+`removed`, without its label being read.
 
 A *source* is a mail folder in the grant owner's own mailbox, or a SharePoint
 drive in a site. There is no mailbox parameter. Every mail request is to
@@ -101,9 +105,11 @@ Each handle is bound to one grant and one source:
 - it is stored in table `IndexChangeCursors` under its grant's partition, so a
   handle from another grant is not found;
 - its row names its source, and a call naming another source is refused;
-- the URL is encrypted with AES-GCM under the server's data key, with the
-  table, grant, handle, source, owner and parent handle bound in as
-  additional data, so a row edited or copied in storage fails to decrypt.
+- the URL is encrypted with AES-GCM under the grant key
+  (`MCP_INDEX_GRANT_KEY`), with the table, grant, handle, source, owner and
+  parent handle bound in as additional data, so a row edited or copied in
+  storage fails to decrypt. Not the session store's data key: the sync copy
+  runs the feed and must not hold that one.
 
 Each of these is refused as `cursor-invalid` before any Graph request: a URL
 in place of a handle, a string shaped like a handle that was never issued, a
@@ -131,7 +137,8 @@ predecessor produced, so a step that was repeated doesn't leave a branch
 behind forever. A handle used after its clock runs out is refused as
 `cursor-expired`, and the index walks that source again. Expired rows are
 deleted the next time the grant uses the feed. `deleteGrantCursors` deletes
-all of a grant's rows when the grant ends.
+all of a grant's rows; the sync copy calls it for a grant that has ended the
+next time it is asked to read for that person.
 
 When Graph no longer recognises the position (HTTP 410), the call is refused
 as `resync-required`. Start the source again with no cursor.

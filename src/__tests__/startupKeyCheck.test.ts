@@ -142,9 +142,23 @@ describe('the image runs the key check before the host', () => {
 
 describe('run mode at startup', () => {
   it('lets the sync copy start without application keys', () => {
-    const { code, output } = check({ MCP_RUN_MODE: 'sync' });
+    const { code, output } = check({ MCP_RUN_MODE: 'sync', MCP_INDEX_GRANTS_ENABLED: 'true' });
     expect(code).toBe(0);
     expect(output).toMatch(/MCP_RUN_MODE is sync/);
+  });
+
+  // Threat review C10: with the feature off, the image refuses to start as a sync copy.
+  it.each([undefined, '', 'false', '1', 'yes'])('refuses the sync copy while index grants are off (%p)', (value) => {
+    const env: NodeJS.ProcessEnv = { ...validEnv(), MCP_RUN_MODE: 'sync' };
+    if (value !== undefined) env.MCP_INDEX_GRANTS_ENABLED = value;
+    const { code, output } = check(env);
+    expect(code).toBe(1);
+    expect(output).toMatch(/FATAL: MCP_RUN_MODE is sync but MCP_INDEX_GRANTS_ENABLED is not true/);
+  });
+
+  it('grants off leaves the answering copy unchanged', () => {
+    expect(check({ ...validEnv(), MCP_RUN_MODE: 'answer' }).code).toBe(0);
+    expect(check({ ...validEnv(), MCP_RUN_MODE: 'answer', MCP_INDEX_GRANTS_ENABLED: 'false' }).code).toBe(0);
   });
 
   it('still requires the keys in the answering copy, named or by default', () => {

@@ -28,7 +28,10 @@
  *      sync module a Graph resource is allowed only if its principal is the
  *      sync identity.
  *   4. The sync app itself has no ingress, no secrets, MCP_RUN_MODE=sync, the
- *      host's landing page off, and exactly the image-pull identity and its
+ *      host's landing page off, no setting named for either session store key
+ *      (MCP_SESSION_HMAC_KEY, MCP_DATA_ENCRYPTION_KEY: the sync copy reads mail
+ *      through index grants and must never be able to decrypt a person's
+ *      session), and exactly the image-pull identity and its
  *      own. Its own resolves the same way: one unconditional declaration named
  *      exactly '${appName}-sync'. The image-pull identity is a parameter, so
  *      every template deploying the module must pass it the resolved
@@ -103,6 +106,8 @@ const SYNC_IDENTITY_NAME = "'${appName}-sync'";
 // What the sync app carries: exactly these.
 const SYNC_IDENTITY_TYPE = 'UserAssigned';
 const SYNC_USER_IDENTITIES = ['${acrPullIdentityId}', '${syncIdentity.id}'];
+/** Session store keys. The sync copy must never be given either (docs/index-grants.md). */
+const SESSION_KEYS = ['MCP_SESSION_HMAC_KEY', 'MCP_DATA_ENCRYPTION_KEY'];
 const SYNC_IDENTITY_REFS = ['acrPullIdentityId'];
 // The module parameter that names the sync app's image-pull identity, and the
 // only value a deploying template may pass it.
@@ -514,6 +519,9 @@ function checkTemplates(files) {
       if (/\bsecrets\s*:|\bsecretRef\s*:|\bkeyVaultUrl\s*:/i.test(app.code)) fail(file, 'the sync app carries secrets; it needs none');
       if (!/name:\s*'MCP_RUN_MODE',\s*value:\s*'sync'/.test(app.src)) fail(file, "the sync app does not set MCP_RUN_MODE to 'sync'");
       if (!/name:\s*'AzureWebJobsDisableHomepage',\s*value:\s*'true'/.test(app.src)) fail(file, "the sync app does not turn off the host's landing page");
+      for (const key of SESSION_KEYS) {
+        if (new RegExp(`\\b${key}\\b`).test(app.src)) fail(file, `the sync app names ${key}; it must hold no session store key`);
+      }
       const id = identityBlock(app);
       if (!id) {
         fail(file, 'the sync app has no identity block');
@@ -747,6 +755,12 @@ function checkSnapshots(snapshots) {
       (prop(c, 'env') || []).some((e) => prop(e, 'name') === 'AzureWebJobsDisableHomepage' && prop(e, 'value') === 'true'),
     );
     if (!homepage) fail(sync, "the sync app does not turn off the host's landing page");
+    for (const c of prop(prop(prop(app, 'properties'), 'template'), 'containers') || []) {
+      for (const e of prop(c, 'env') || []) {
+        const name = String(prop(e, 'name') ?? '');
+        if (SESSION_KEYS.some((k) => k.toLowerCase() === name.toLowerCase())) fail(sync, `the sync app names ${name}; it must hold no session store key`);
+      }
+    }
 
     // Turning syncCopy on adds the sync app and its identity, and changes
     // nothing else: every default resource is there, unchanged.

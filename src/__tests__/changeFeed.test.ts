@@ -17,6 +17,7 @@ process.env.AZURE_STORAGE_CONNECTION_STRING = 'UseDevelopmentStorage=true';
 process.env.AZURE_TENANT_ID = 'tenant-a';
 process.env.MCP_SESSION_HMAC_KEY = randomBytes(32).toString('hex');
 process.env.MCP_DATA_ENCRYPTION_KEY = randomBytes(32).toString('hex');
+process.env.MCP_INDEX_GRANT_KEY = randomBytes(32).toString('hex');
 
 import { memoryTables } from './fixtures/memoryTables';
 import { readChanges, type FeedGrant, type FeedSource } from '../services/changeFeed/changeFeed.js';
