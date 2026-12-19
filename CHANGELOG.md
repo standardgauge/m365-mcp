@@ -275,6 +275,13 @@ forward on its image alone.
   image no longer starts in sync mode without it.
 - The sync identity check now fails if the sync app's template or snapshot
   names `MCP_DATA_ENCRYPTION_KEY` or `MCP_SESSION_HMAC_KEY`.
+- `read_message` takes an optional `includeHeaders`. Set to true, the result
+  gains `internetMessageHeaders`: every header name and value Graph holds for
+  the message, in order, including the `Received` chain and any header the
+  sending tool added. Headers are read only after the deny list and label gate
+  pass, and need no scope the tool did not already use. The REST route takes
+  the same option as `?includeHeaders=true`. Without it the output is
+  unchanged.
 
 ### Changed
 

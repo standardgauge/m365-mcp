@@ -691,7 +691,8 @@ export const TOOLS: McpTool[] = [
     name: 'read_message',
     description:
       'Fetch the full content of a specific email message including body, recipients, and ' +
-      'metadata. Access is blocked if the message\'s folder is on the deny list.',
+      'metadata. Set includeHeaders to also return the message\'s internet headers. Access is ' +
+      'blocked if the message\'s folder is on the deny list.',
     parameters: [
       {
         name: 'messageId',
@@ -703,6 +704,15 @@ export const TOOLS: McpTool[] = [
         name: 'mailboxId',
         type: 'string',
         description: 'Mailbox user ID (default: "me").',
+        required: false,
+      },
+      {
+        name: 'includeHeaders',
+        type: 'boolean',
+        description:
+          'When true, add internetMessageHeaders: every { name, value } header Graph returns for the ' +
+          'message, in order (Received chain, authentication results, any header the sender added). ' +
+          'Messages that did not arrive over SMTP, such as drafts, return an empty list. Default false.',
         required: false,
       },
     ],
