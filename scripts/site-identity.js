@@ -18,7 +18,7 @@
  *       for the Entra alert rule.
  *   grant --identity <clientId> --site <siteId> --chosen <file>
  *       Grant the identity the read role on one site. Refused unless the site
- *       is on the chosen list.
+ *       is on the chosen list and its pick hasn't expired.
  *   remove --identity <clientId> --site <siteId>
  *       Remove every permission the identity holds on one site.
  *   remove-all --identity <clientId>
@@ -30,7 +30,8 @@
  *       any difference, and on anything it couldn't check.
  *
  * `--chosen` is the console's chosen list: the JSON the Indexed Sites route
- * returns, a JSON array of site ids, or one site id per line. `--exchange` is
+ * returns, with each pick's expiresAt. An expired pick counts as not chosen:
+ * grant refuses it and audit reports its grant as an extra site. `--exchange` is
  * the JSON the PowerShell step in the doc writes from Exchange Online.
  *
  * The token is the administrator's own delegated Graph token, with
@@ -101,16 +102,44 @@ function guid(value, name) {
   return value.toLowerCase();
 }
 
-/** Site ids from the console's JSON, a JSON array, or one per line. */
+/**
+ * The chosen list, from the console's JSON: `[{ siteId, expiresAt }]`, where
+ * `expiresAt` is null for a pick that lasts always. Every row must carry its
+ * lifetime. A bare list of site ids is refused: it can't say a pick has
+ * expired, and dropping that is how an expired site's grant would pass.
+ */
 function parseChosen(text) {
-  const trimmed = text.trim();
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    const json = JSON.parse(trimmed);
-    const list = Array.isArray(json) ? json : json?.sites;
-    if (!Array.isArray(list)) throw new ScriptError('the chosen list has no sites array');
-    return [...new Set(list.map((s) => (typeof s === 'string' ? s : s?.siteId)).filter((s) => typeof s === 'string' && s))];
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new ScriptError('the chosen list must be the JSON the console\'s Indexed Sites route returns');
   }
-  return [...new Set(trimmed.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#')))];
+  const list = Array.isArray(json) ? json : json?.sites;
+  if (!Array.isArray(list)) throw new ScriptError('the chosen list has no sites array');
+  const rows = new Map();
+  for (const row of list) {
+    const siteId = row?.siteId;
+    if (typeof siteId !== 'string' || !siteId) throw new ScriptError('a chosen-list row has no siteId; pass the console\'s JSON, which carries each pick\'s lifetime');
+    if (!Object.prototype.hasOwnProperty.call(row, 'expiresAt')) throw new ScriptError(`chosen site ${siteId} has no expiresAt; pass the console's JSON, which carries each pick's lifetime`);
+    let expiresAt = null;
+    if (row.expiresAt !== null) {
+      expiresAt = typeof row.expiresAt === 'string' ? Date.parse(row.expiresAt) : NaN;
+      if (!Number.isFinite(expiresAt)) throw new ScriptError(`chosen site ${siteId} has an expiresAt that isn't a time`);
+    }
+    if (rows.has(siteId)) throw new ScriptError(`chosen site ${siteId} is listed twice`);
+    rows.set(siteId, { siteId, expiresAt });
+  }
+  return [...rows.values()];
+}
+
+/** Whether a chosen row's lifetime has run out at `now`. */
+function expired(row, now) {
+  return row.expiresAt !== null && now >= row.expiresAt;
+}
+
+function when(ms) {
+  return new Date(ms).toISOString();
 }
 
 /** Whether a site permission names this application. */
@@ -159,8 +188,10 @@ async function assignRole(graph, { identity }) {
   return [existing.length ? 'Sites.Selected taken off and put back (the Entra alert rule should fire)' : 'Sites.Selected assigned'];
 }
 
-async function grant(graph, { identity, site, chosen }) {
-  if (!chosen.includes(site)) throw new ScriptError('the site is not on the chosen list; choose it in the console first');
+async function grant(graph, { identity, site, chosen, now = Date.now() }) {
+  const row = chosen.find((c) => c.siteId === site);
+  if (!row) throw new ScriptError('the site is not on the chosen list; choose it in the console first');
+  if (expired(row, now)) throw new ScriptError(`the site's pick expired at ${when(row.expiresAt)}; choose it again in the console first`);
   const sp = await requireIdentity(graph, identity);
   const existing = (await graph.getAll(`/sites/${enc(site)}/permissions`)).filter((p) => namesApp(p, identity));
   if (existing.some((p) => Array.isArray(p.roles) && p.roles.length === 1 && p.roles[0] === 'read')) return ['already granted read'];
@@ -278,9 +309,13 @@ async function audit(graph, { identity, chosen, exchangeText, grantRegistration,
   if (exchangeText === undefined) findings.push('exchange: not inventoried; run the PowerShell step and pass --exchange');
   else findings.push(...parseExchange(exchangeText, appIds, now));
 
-  // Sites: every grant on every site the sign-in can list, against the chosen list.
-  const chosenSet = new Set(chosen);
-  const sites = [...new Set([...chosen, ...(await listSites(graph))])];
+  // Sites: every grant on every site the sign-in can list, against the chosen
+  // list. A pick whose lifetime has run out chooses nothing: a grant left on it
+  // is an extra site.
+  const active = chosen.filter((c) => !expired(c, now));
+  const lapsed = new Map(chosen.filter((c) => expired(c, now)).map((c) => [c.siteId, c.expiresAt]));
+  const chosenSet = new Set(active.map((c) => c.siteId));
+  const sites = [...new Set([...chosen.map((c) => c.siteId), ...(await listSites(graph))])];
   for (const site of sites) {
     let perms;
     try {
@@ -296,10 +331,12 @@ async function audit(graph, { identity, chosen, exchangeText, grantRegistration,
         if (!(roles.length === 1 && roles[0] === 'read')) findings.push(`site ${site}: holds ${roles.join(', ') || 'no role'}, expected read only`);
       }
     } else if (perms.length > 0) {
-      findings.push(`extra site ${site}: granted but not chosen`);
+      findings.push(lapsed.has(site)
+        ? `extra site ${site}: granted but its pick expired at ${when(lapsed.get(site))}`
+        : `extra site ${site}: granted but not chosen`);
     }
   }
-  notes.push(`checked ${sites.length} site(s), ${chosen.length} chosen`);
+  notes.push(`checked ${sites.length} site(s), ${active.length} chosen${lapsed.size ? `, ${lapsed.size} expired` : ''}`);
   return { findings, notes };
 }
 
