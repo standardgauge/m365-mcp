@@ -188,13 +188,20 @@ async function assignRole(graph, { identity }) {
   return [existing.length ? 'Sites.Selected taken off and put back (the Entra alert rule should fire)' : 'Sites.Selected assigned'];
 }
 
+function isReadOnly(p) {
+  return Array.isArray(p.roles) && p.roles.length === 1 && p.roles[0] === 'read';
+}
+
 async function grant(graph, { identity, site, chosen, now = Date.now() }) {
   const row = chosen.find((c) => c.siteId === site);
   if (!row) throw new ScriptError('the site is not on the chosen list; choose it in the console first');
   if (expired(row, now)) throw new ScriptError(`the site's pick expired at ${when(row.expiresAt)}; choose it again in the console first`);
   const sp = await requireIdentity(graph, identity);
   const existing = (await graph.getAll(`/sites/${enc(site)}/permissions`)).filter((p) => namesApp(p, identity));
-  if (existing.some((p) => Array.isArray(p.roles) && p.roles.length === 1 && p.roles[0] === 'read')) return ['already granted read'];
+  // Already granted only when the identity holds exactly one permission here and
+  // it is read alone. A read beside a write or wider grant is not "already
+  // granted read": the identity can do more than read, so it is refused.
+  if (existing.length === 1 && isReadOnly(existing[0])) return ['already granted read'];
   if (existing.length) throw new ScriptError('the identity already holds a role other than read on this site; remove it first');
   await graph.post(`/sites/${enc(site)}/permissions`, {
     roles: ['read'],

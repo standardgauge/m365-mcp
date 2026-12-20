@@ -10,6 +10,9 @@
  *    more than Mail.Read;
  *  - grant refuses a site that isn't on the chosen list, or whose pick has
  *    expired, and the audit reports an expired pick's grant as an extra site;
+ *  - grant counts the site as already granted only when the identity holds
+ *    exactly one read-only permission there; a read beside a wider grant is
+ *    refused;
  *  - the chosen list must carry each pick's lifetime: a bare list of site ids
  *    is refused;
  *  - remove and remove-all take the identity off sites and leave other apps'
@@ -262,6 +265,23 @@ describe('grant, remove and remove-all', () => {
     const post = world.requests.find((r) => r.method === 'POST')!;
     expect(post.body).toEqual({ roles: ['read'], grantedToIdentities: [{ application: { id: IDENTITY, displayName: 'mcp-sync' } }] });
     expect(await script.grant(graph(), { identity: IDENTITY, site: SITE_A, chosen: picks(SITE_A) })).toEqual(['already granted read']);
+  });
+
+  it('grant refuses a read held beside a write or wider grant, and grants nothing', async () => {
+    for (const other of [['write'], ['owner'], ['fullcontrol'], ['read', 'write']]) {
+      reset();
+      world.sites.set(SITE_A, [{ id: 'p-r', roles: ['read'], appId: IDENTITY }, { id: 'p-w', roles: other, appId: IDENTITY }]);
+      await expect(script.grant(graph(), { identity: IDENTITY, site: SITE_A, chosen: picks(SITE_A) })).rejects.toThrow(/role other than read/);
+      expect(world.requests.some((r) => r.method !== 'GET')).toBe(false);
+    }
+  });
+
+  it('grant refuses a single permission that carries read and a wider role, and two read grants', async () => {
+    world.sites.set(SITE_A, [{ id: 'p-rw', roles: ['read', 'write'], appId: IDENTITY }]);
+    await expect(script.grant(graph(), { identity: IDENTITY, site: SITE_A, chosen: picks(SITE_A) })).rejects.toThrow(/role other than read/);
+    world.sites.set(SITE_A, [{ id: 'p-r1', roles: ['read'], appId: IDENTITY }, { id: 'p-r2', roles: ['read'], appId: IDENTITY }]);
+    await expect(script.grant(graph(), { identity: IDENTITY, site: SITE_A, chosen: picks(SITE_A) })).rejects.toThrow(/role other than read/);
+    expect(world.requests.some((r) => r.method !== 'GET')).toBe(false);
   });
 
   it('remove takes the identity off one site and leaves other apps\' grants', async () => {
