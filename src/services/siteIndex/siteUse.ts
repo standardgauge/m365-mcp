@@ -11,14 +11,17 @@
  * anything; both permission alert rules are live (alertGate.ts); the tripwire
  * passes now (tripwire.ts); and, while any label is blocked, label support is
  * proved (labelProof.ts). A cycle lasts CYCLE_MS. After that it refuses every
- * read and the loop starts a new one, which runs the tripwire again.
+ * read and the loop starts a new one, which runs the tripwire again. The first
+ * two checks run again before every openSite and every operation, so turning
+ * chosen sites off stops a running cycle before its next Graph call.
  *
  * A cycle opens one chosen site at a time. The site must be on the chosen
  * list within its lifetime and on the allow-list, and Graph must let the
  * identity list its drives. Its session offers three operations, each on one
  * of the site's own drives: the change feed, the batch read and the batch
- * check. Before each one it checks the cycle, the tripwire record and the
- * chosen list again, and writes its audit row naming the site; any of those
+ * check. Before each one it checks that chosen sites are still on and this is
+ * still the sync copy, then the cycle, the tripwire record and the chosen list
+ * again, and writes its audit row naming the site; any of those
  * failing refuses it. Each runs through a Graph client that reads only that
  * site's drives (siteGraph.ts), never through what the index sent, and under
  * the same allow-list, deny-list and blocked labels as every other read. The
@@ -152,7 +155,12 @@ export async function startSiteCycle(input: { tenantId?: string; now?: () => num
 
   const startedAt = clock();
   const endsAt = startedAt + CYCLE_MS;
+  // Every operation rechecks the switch and the copy, so turning chosen sites
+  // off, or a session store key appearing, stops a running cycle at its next
+  // operation rather than when the cycle ends.
   const live = async (): Promise<number> => {
+    requireSiteIndexEnabled();
+    assertSiteSyncCopy();
     const now = clock();
     if (now >= endsAt) throw new SiteRefused('cycle-ended', 'the cycle\'s tripwire is too old; start a new cycle');
     await assertNotTripped(tenantId);
