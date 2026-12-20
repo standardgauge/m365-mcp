@@ -13,6 +13,9 @@
  * resource group and nothing else there. Each rule must:
  *
  *   - exist and be enabled;
+ *   - watch its own plane: every query in it reads from that plane's table
+ *     (AuditLogs for Entra, OfficeActivity for Exchange) and never mentions
+ *     the other plane's table, so one rule can't stand in for both;
  *   - name the identity's object id, and the grant registration's client id
  *     when this deployment has one, in its query;
  *   - have fired within the last ALERT_FRESHNESS_DAYS days. A test event
@@ -74,6 +77,35 @@ export interface AlertRuleStatus {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any;
 
+/** The Log Analytics table each plane's audit events land in, and the other plane's table, which its rule must not read. */
+const PLANE_TABLES = {
+  entra: { table: 'AuditLogs', other: 'OfficeActivity', otherRe: /\bOfficeActivity\b/ },
+  exchange: { table: 'OfficeActivity', other: 'AuditLogs', otherRe: /\bAuditLogs\b/ },
+} as const;
+
+/** The table a KQL query starts from, after any leading `//` comments, or null when it doesn't start with one. */
+export function querySource(query: string): string | null {
+  const lines = query.split('\n');
+  const first = lines.findIndex((l) => l.trim() !== '' && !l.trim().startsWith('//'));
+  if (first < 0) return null;
+  const m = /^\s*([A-Za-z_]\w*)\s*(?:\||$)/.exec(lines.slice(first).join('\n'));
+  return m ? m[1] : null;
+}
+
+/** Why the rule's queries don't prove it watches `plane`, or null when they do. */
+function planeProblem(criteria: Json, plane: AlertRuleRef['plane']): string | null {
+  const { table, other, otherRe } = plane === 'entra' ? PLANE_TABLES.entra : PLANE_TABLES.exchange;
+  const conditions: Json[] = Array.isArray(criteria?.allOf) ? criteria.allOf : [];
+  if (conditions.length === 0) return 'the rule has no query';
+  for (const c of conditions) {
+    const query = c?.query;
+    if (typeof query !== 'string') return 'the rule has a condition with no query';
+    if (querySource(query) !== table) return `the rule's query does not read from ${table}`;
+    if (otherRe.test(query)) return `the rule's query also reads ${other}; each plane needs its own rule`;
+  }
+  return null;
+}
+
 async function checkRule(get: ArmGet, rule: AlertRuleRef, names: readonly string[], now: number): Promise<AlertRuleStatus> {
   const fail = (problem: string): AlertRuleStatus => ({ plane: rule.plane, live: false, problem });
   let res: { status: number; json: Json };
@@ -86,6 +118,8 @@ async function checkRule(get: ArmGet, rule: AlertRuleRef, names: readonly string
   if (res.status !== 200) return fail(`the rule could not be read (${res.status})`);
   const props = res.json?.properties;
   if (props?.enabled !== true) return fail('the rule is not enabled');
+  const wrongPlane = planeProblem(props?.criteria, rule.plane);
+  if (wrongPlane) return fail(wrongPlane);
   const criteria = JSON.stringify(props?.criteria ?? {}).toLowerCase();
   for (const name of names) {
     if (!criteria.includes(name.toLowerCase())) return fail('the rule\'s query does not name every identity it must watch');

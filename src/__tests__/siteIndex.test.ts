@@ -50,7 +50,7 @@ import {
 import { CHOSEN_SITE_NOTICE, chooseSite, listChosenSites, removeChosenSite, resetChosenSitesForTests } from '../services/siteIndex/chosenSites.js';
 import { restrictToSite, setSiteGraphFactoryForTests } from '../services/siteIndex/siteGraph.js';
 import { resetTripwireForTests } from '../services/siteIndex/tripwire.js';
-import { setArmGetForTests } from '../services/siteIndex/alertGate.js';
+import { querySource, setArmGetForTests } from '../services/siteIndex/alertGate.js';
 import { startSiteCycle } from '../services/siteIndex/siteUse.js';
 import { setAllowedSites } from '../services/serviceSettings.js';
 import { addGlobalDenyEntry } from '../services/denyList.js';
@@ -236,10 +236,12 @@ interface Arm {
 
 let arm: Arm;
 
+const ENTRA_QUERY = `AuditLogs | where TargetResources has "${PRINCIPAL_ID}" or TargetResources has "${GRANT_CLIENT_ID}"`;
+const EXCHANGE_QUERY = `OfficeActivity | where RecordType == "ExchangeAdmin" | where Parameters has "${PRINCIPAL_ID}" or Parameters has "${GRANT_CLIENT_ID}"`;
+
 function installArm(): void {
-  const query = `AuditLogs | where TargetResources has "${PRINCIPAL_ID}" or TargetResources has "${GRANT_CLIENT_ID}"`;
   arm = {
-    rules: new Map([[RULE_ENTRA, { enabled: true, query }], [RULE_EXCHANGE, { enabled: true, query }]]),
+    rules: new Map([[RULE_ENTRA, { enabled: true, query: ENTRA_QUERY }], [RULE_EXCHANGE, { enabled: true, query: EXCHANGE_QUERY }]]),
     fired: new Map([[RULE_ENTRA, T0 - 3 * DAY], [RULE_EXCHANGE, T0 - 3 * DAY]]),
   };
   setArmGetForTests(async (url) => {
@@ -424,7 +426,11 @@ describe('the permission alerts', () => {
     ['a rule is missing', () => arm.rules.set(RULE_EXCHANGE, null)],
     ['a rule is off', () => arm.rules.set(RULE_ENTRA, { enabled: false, query: `${PRINCIPAL_ID} ${GRANT_CLIENT_ID}` })],
     ['a rule doesn\'t name the identity', () => arm.rules.set(RULE_ENTRA, { enabled: true, query: `AuditLogs | where x has "${GRANT_CLIENT_ID}"` })],
-    ['a rule doesn\'t name the grant registration', () => arm.rules.set(RULE_EXCHANGE, { enabled: true, query: `x has "${PRINCIPAL_ID}"` })],
+    ['a rule doesn\'t name the grant registration', () => arm.rules.set(RULE_EXCHANGE, { enabled: true, query: `OfficeActivity | where x has "${PRINCIPAL_ID}"` })],
+    ['the Exchange rule is a copy of the Entra rule', () => arm.rules.set(RULE_EXCHANGE, { enabled: true, query: ENTRA_QUERY })],
+    ['the Entra rule watches Exchange\'s log', () => arm.rules.set(RULE_ENTRA, { enabled: true, query: EXCHANGE_QUERY })],
+    ['a rule reads from no table at all', () => arm.rules.set(RULE_ENTRA, { enabled: true, query: `print "${PRINCIPAL_ID} ${GRANT_CLIENT_ID}"` })],
+    ['the Exchange rule also reads the Entra log', () => arm.rules.set(RULE_EXCHANGE, { enabled: true, query: `${EXCHANGE_QUERY} | union (AuditLogs | where TargetResources has "${PRINCIPAL_ID}")` })],
     ['a rule has never fired', () => arm.fired.set(RULE_EXCHANGE, null)],
     ['a rule last fired more than 30 days ago', () => arm.fired.set(RULE_ENTRA, T0 - 31 * DAY)],
     ['Resource Manager refuses the read', () => { arm.status = 403; }],
@@ -432,6 +438,41 @@ describe('the permission alerts', () => {
     breakIt();
     expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('alerts-not-live');
     expect(graphCalls()).toEqual([]);
+  });
+
+  it.each([
+    ['the same id', () => RULE_ENTRA],
+    ['the same id in another case', () => RULE_ENTRA.toUpperCase().replace('/SUBSCRIPTIONS/', '/subscriptions/')],
+  ])('refuses one rule named as both Entra and Exchange (%s) before any call', async (_name, exchangeId) => {
+    process.env[ALERT_RULE_EXCHANGE_ENV] = exchangeId();
+    let armCalls = 0;
+    setArmGetForTests(async () => { armCalls += 1; return { status: 500, json: {} }; });
+    expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('misconfigured');
+    expect(armCalls).toBe(0);
+    expect(graphCalls()).toEqual([]);
+  });
+
+  it('refuses a duplicated Entra rule even though it fires and names every identity', async () => {
+    const copy = `/subscriptions/${SUB}/resourceGroups/rg-alerts/providers/Microsoft.Insights/scheduledQueryRules/entra-grants-copy`;
+    process.env[ALERT_RULE_EXCHANGE_ENV] = copy;
+    arm.rules.set(copy, { enabled: true, query: ENTRA_QUERY });
+    arm.fired.set(copy, T0 - DAY);
+    expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('alerts-not-live');
+    expect(graphCalls()).toEqual([]);
+  });
+
+  it('accepts rules whose queries open with comments', async () => {
+    arm.rules.set(RULE_ENTRA, { enabled: true, query: `// permission grants\n\n${ENTRA_QUERY}` });
+    arm.rules.set(RULE_EXCHANGE, { enabled: true, query: EXCHANGE_QUERY.replace(' | ', '\n| ') });
+    await startSiteCycle({ tenantId: TENANT, now });
+  });
+
+  it('reads the table a query starts from', () => {
+    expect(querySource('AuditLogs')).toBe('AuditLogs');
+    expect(querySource('  // c\nOfficeActivity\n| where 1')).toBe('OfficeActivity');
+    expect(querySource('let x = 1; AuditLogs')).toBeNull();
+    expect(querySource('union AuditLogs, OfficeActivity')).toBeNull();
+    expect(querySource('AuditLogs, OfficeActivity')).toBeNull();
   });
 
   it('a rule set up but not yet tested passes once its test event fires', async () => {
