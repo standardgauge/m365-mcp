@@ -10,14 +10,16 @@
  * copy and holds neither session store key; the tripwire has never opened
  * anything; both permission alert rules are live (alertGate.ts); the tripwire
  * passes now (tripwire.ts); and, while any label is blocked, label support is
- * proved (labelProof.ts). A cycle lasts CYCLE_MS. After that it refuses every
- * read and the loop starts a new one, which runs the tripwire again. The first
- * two checks run again before every openSite and every operation, so turning
- * chosen sites off stops a running cycle before its next Graph call.
+ * proved (labelProof.ts), with an audit row written before each read of the
+ * proof site. A cycle lasts CYCLE_MS. After that it refuses every read and the
+ * loop starts a new one, which runs the tripwire again. The first two checks
+ * run again before every openSite and every operation, so turning chosen sites
+ * off stops a running cycle before its next Graph call.
  *
  * A cycle opens one chosen site at a time. The site must be on the chosen
  * list within its lifetime and on the allow-list, and Graph must let the
- * identity list its drives. Its session offers three operations, each on one
+ * identity list its drives; the audit row naming the site is written before
+ * that list is asked for. Its session offers three operations, each on one
  * of the site's own drives: the change feed, the batch read and the batch
  * check. Before each one it checks that chosen sites are still on and this is
  * still the sync copy, then the cycle, the tripwire record and the chosen list
@@ -148,8 +150,13 @@ export async function startSiteCycle(input: { tenantId?: string; now?: () => num
     await requireChosenAndAllowed(tenantId, proof.siteId, clock()).catch((err: unknown) => {
       throw new SiteRefused('label-proof-missing', `the proof files' site can't be read: ${err instanceof Error ? err.message : String(err)}`);
     });
+    // The proof reads the proof site too, so each read is audited before it is sent.
+    await audit(tenantId, 'index.label_proof', `site:${proof.siteId}`);
     const drives = await siteDrives(raw, proof.siteId);
     if (!drives.has(proof.driveId)) throw new SiteRefused('label-proof-missing', 'the proof drive is not one of the proof site\'s drives');
+    for (const itemId of [proof.wordItemId, proof.pdfItemId]) {
+      await audit(tenantId, 'index.label_proof_read', `site:${proof.siteId}/drive:${proof.driveId}/item:${itemId}`);
+    }
     await proveLabelSupport(restrictToSite(raw, proof.siteId, drives), proof);
   }
 
@@ -173,9 +180,10 @@ export async function startSiteCycle(input: { tenantId?: string; now?: () => num
     async openSite(siteId: string): Promise<SiteSession> {
       if (typeof siteId !== 'string' || !siteId) throw new SiteRefused('site-not-chosen', 'name a chosen site');
       await requireChosenAndAllowed(tenantId, siteId, await live());
+      // Listing the drives is the first read of the site, so the row comes first.
+      await audit(tenantId, 'index.site_open', `site:${siteId}`);
       const drives = await siteDrives(raw, siteId);
       const graph = restrictToSite(raw, siteId, drives);
-      await audit(tenantId, 'index.site_open', `site:${siteId}`);
 
       const before = async (operation: string, drive: SiteDrive): Promise<string> => {
         const driveId = drive?.driveId;

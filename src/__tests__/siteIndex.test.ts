@@ -278,6 +278,21 @@ function graphCalls(): Array<{ method: string; path: string }> {
   return tenant.calls;
 }
 
+/** Graph calls that read the chosen site: its drive list and anything under one of its drives. */
+function chosenSiteCalls(): Array<{ method: string; path: string }> {
+  return tenant.calls.filter((c) => c.path.startsWith(`/sites/${CHOSEN}`) || c.path.startsWith('/drives/') || c.path.endsWith('/content'));
+}
+
+/** Interleave strict audit rows into the Graph call log, so their order against the calls can be read. */
+function logAuditsInCalls(fail?: (operation: string) => boolean): void {
+  memoryTables.beforeWrite = (table, _op, entity) => {
+    if (table !== 'auditLog') return;
+    const operation = String((entity as unknown as { operation?: unknown }).operation ?? '');
+    if (fail?.(operation)) throw new Error('storage down');
+    tenant.calls.push({ method: 'AUDIT', path: `${operation} ${String((entity as unknown as { resource?: unknown }).resource ?? '')}` });
+  };
+}
+
 beforeEach(async () => {
   jest.spyOn(console, 'log').mockImplementation(() => undefined);
   memoryTables.clear();
@@ -560,6 +575,43 @@ describe('label support', () => {
     expect(await site.batchCheck({ driveId: DRIVE }, ['f1'])).toEqual([{ itemId: 'f1', outcome: 'removed' }]);
   });
 
+  it('writes the proof site\'s audit rows before each of its reads', async () => {
+    proofEnv();
+    tenant.graphLabels.set('proof-docx', [LABEL]);
+    tenant.graphLabels.set('proof-pdf', [LABEL]);
+    logAuditsInCalls();
+    await startSiteCycle({ tenantId: TENANT, now });
+    const seq = graphCalls().filter((c) => c.method === 'AUDIT' || chosenSiteCalls().includes(c)).map((c) => (c.method === 'AUDIT' ? c.path : `${c.method} ${c.path}`));
+    const driveList = seq.indexOf(`GET /sites/${CHOSEN}/drives`);
+    expect(seq.indexOf(`index.label_proof site:${CHOSEN}`)).toBeGreaterThanOrEqual(0);
+    expect(seq.indexOf(`index.label_proof site:${CHOSEN}`)).toBeLessThan(driveList);
+    for (const item of ['proof-docx', 'proof-pdf']) {
+      const row = seq.indexOf(`index.label_proof_read site:${CHOSEN}/drive:${DRIVE}/item:${item}`);
+      expect(row).toBeGreaterThan(driveList);
+      const reads = seq.map((e, i) => (e.includes(`/items/${item}`) ? i : -1)).filter((i) => i >= 0);
+      expect(reads.length).toBe(2);
+      for (const i of reads) expect(row).toBeLessThan(i);
+    }
+  });
+
+  it('reads nothing from the proof site when its audit row can\'t be written', async () => {
+    proofEnv();
+    tenant.graphLabels.set('proof-docx', [LABEL]);
+    tenant.graphLabels.set('proof-pdf', [LABEL]);
+    logAuditsInCalls((op) => op === 'index.label_proof');
+    expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('audit-unavailable');
+    expect(chosenSiteCalls()).toEqual([]);
+  });
+
+  it('reads no proof file when the file\'s audit row can\'t be written', async () => {
+    proofEnv();
+    tenant.graphLabels.set('proof-docx', [LABEL]);
+    tenant.graphLabels.set('proof-pdf', [LABEL]);
+    logAuditsInCalls((op) => op === 'index.label_proof_read');
+    expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('audit-unavailable');
+    expect(chosenSiteCalls().filter((c) => c.path.includes('/items/'))).toEqual([]);
+  });
+
   it('with no label blocked, no proof is needed', async () => {
     memoryTables.tables.delete('GlobalDenyList');
     memoryTables.clear();
@@ -621,6 +673,24 @@ describe('only the chosen site, and only reads', () => {
     memoryTables.beforeWrite = (table) => { if (table === 'auditLog') throw new Error('storage down'); };
     expect(await refusal(site.readChanges({ driveId: DRIVE }))).toBe('audit-unavailable');
     memoryTables.beforeWrite = null;
+  });
+
+  it('reads nothing from a site when its open row can\'t be written', async () => {
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    const before = chosenSiteCalls().length;
+    logAuditsInCalls((op) => op === 'index.site_open');
+    expect(await refusal(cycle.openSite(CHOSEN))).toBe('audit-unavailable');
+    expect(chosenSiteCalls().length).toBe(before);
+  });
+
+  it('writes the open row before listing the site\'s drives', async () => {
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    logAuditsInCalls();
+    await cycle.openSite(CHOSEN);
+    expect(graphCalls().slice(-2)).toEqual([
+      { method: 'AUDIT', path: `index.site_open site:${CHOSEN}` },
+      { method: 'GET', path: `/sites/${CHOSEN}/drives` },
+    ]);
   });
 
   it('writes an audit row naming the site for every read', async () => {
