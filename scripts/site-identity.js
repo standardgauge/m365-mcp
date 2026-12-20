@@ -1,0 +1,367 @@
+#!/usr/bin/env node
+/**
+ * site-identity.js: grant, remove and audit the sync copy's access to chosen
+ * sites, run by an administrator with their own sign-in
+ * (docs/site-identity-script.md).
+ *
+ * The sync copy can't prove its own reach: site grants are kept on the sites,
+ * not in its token, and Microsoft says not to read that token anyway. So this
+ * runs outside it, as a person, and asks Graph directly.
+ *
+ *   M365_ADMIN_GRAPH_TOKEN=... node scripts/site-identity.js <command> [options]
+ *
+ * Commands:
+ *
+ *   assign-role --identity <clientId>
+ *       Give the identity Graph's Sites.Selected application permission. If it
+ *       already has it, take it off and put it back, which is the test event
+ *       for the Entra alert rule.
+ *   grant --identity <clientId> --site <siteId> --chosen <file>
+ *       Grant the identity the read role on one site. Refused unless the site
+ *       is on the chosen list.
+ *   remove --identity <clientId> --site <siteId>
+ *       Remove every permission the identity holds on one site.
+ *   remove-all --identity <clientId>
+ *       Remove the identity's permissions from every site the sign-in can
+ *       list. For incident response.
+ *   audit --identity <clientId> --chosen <file> --exchange <file>
+ *         [--grant-registration <clientId>]
+ *       Compare everything the identity holds with what was chosen. Exits 1 on
+ *       any difference, and on anything it couldn't check.
+ *
+ * `--chosen` is the console's chosen list: the JSON the Indexed Sites route
+ * returns, a JSON array of site ids, or one site id per line. `--exchange` is
+ * the JSON the PowerShell step in the doc writes from Exchange Online.
+ *
+ * The token is the administrator's own delegated Graph token, with
+ * Sites.FullControl.All, Application.Read.All and
+ * DelegatedPermissionGrant.Read.All (and AppRoleAssignment.ReadWrite.All for
+ * assign-role). It is read from the environment, never from a file or an
+ * argument, and never printed.
+ */
+
+'use strict';
+
+const fs = require('fs');
+
+const GRAPH = 'https://graph.microsoft.com/v1.0';
+const GRAPH_APP_ID = '00000003-0000-0000-c000-000000000000';
+const SITES_SELECTED = 'Sites.Selected';
+/** Delegated scopes the grant registration may hold. Anything else is a finding. */
+const GRANT_REGISTRATION_SCOPES = new Set(['mail.read', 'openid', 'profile', 'email', 'offline_access']);
+const EXCHANGE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+class ScriptError extends Error {}
+
+/** A small Graph client over `fetchImpl`, with the token held in the closure. */
+function createGraph(token, fetchImpl = fetch) {
+  async function call(method, path, body) {
+    const url = path.startsWith('https://') ? path : `${GRAPH}${path}`;
+    if (!url.startsWith(`${GRAPH}/`)) throw new ScriptError('refusing a URL that is not Graph v1.0');
+    const res = await fetchImpl(url, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    let json = null;
+    if (res.status !== 204) {
+      try { json = await res.json(); } catch { json = null; }
+    }
+    if (res.status >= 400) {
+      const err = new ScriptError(`${method} ${path.split('?')[0]} failed: ${res.status}${json?.error?.code ? ` ${json.error.code}` : ''}`);
+      err.status = res.status;
+      throw err;
+    }
+    return json;
+  }
+  return {
+    get: (path) => call('GET', path),
+    post: (path, body) => call('POST', path, body),
+    del: (path) => call('DELETE', path),
+    async getAll(path) {
+      const out = [];
+      let next = path;
+      for (let page = 0; next && page < 1000; page++) {
+        const json = await call('GET', next);
+        if (Array.isArray(json?.value)) out.push(...json.value);
+        next = json?.['@odata.nextLink'] ?? null;
+      }
+      return out;
+    },
+  };
+}
+
+function enc(id) {
+  return encodeURIComponent(id);
+}
+
+function guid(value, name) {
+  if (typeof value !== 'string' || !GUID_RE.test(value)) throw new ScriptError(`${name} must be a GUID`);
+  return value.toLowerCase();
+}
+
+/** Site ids from the console's JSON, a JSON array, or one per line. */
+function parseChosen(text) {
+  const trimmed = text.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    const json = JSON.parse(trimmed);
+    const list = Array.isArray(json) ? json : json?.sites;
+    if (!Array.isArray(list)) throw new ScriptError('the chosen list has no sites array');
+    return [...new Set(list.map((s) => (typeof s === 'string' ? s : s?.siteId)).filter((s) => typeof s === 'string' && s))];
+  }
+  return [...new Set(trimmed.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#')))];
+}
+
+/** Whether a site permission names this application. */
+function namesApp(permission, appId) {
+  const want = appId.toLowerCase();
+  const identities = [
+    ...(Array.isArray(permission?.grantedToIdentitiesV2) ? permission.grantedToIdentitiesV2 : []),
+    ...(Array.isArray(permission?.grantedToIdentities) ? permission.grantedToIdentities : []),
+    permission?.grantedToV2,
+    permission?.grantedTo,
+  ];
+  return identities.some((i) => typeof i?.application?.id === 'string' && i.application.id.toLowerCase() === want);
+}
+
+async function servicePrincipal(graph, appId) {
+  try {
+    return await graph.get(`/servicePrincipals(appId='${enc(appId)}')?$select=id,appId,displayName,appRoles`);
+  } catch (err) {
+    if (err.status === 404) return null;
+    throw err;
+  }
+}
+
+async function graphSitesSelected(graph) {
+  const sp = await servicePrincipal(graph, GRAPH_APP_ID);
+  const role = (sp?.appRoles ?? []).find((r) => r.value === SITES_SELECTED);
+  if (!sp || !role) throw new ScriptError('Microsoft Graph\'s Sites.Selected role could not be found');
+  return { graphSp: sp, role };
+}
+
+async function requireIdentity(graph, appId) {
+  const sp = await servicePrincipal(graph, appId);
+  if (!sp) throw new ScriptError('the identity has no service principal in this tenant');
+  return sp;
+}
+
+// ── Commands ──
+
+async function assignRole(graph, { identity }) {
+  const sp = await requireIdentity(graph, identity);
+  const { graphSp, role } = await graphSitesSelected(graph);
+  const assignments = await graph.getAll(`/servicePrincipals/${enc(sp.id)}/appRoleAssignments`);
+  const existing = assignments.filter((a) => a.resourceId === graphSp.id && a.appRoleId === role.id);
+  for (const a of existing) await graph.del(`/servicePrincipals/${enc(sp.id)}/appRoleAssignments/${enc(a.id)}`);
+  await graph.post(`/servicePrincipals/${enc(sp.id)}/appRoleAssignments`, { principalId: sp.id, resourceId: graphSp.id, appRoleId: role.id });
+  return [existing.length ? 'Sites.Selected taken off and put back (the Entra alert rule should fire)' : 'Sites.Selected assigned'];
+}
+
+async function grant(graph, { identity, site, chosen }) {
+  if (!chosen.includes(site)) throw new ScriptError('the site is not on the chosen list; choose it in the console first');
+  const sp = await requireIdentity(graph, identity);
+  const existing = (await graph.getAll(`/sites/${enc(site)}/permissions`)).filter((p) => namesApp(p, identity));
+  if (existing.some((p) => Array.isArray(p.roles) && p.roles.length === 1 && p.roles[0] === 'read')) return ['already granted read'];
+  if (existing.length) throw new ScriptError('the identity already holds a role other than read on this site; remove it first');
+  await graph.post(`/sites/${enc(site)}/permissions`, {
+    roles: ['read'],
+    grantedToIdentities: [{ application: { id: identity, displayName: sp.displayName ?? 'sync identity' } }],
+  });
+  return ['granted read'];
+}
+
+async function removeFromSite(graph, identity, site) {
+  const mine = (await graph.getAll(`/sites/${enc(site)}/permissions`)).filter((p) => namesApp(p, identity));
+  for (const p of mine) await graph.del(`/sites/${enc(site)}/permissions/${enc(p.id)}`);
+  return mine.length;
+}
+
+async function remove(graph, { identity, site }) {
+  const n = await removeFromSite(graph, identity, site);
+  return [n ? `removed ${n} permission(s)` : 'held no permission on the site'];
+}
+
+/** Every site the administrator's sign-in can list, by id. */
+async function listSites(graph) {
+  const sites = await graph.getAll('/sites?search=*&$select=id,webUrl,displayName&$top=200');
+  return [...new Set(sites.map((s) => s.id).filter(Boolean))];
+}
+
+async function removeAll(graph, { identity }) {
+  const lines = [];
+  let failed = 0;
+  for (const site of await listSites(graph)) {
+    try {
+      const n = await removeFromSite(graph, identity, site);
+      if (n) lines.push(`${site}: removed ${n} permission(s)`);
+    } catch (err) {
+      failed++;
+      lines.push(`${site}: could not be checked (${err.message})`);
+    }
+  }
+  lines.push(failed ? `${failed} site(s) could not be checked; remove the identity's access to them by hand, or delete the identity` : 'done');
+  return lines;
+}
+
+function parseExchange(text, appIds, now) {
+  const json = JSON.parse(text);
+  const findings = [];
+  const generated = Date.parse(json?.generatedAt ?? '');
+  if (!Number.isFinite(generated) || now - generated > EXCHANGE_MAX_AGE_MS || generated - now > EXCHANGE_MAX_AGE_MS) {
+    findings.push('exchange: the inventory is missing its time or more than a day old; run the PowerShell step again');
+  }
+  const checked = new Set((Array.isArray(json?.checkedAppIds) ? json.checkedAppIds : []).map((s) => String(s).toLowerCase()));
+  for (const id of appIds) if (!checked.has(id)) findings.push(`exchange: the inventory doesn't cover ${id}`);
+  for (const sp of Array.isArray(json?.servicePrincipals) ? json.servicePrincipals : []) {
+    findings.push(`exchange: service principal registered for ${sp?.AppId ?? sp?.appId ?? 'an audited app'}; none is expected`);
+  }
+  for (const ra of Array.isArray(json?.roleAssignments) ? json.roleAssignments : []) {
+    findings.push(`exchange: management role assignment ${ra?.Role ?? ra?.role ?? '?'} (${ra?.Name ?? ra?.name ?? '?'}); none is expected`);
+  }
+  return findings;
+}
+
+async function appPermissionFindings(graph, label, sp, graphSp, allowedRoleId) {
+  const findings = [];
+  const roleName = (a) => {
+    if (a.resourceId === graphSp.id) return (graphSp.appRoles ?? []).find((r) => r.id === a.appRoleId)?.value ?? a.appRoleId;
+    return a.appRoleId;
+  };
+  const assignments = await graph.getAll(`/servicePrincipals/${enc(sp.id)}/appRoleAssignments`);
+  let hasAllowed = false;
+  for (const a of assignments) {
+    if (allowedRoleId && a.resourceId === graphSp.id && a.appRoleId === allowedRoleId) hasAllowed = true;
+    else findings.push(`${label}: extra permission ${a.resourceDisplayName ?? a.resourceId} ${roleName(a)}`);
+  }
+  if (allowedRoleId && !hasAllowed) findings.push(`${label}: does not hold Sites.Selected`);
+  return { findings, grants: await graph.getAll(`/oauth2PermissionGrants?$filter=clientId eq '${enc(sp.id)}'`) };
+}
+
+async function audit(graph, { identity, chosen, exchangeText, grantRegistration, now = Date.now() }) {
+  const findings = [];
+  const notes = [];
+  const { graphSp, role } = await graphSitesSelected(graph);
+
+  // The identity's app roles and delegated grants.
+  const sp = await requireIdentity(graph, identity);
+  const mine = await appPermissionFindings(graph, 'identity', sp, graphSp, role.id);
+  findings.push(...mine.findings);
+  for (const g of mine.grants) findings.push(`identity: extra delegated grant ${g.scope ?? ''}`.trim());
+  notes.push(`identity holds ${mine.findings.length === 0 ? 'only Sites.Selected' : 'more than Sites.Selected'}`);
+
+  // The grant registration: delegated Mail.Read and nothing else.
+  const appIds = [identity];
+  if (grantRegistration) {
+    appIds.push(grantRegistration);
+    const reg = await servicePrincipal(graph, grantRegistration);
+    if (!reg) {
+      notes.push('grant registration has no service principal yet; nothing granted');
+    } else {
+      const r = await appPermissionFindings(graph, 'grant registration', reg, graphSp, null);
+      findings.push(...r.findings);
+      let mailRead = false;
+      for (const g of r.grants) {
+        const scopes = String(g.scope ?? '').split(/\s+/).filter(Boolean);
+        if (g.resourceId !== graphSp.id) { findings.push(`grant registration: delegated grant on a resource other than Microsoft Graph (${g.resourceId})`); continue; }
+        for (const s of scopes) {
+          if (s.toLowerCase() === 'mail.read') mailRead = true;
+          else if (!GRANT_REGISTRATION_SCOPES.has(s.toLowerCase())) findings.push(`grant registration: extra delegated permission ${s}`);
+        }
+      }
+      if (r.grants.length && !mailRead) notes.push('grant registration has delegated grants without Mail.Read');
+    }
+  }
+
+  // Exchange: no service principal and no role assignment for either.
+  if (exchangeText === undefined) findings.push('exchange: not inventoried; run the PowerShell step and pass --exchange');
+  else findings.push(...parseExchange(exchangeText, appIds, now));
+
+  // Sites: every grant on every site the sign-in can list, against the chosen list.
+  const chosenSet = new Set(chosen);
+  const sites = [...new Set([...chosen, ...(await listSites(graph))])];
+  for (const site of sites) {
+    let perms;
+    try {
+      perms = (await graph.getAll(`/sites/${enc(site)}/permissions`)).filter((p) => namesApp(p, identity));
+    } catch (err) {
+      findings.push(`site ${site}: grants could not be read (${err.message})`);
+      continue;
+    }
+    if (chosenSet.has(site)) {
+      if (perms.length === 0) findings.push(`site ${site}: chosen but not granted`);
+      for (const p of perms) {
+        const roles = Array.isArray(p.roles) ? p.roles : [];
+        if (!(roles.length === 1 && roles[0] === 'read')) findings.push(`site ${site}: holds ${roles.join(', ') || 'no role'}, expected read only`);
+      }
+    } else if (perms.length > 0) {
+      findings.push(`extra site ${site}: granted but not chosen`);
+    }
+  }
+  notes.push(`checked ${sites.length} site(s), ${chosen.length} chosen`);
+  return { findings, notes };
+}
+
+// ── CLI ──
+
+function parseArgs(argv) {
+  const [command, ...rest] = argv;
+  const opts = {};
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (!a.startsWith('--')) throw new ScriptError(`unexpected argument ${a}`);
+    const v = rest[i + 1];
+    if (v === undefined || v.startsWith('--')) throw new ScriptError(`${a} needs a value`);
+    opts[a.slice(2)] = v;
+    i++;
+  }
+  return { command, opts };
+}
+
+async function main(argv = process.argv.slice(2), env = process.env, fetchImpl = fetch, out = console.log) {
+  const { command, opts } = parseArgs(argv);
+  const token = (env.M365_ADMIN_GRAPH_TOKEN ?? '').trim();
+  if (!token) throw new ScriptError('set M365_ADMIN_GRAPH_TOKEN to your own Graph token (docs/site-identity-script.md)');
+  const graph = createGraph(token, fetchImpl);
+  const identity = guid(opts.identity, '--identity');
+  const chosen = () => {
+    if (!opts.chosen) throw new ScriptError('--chosen is required');
+    return parseChosen(fs.readFileSync(opts.chosen, 'utf8'));
+  };
+  const site = () => {
+    if (!opts.site) throw new ScriptError('--site is required');
+    return opts.site;
+  };
+  let lines;
+  switch (command) {
+    case 'assign-role': lines = await assignRole(graph, { identity }); break;
+    case 'grant': lines = await grant(graph, { identity, site: site(), chosen: chosen() }); break;
+    case 'remove': lines = await remove(graph, { identity, site: site() }); break;
+    case 'remove-all': lines = await removeAll(graph, { identity }); break;
+    case 'audit': {
+      const result = await audit(graph, {
+        identity,
+        chosen: chosen(),
+        exchangeText: opts.exchange ? fs.readFileSync(opts.exchange, 'utf8') : undefined,
+        grantRegistration: opts['grant-registration'] ? guid(opts['grant-registration'], '--grant-registration') : undefined,
+      });
+      for (const n of result.notes) out(n);
+      for (const f of result.findings) out(`FAIL ${f}`);
+      out(result.findings.length ? `audit failed: ${result.findings.length} difference(s)` : 'audit passed');
+      return result.findings.length ? 1 : 0;
+    }
+    default: throw new ScriptError('commands: assign-role, grant, remove, remove-all, audit');
+  }
+  for (const l of lines) out(l);
+  return 0;
+}
+
+if (require.main === module) {
+  main().then((code) => { process.exitCode = code; }, (err) => {
+    console.error(err instanceof ScriptError ? `error: ${err.message}` : err);
+    process.exitCode = 2;
+  });
+}
+
+module.exports = { createGraph, parseChosen, namesApp, parseExchange, assignRole, grant, remove, removeAll, audit, main, ScriptError };

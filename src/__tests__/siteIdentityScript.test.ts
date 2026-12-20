@@ -1,0 +1,284 @@
+/**
+ * scripts/site-identity.js: the administrator's grant, remove and audit of the
+ * sync copy's site identity, run against a fake Graph.
+ *
+ * What these tests hold:
+ *  - the audit passes on exactly what was chosen, and fails on an extra Graph
+ *    permission, an extra delegated grant, an extra site, a chosen site that
+ *    isn't granted, a site role wider than read, anything Exchange holds for
+ *    either app, a stale Exchange inventory, and a grant registration with
+ *    more than Mail.Read;
+ *  - grant refuses a site that isn't on the chosen list;
+ *  - remove and remove-all take the identity off sites and leave other apps'
+ *    grants alone;
+ *  - the token comes only from the environment and is never printed.
+ */
+import { mkdtempSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+
+const script = require('../../scripts/site-identity.js') as {
+  createGraph: (token: string, fetchImpl: typeof fetch) => unknown;
+  audit: (graph: unknown, opts: Record<string, unknown>) => Promise<{ findings: string[]; notes: string[] }>;
+  grant: (graph: unknown, opts: Record<string, unknown>) => Promise<string[]>;
+  remove: (graph: unknown, opts: Record<string, unknown>) => Promise<string[]>;
+  removeAll: (graph: unknown, opts: Record<string, unknown>) => Promise<string[]>;
+  assignRole: (graph: unknown, opts: Record<string, unknown>) => Promise<string[]>;
+  parseChosen: (text: string) => string[];
+  main: (argv: string[], env: NodeJS.ProcessEnv, fetchImpl: typeof fetch, out: (l: string) => void) => Promise<number>;
+};
+
+const IDENTITY = '0a0a0a0a-0000-0000-0000-000000000001';
+const IDENTITY_SP = 'sp-identity';
+const GRANT_REG = '0c0c0c0c-0000-0000-0000-000000000003';
+const GRANT_REG_SP = 'sp-grant';
+const OTHER_APP = '0f0f0f0f-0000-0000-0000-00000000000f';
+const GRAPH_SP = 'sp-graph';
+const SITES_SELECTED = 'role-sites-selected';
+const MAIL_READ_ALL = 'role-mail-read';
+const SITE_A = 'fabrikam.sharepoint.com,aaaa,1111';
+const SITE_B = 'fabrikam.sharepoint.com,bbbb,2222';
+const SITE_C = 'fabrikam.sharepoint.com,cccc,3333';
+const NOW = Date.parse('2026-12-20T12:00:00Z');
+const TOKEN = 'admin-token-secret-value';
+
+interface Perm { id: string; roles: string[]; appId: string }
+
+interface World {
+  appRoles: Map<string, Array<{ id: string; resourceId: string; appRoleId: string; resourceDisplayName: string }>>;
+  delegated: Map<string, Array<{ resourceId: string; scope: string }>>;
+  sites: Map<string, Perm[]>;
+  requests: Array<{ method: string; url: string; auth: string; body?: unknown }>;
+  nextId: number;
+}
+
+let world: World;
+
+function reset(): void {
+  world = {
+    appRoles: new Map([
+      [IDENTITY_SP, [{ id: 'a1', resourceId: GRAPH_SP, appRoleId: SITES_SELECTED, resourceDisplayName: 'Microsoft Graph' }]],
+      [GRANT_REG_SP, []],
+    ]),
+    delegated: new Map([[IDENTITY_SP, []], [GRANT_REG_SP, [{ resourceId: GRAPH_SP, scope: 'openid offline_access Mail.Read' }]]]),
+    sites: new Map([
+      [SITE_A, [{ id: 'p-a', roles: ['read'], appId: IDENTITY }, { id: 'p-a2', roles: ['write'], appId: OTHER_APP }]],
+      [SITE_B, [{ id: 'p-b', roles: ['read'], appId: IDENTITY }]],
+      [SITE_C, [{ id: 'p-c', roles: ['read'], appId: OTHER_APP }]],
+    ]),
+    requests: [],
+    nextId: 1,
+  };
+}
+
+function reply(status: number, json?: unknown): Response {
+  return { status, json: () => Promise.resolve(json ?? {}) } as Response;
+}
+
+const fakeFetch = (async (input: string | URL, init: RequestInit = {}) => {
+  const url = String(input);
+  const method = init.method ?? 'GET';
+  const auth = String((init.headers as Record<string, string>)?.Authorization ?? '');
+  const body = typeof init.body === 'string' ? JSON.parse(init.body) as unknown : undefined;
+  world.requests.push({ method, url, auth, body });
+  const u = new URL(url);
+  const path = decodeURIComponent(u.pathname.replace(/^\/v1\.0/, ''));
+
+  let m = /^\/servicePrincipals\(appId='([^']+)'\)$/.exec(path);
+  if (m) {
+    if (m[1] === '00000003-0000-0000-c000-000000000000') {
+      return reply(200, { id: GRAPH_SP, appRoles: [{ id: SITES_SELECTED, value: 'Sites.Selected' }, { id: MAIL_READ_ALL, value: 'Mail.Read' }] });
+    }
+    if (m[1] === IDENTITY) return reply(200, { id: IDENTITY_SP, appId: IDENTITY, displayName: 'mcp-sync' });
+    if (m[1] === GRANT_REG) return reply(200, { id: GRANT_REG_SP, appId: GRANT_REG, displayName: 'mcp-index-grants' });
+    return reply(404, { error: { code: 'Request_ResourceNotFound' } });
+  }
+  m = /^\/servicePrincipals\/([^/]+)\/appRoleAssignments(?:\/([^/]+))?$/.exec(path);
+  if (m) {
+    const list = world.appRoles.get(m[1]) ?? [];
+    if (method === 'GET') return reply(200, { value: list });
+    if (method === 'DELETE') { world.appRoles.set(m[1], list.filter((a) => a.id !== m![2])); return reply(204); }
+    if (method === 'POST') {
+      const b = body as { resourceId: string; appRoleId: string };
+      list.push({ id: `a${world.nextId++}`, resourceId: b.resourceId, appRoleId: b.appRoleId, resourceDisplayName: 'Microsoft Graph' });
+      world.appRoles.set(m[1], list);
+      return reply(201, {});
+    }
+  }
+  if (path === '/oauth2PermissionGrants') {
+    const client = /clientId eq '([^']+)'/.exec(u.searchParams.get('$filter') ?? '')?.[1] ?? '';
+    return reply(200, { value: world.delegated.get(client) ?? [] });
+  }
+  if (path === '/sites' && u.searchParams.get('search') === '*') {
+    return reply(200, { value: [...world.sites.keys()].map((id) => ({ id })) });
+  }
+  m = /^\/sites\/([^/]+)\/permissions(?:\/([^/]+))?$/.exec(path);
+  if (m) {
+    const perms = world.sites.get(m[1]);
+    if (!perms) return reply(404, { error: { code: 'itemNotFound' } });
+    if (method === 'GET') {
+      return reply(200, { value: perms.map((p) => ({ id: p.id, roles: p.roles, grantedToIdentitiesV2: [{ application: { id: p.appId } }] })) });
+    }
+    if (method === 'DELETE') { world.sites.set(m[1], perms.filter((p) => p.id !== m![2])); return reply(204); }
+    if (method === 'POST') {
+      const b = body as { roles: string[]; grantedToIdentities: Array<{ application: { id: string } }> };
+      perms.push({ id: `p${world.nextId++}`, roles: b.roles, appId: b.grantedToIdentities[0].application.id });
+      return reply(201, {});
+    }
+  }
+  return reply(500, { error: { code: `unexpected ${method} ${path}` } });
+}) as typeof fetch;
+
+function exchange(over: Record<string, unknown> = {}): string {
+  return JSON.stringify({ generatedAt: new Date(NOW - 60_000).toISOString(), checkedAppIds: [IDENTITY, GRANT_REG], servicePrincipals: [], roleAssignments: [], ...over });
+}
+
+function graph() {
+  return script.createGraph(TOKEN, fakeFetch);
+}
+
+function run(over: Record<string, unknown> = {}) {
+  return script.audit(graph(), { identity: IDENTITY, chosen: [SITE_A, SITE_B], exchangeText: exchange(), grantRegistration: GRANT_REG, now: NOW, ...over });
+}
+
+beforeEach(reset);
+
+describe('audit', () => {
+  it('passes on exactly what was chosen', async () => {
+    const result = await run();
+    expect(result.findings).toEqual([]);
+  });
+
+  it('reports an extra Graph permission on the identity', async () => {
+    world.appRoles.get(IDENTITY_SP)!.push({ id: 'a2', resourceId: GRAPH_SP, appRoleId: MAIL_READ_ALL, resourceDisplayName: 'Microsoft Graph' });
+    expect((await run()).findings).toEqual(['identity: extra permission Microsoft Graph Mail.Read']);
+  });
+
+  it('reports an identity that has lost Sites.Selected', async () => {
+    world.appRoles.set(IDENTITY_SP, []);
+    expect((await run()).findings).toEqual(['identity: does not hold Sites.Selected']);
+  });
+
+  it('reports a delegated grant on the identity', async () => {
+    world.delegated.set(IDENTITY_SP, [{ resourceId: GRAPH_SP, scope: 'Files.Read.All' }]);
+    expect((await run()).findings).toEqual(['identity: extra delegated grant Files.Read.All']);
+  });
+
+  it('reports an extra site: granted but not chosen', async () => {
+    world.sites.get(SITE_C)!.push({ id: 'p-c2', roles: ['read'], appId: IDENTITY });
+    expect((await run()).findings).toEqual([`extra site ${SITE_C}: granted but not chosen`]);
+  });
+
+  it('reports a site removed from the chosen list whose grant is still on the identity', async () => {
+    expect((await run({ chosen: [SITE_A] })).findings).toEqual([`extra site ${SITE_B}: granted but not chosen`]);
+  });
+
+  it('reports a chosen site that isn\'t granted, and a role wider than read', async () => {
+    world.sites.set(SITE_B, []);
+    world.sites.get(SITE_A)![0].roles = ['write'];
+    expect((await run()).findings.sort()).toEqual([`site ${SITE_A}: holds write, expected read only`, `site ${SITE_B}: chosen but not granted`].sort());
+  });
+
+  it('reports a site whose grants it couldn\'t read: an audit that couldn\'t look doesn\'t pass', async () => {
+    const chosen = [SITE_A, SITE_B, 'fabrikam.sharepoint.com,gone,0000'];
+    const findings = (await run({ chosen })).findings;
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatch(/^site fabrikam\.sharepoint\.com,gone,0000: grants could not be read/);
+  });
+
+  it('reports anything Exchange holds for either app', async () => {
+    const findings = (await run({ exchangeText: exchange({
+      servicePrincipals: [{ AppId: IDENTITY, ObjectId: 'x' }],
+      roleAssignments: [{ Name: 'Application Mail.Read-x', Role: 'Application Mail.Read' }],
+    }) })).findings;
+    expect(findings).toEqual([
+      `exchange: service principal registered for ${IDENTITY}; none is expected`,
+      'exchange: management role assignment Application Mail.Read (Application Mail.Read-x); none is expected',
+    ]);
+  });
+
+  it('fails without an Exchange inventory, with a stale one, and with one that doesn\'t cover both apps', async () => {
+    expect((await run({ exchangeText: undefined })).findings).toEqual(['exchange: not inventoried; run the PowerShell step and pass --exchange']);
+    expect((await run({ exchangeText: exchange({ generatedAt: new Date(NOW - 2 * 24 * 3600_000).toISOString() }) })).findings[0]).toMatch(/more than a day old/);
+    expect((await run({ exchangeText: exchange({ checkedAppIds: [IDENTITY] }) })).findings).toEqual([`exchange: the inventory doesn't cover ${GRANT_REG}`]);
+  });
+
+  it('reports a grant registration with more than delegated Mail.Read', async () => {
+    world.delegated.set(GRANT_REG_SP, [{ resourceId: GRAPH_SP, scope: 'openid offline_access Mail.Read Mail.Send' }]);
+    world.appRoles.set(GRANT_REG_SP, [{ id: 'g1', resourceId: GRAPH_SP, appRoleId: MAIL_READ_ALL, resourceDisplayName: 'Microsoft Graph' }]);
+    expect((await run()).findings.sort()).toEqual([
+      'grant registration: extra delegated permission Mail.Send',
+      'grant registration: extra permission Microsoft Graph Mail.Read',
+    ].sort());
+  });
+
+  it('only reads', async () => {
+    await run();
+    expect(world.requests.every((r) => r.method === 'GET')).toBe(true);
+  });
+});
+
+describe('grant, remove and remove-all', () => {
+  it('grant refuses a site that isn\'t on the chosen list, before any request', async () => {
+    await expect(script.grant(graph(), { identity: IDENTITY, site: SITE_C, chosen: [SITE_A, SITE_B] })).rejects.toThrow(/not on the chosen list/);
+    expect(world.requests).toEqual([]);
+  });
+
+  it('grant gives the read role and nothing more', async () => {
+    world.sites.set(SITE_A, []);
+    expect(await script.grant(graph(), { identity: IDENTITY, site: SITE_A, chosen: [SITE_A] })).toEqual(['granted read']);
+    const post = world.requests.find((r) => r.method === 'POST')!;
+    expect(post.body).toEqual({ roles: ['read'], grantedToIdentities: [{ application: { id: IDENTITY, displayName: 'mcp-sync' } }] });
+    expect(await script.grant(graph(), { identity: IDENTITY, site: SITE_A, chosen: [SITE_A] })).toEqual(['already granted read']);
+  });
+
+  it('remove takes the identity off one site and leaves other apps\' grants', async () => {
+    await script.remove(graph(), { identity: IDENTITY, site: SITE_A });
+    expect(world.sites.get(SITE_A)!.map((p) => p.appId)).toEqual([OTHER_APP]);
+    expect(world.sites.get(SITE_B)!.map((p) => p.appId)).toEqual([IDENTITY]);
+  });
+
+  it('remove-all takes the identity off every site', async () => {
+    await script.removeAll(graph(), { identity: IDENTITY });
+    for (const perms of world.sites.values()) expect(perms.some((p) => p.appId === IDENTITY)).toBe(false);
+    expect(world.sites.get(SITE_C)!.map((p) => p.appId)).toEqual([OTHER_APP]);
+  });
+
+  it('assign-role puts Sites.Selected on, and takes it off and back on as the alert test event', async () => {
+    world.appRoles.set(IDENTITY_SP, []);
+    expect(await script.assignRole(graph(), { identity: IDENTITY })).toEqual(['Sites.Selected assigned']);
+    expect(await script.assignRole(graph(), { identity: IDENTITY })).toEqual(['Sites.Selected taken off and put back (the Entra alert rule should fire)']);
+    expect(world.appRoles.get(IDENTITY_SP)!.map((a) => a.appRoleId)).toEqual([SITES_SELECTED]);
+  });
+});
+
+describe('the command line', () => {
+  it('reads the chosen list in each of its forms', () => {
+    expect(script.parseChosen(JSON.stringify({ enabled: true, sites: [{ siteId: SITE_A }, { siteId: SITE_B }] }))).toEqual([SITE_A, SITE_B]);
+    expect(script.parseChosen(JSON.stringify([SITE_A]))).toEqual([SITE_A]);
+    expect(script.parseChosen(`# chosen\n${SITE_A}\n\n${SITE_B}\n`)).toEqual([SITE_A, SITE_B]);
+  });
+
+  it('exits 1 on a difference, never prints the token, and sends it only to Graph', async () => {
+    world.sites.get(SITE_C)!.push({ id: 'p-c2', roles: ['read'], appId: IDENTITY });
+    const dir = mkdtempSync(join(tmpdir(), 'site-identity-'));
+    writeFileSync(join(dir, 'chosen.txt'), `${SITE_A}\n${SITE_B}\n`);
+    writeFileSync(join(dir, 'exchange.json'), JSON.stringify({ generatedAt: new Date().toISOString(), checkedAppIds: [IDENTITY], servicePrincipals: [], roleAssignments: [] }));
+    const out: string[] = [];
+    const code = await script.main(
+      ['audit', '--identity', IDENTITY, '--chosen', join(dir, 'chosen.txt'), '--exchange', join(dir, 'exchange.json')],
+      { M365_ADMIN_GRAPH_TOKEN: TOKEN },
+      fakeFetch,
+      (l) => out.push(l),
+    );
+    expect(code).toBe(1);
+    expect(out).toContain(`FAIL extra site ${SITE_C}: granted but not chosen`);
+    expect(out.join('\n')).not.toContain(TOKEN);
+    expect(world.requests.every((r) => r.url.startsWith('https://graph.microsoft.com/v1.0/') && r.auth === `Bearer ${TOKEN}`)).toBe(true);
+  });
+
+  it('refuses to run without the token in the environment', async () => {
+    await expect(script.main(['audit', '--identity', IDENTITY], {}, fakeFetch, () => undefined)).rejects.toThrow(/M365_ADMIN_GRAPH_TOKEN/);
+    expect(world.requests).toEqual([]);
+  });
+});

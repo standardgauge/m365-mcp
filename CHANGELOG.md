@@ -28,6 +28,25 @@ forward on its image alone.
 
 ### Added
 
+- Chosen sites for an outside retrieval index
+  ([docs/index-sites.md](docs/index-sites.md)), off unless
+  `MCP_SITE_INDEX_ENABLED=true`. An administrator picks shared sites from the
+  allow-list in the console, confirming that everything in each will be
+  indexed, and the sync-only copy reads their files, change feed and labels
+  with its own managed identity under Graph's `Sites.Selected`, through a
+  client that reads only the picked site's own drives and never writes. Before
+  every sync cycle it checks that both permission alert rules exist, are on,
+  name the identity and have fired in the last 30 days, then tries a set-aside
+  site, mailbox and OneDrive; if any opens it stops every read and records the
+  trip until an administrator clears it. While any label is blocked, it reads
+  a known label back from a Word file and a PDF first, and an empty answer
+  refuses every shared site. `scripts/site-identity.js` grants and removes one
+  site with an administrator's own sign-in and audits every Graph permission,
+  site grant and Exchange assignment the identity holds against the picked
+  sites ([docs/site-identity-script.md](docs/site-identity-script.md)). With
+  it off the routes, the tool list and the templates' output are unchanged.
+  The README and [what an agent can never do](docs/what-an-agent-can-never-do.md)
+  now state the application permission a deployment has when it is on.
 - An internal change feed for the server's own index sync
   ([docs/index-change-feed.md](docs/index-change-feed.md)), off unless
   `MCP_CHANGE_FEED_ENABLED=true`. It reports what changed in one mail folder

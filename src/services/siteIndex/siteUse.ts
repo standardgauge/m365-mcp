@@ -1,0 +1,200 @@
+/**
+ * Reading chosen sites: the sync copy's loop, and nothing else.
+ *
+ * startSiteCycle is the one way in. Nothing under functions/ or mcp/ imports
+ * this module (src/__tests__/siteIndexNoSurface.test.ts holds that), and it
+ * refuses to run anywhere but the sync copy, so no request can reach the
+ * site identity: there is no route, no tool and no bearer.
+ *
+ * Starting a cycle checks, in order: chosen sites are on; this is the sync
+ * copy and holds neither session store key; the tripwire has never opened
+ * anything; both permission alert rules are live (alertGate.ts); the tripwire
+ * passes now (tripwire.ts); and, while any label is blocked, label support is
+ * proved (labelProof.ts). A cycle lasts CYCLE_MS. After that it refuses every
+ * read and the loop starts a new one, which runs the tripwire again.
+ *
+ * A cycle opens one chosen site at a time. The site must be on the chosen
+ * list within its lifetime and on the allow-list, and Graph must let the
+ * identity list its drives. Its session offers three operations, each on one
+ * of the site's own drives: the change feed, the batch read and the batch
+ * check. Before each one it checks the cycle, the tripwire record and the
+ * chosen list again, and writes its audit row naming the site; any of those
+ * failing refuses it. Each runs through a Graph client that reads only that
+ * site's drives (siteGraph.ts), never through what the index sent, and under
+ * the same allow-list, deny-list and blocked labels as every other read. The
+ * deny lists and labels are the administrator's: the identity is nobody, so no
+ * personal list applies to it.
+ */
+
+import { createHash } from 'crypto';
+import { logAccessStrict } from '../auditLog.js';
+import { readChanges, type ChangePage, type FeedGrant } from '../changeFeed/changeFeed.js';
+import { batchCheck, batchRead, type CheckOutcome, type IndexBatchContext, type ReadOutcome } from '../indexBatch.js';
+import { loadBlockedLabelIds } from '../labelPolicy.js';
+import { encodeGraphId } from '../opaqueId.js';
+import { getAllowedSites } from '../serviceSettings.js';
+import { activeChosenSite } from './chosenSites.js';
+import {
+  alertRules,
+  assertSiteSyncCopy,
+  CYCLE_MS,
+  labelProofSettings,
+  requireSiteIndexEnabled,
+  SITE_DENY_SUBJECT,
+  SiteRefused,
+  siteTenant,
+  syncIdentity,
+  tripwireTargets,
+} from './config.js';
+import { assertAlertsLive } from './alertGate.js';
+import { proveLabelSupport } from './labelProof.js';
+import { identityGraph, restrictToSite, type GraphLike } from './siteGraph.js';
+import { assertNotTripped, runTripwire } from './tripwire.js';
+
+/** One drive of a chosen site, by Graph drive id. */
+export interface SiteDrive { driveId: string }
+
+/** What the sync loop holds while it reads one chosen site. */
+export interface SiteSession {
+  readonly siteId: string;
+  readonly driveIds: readonly string[];
+  /** One change feed page for a drive. */
+  readChanges(drive: SiteDrive, cursor?: string): Promise<ChangePage>;
+  /** Clean chunks for up to 20 files in a drive. */
+  batchRead(drive: SiteDrive, itemIds: readonly string[]): Promise<ReadOutcome[]>;
+  /** Allowed or removed for up to 20 files in a drive. */
+  batchCheck(drive: SiteDrive, itemIds: readonly string[], labelChecks?: ReadonlyMap<string, string>): Promise<CheckOutcome[]>;
+}
+
+/** One sync cycle: every gate has passed, for CYCLE_MS. */
+export interface SiteCycle {
+  readonly startedAt: number;
+  readonly endsAt: number;
+  openSite(siteId: string): Promise<SiteSession>;
+}
+
+/** The id the change feed keys a site's cursors and lease on. Not a grant: nothing is stored under it but cursors. */
+export function siteFeedId(siteId: string): string {
+  return `site-${createHash('sha256').update(siteId).digest('hex').slice(0, 32)}`;
+}
+
+async function audit(tenantId: string, operation: string, resource: string): Promise<void> {
+  try {
+    await logAccessStrict({ tenantId, userId: SITE_DENY_SUBJECT, userEmail: '', operation, resource, result: 'allowed', reason: 'site identity', source: 'sync' });
+  } catch (err) {
+    throw new SiteRefused('audit-unavailable', `the audit row could not be written: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** The site's own drive ids, as Graph lists them to the identity. */
+async function siteDrives(raw: GraphLike, siteId: string): Promise<Set<string>> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let res: any;
+  try {
+    res = await restrictToSite(raw, siteId, null).api(`/sites/${encodeGraphId(siteId, 'siteId')}/drives`).select('id').get();
+  } catch (err) {
+    if (err instanceof SiteRefused) throw err;
+    const status = (err as { statusCode?: number } | null)?.statusCode;
+    if (status === 403 || status === 404) throw new SiteRefused('site-not-granted', 'Graph refuses the site to the identity; grant it first');
+    throw new SiteRefused('record-unavailable', `the site's drives could not be listed (${status ?? 'error'})`);
+  }
+  const ids = new Set<string>();
+  for (const d of Array.isArray(res?.value) ? res.value : []) if (typeof d?.id === 'string' && d.id) ids.add(d.id);
+  return ids;
+}
+
+async function requireChosenAndAllowed(tenantId: string, siteId: string, now: number): Promise<void> {
+  if (!(await activeChosenSite(siteId, now, tenantId))) throw new SiteRefused('site-not-chosen', 'the site is not chosen, or its lifetime has run out');
+  let allowed: Array<{ id: string }>;
+  try {
+    allowed = await getAllowedSites(tenantId);
+  } catch {
+    throw new SiteRefused('record-unavailable', 'the allow-list could not be read');
+  }
+  if (!allowed.some((s) => s.id === siteId)) throw new SiteRefused('site-not-allowed', 'the site is not on the allow-list');
+}
+
+/**
+ * Start a sync cycle. Throws SiteRefused naming the first gate that failed;
+ * nothing is read from any chosen site unless every gate passes.
+ */
+export async function startSiteCycle(input: { tenantId?: string; now?: () => number } = {}): Promise<SiteCycle> {
+  requireSiteIndexEnabled();
+  assertSiteSyncCopy();
+  // Settings first, so a deployment missing one refuses before anything is called.
+  const identity = syncIdentity();
+  const targets = tripwireTargets();
+  const rules = alertRules();
+  const proof = labelProofSettings();
+  const clock = input.now ?? Date.now;
+  const tenantId = siteTenant(input.tenantId);
+
+  await assertNotTripped(tenantId);
+  await assertAlertsLive({ clientId: identity.clientId, principalId: identity.principalId, rules, now: clock() });
+  const raw = identityGraph(identity.clientId);
+  await runTripwire(raw, targets, clock(), tenantId);
+
+  let blocked: ReadonlySet<string>;
+  try {
+    blocked = await loadBlockedLabelIds(tenantId, SITE_DENY_SUBJECT);
+  } catch {
+    throw new SiteRefused('record-unavailable', 'the blocked-label policy could not be read');
+  }
+  if (blocked.size > 0) {
+    if (!proof) throw new SiteRefused('label-proof-missing', 'a label is blocked and no label proof is configured');
+    await requireChosenAndAllowed(tenantId, proof.siteId, clock()).catch((err: unknown) => {
+      throw new SiteRefused('label-proof-missing', `the proof files' site can't be read: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    const drives = await siteDrives(raw, proof.siteId);
+    if (!drives.has(proof.driveId)) throw new SiteRefused('label-proof-missing', 'the proof drive is not one of the proof site\'s drives');
+    await proveLabelSupport(restrictToSite(raw, proof.siteId, drives), proof);
+  }
+
+  const startedAt = clock();
+  const endsAt = startedAt + CYCLE_MS;
+  const live = async (): Promise<number> => {
+    const now = clock();
+    if (now >= endsAt) throw new SiteRefused('cycle-ended', 'the cycle\'s tripwire is too old; start a new cycle');
+    await assertNotTripped(tenantId);
+    return now;
+  };
+
+  return Object.freeze({
+    startedAt,
+    endsAt,
+    async openSite(siteId: string): Promise<SiteSession> {
+      if (typeof siteId !== 'string' || !siteId) throw new SiteRefused('site-not-chosen', 'name a chosen site');
+      await requireChosenAndAllowed(tenantId, siteId, await live());
+      const drives = await siteDrives(raw, siteId);
+      const graph = restrictToSite(raw, siteId, drives);
+      await audit(tenantId, 'index.site_open', `site:${siteId}`);
+
+      const before = async (operation: string, drive: SiteDrive): Promise<string> => {
+        const driveId = drive?.driveId;
+        if (typeof driveId !== 'string' || !drives.has(driveId)) throw new SiteRefused('drive-refused', 'the drive is not one of the chosen site\'s own');
+        await requireChosenAndAllowed(tenantId, siteId, await live());
+        await audit(tenantId, operation, `site:${siteId}/drive:${driveId}`);
+        return driveId;
+      };
+      const feedGrant: FeedGrant = { grantId: siteFeedId(siteId), tenantId, ownerId: SITE_DENY_SUBJECT, ownerEmail: '', graph };
+      const batchCtx: IndexBatchContext = { graph, tenantId, owner: { userId: SITE_DENY_SUBJECT, email: '' } };
+
+      return Object.freeze({
+        siteId,
+        driveIds: Object.freeze([...drives]),
+        async readChanges(drive: SiteDrive, cursor?: string) {
+          const driveId = await before('index.site_changes', drive);
+          return readChanges(feedGrant, { kind: 'drive', siteId, driveId }, cursor, clock());
+        },
+        async batchRead(drive: SiteDrive, itemIds: readonly string[]) {
+          const driveId = await before('index.site_read', drive);
+          return batchRead(batchCtx, { kind: 'drive', siteId, driveId }, itemIds);
+        },
+        async batchCheck(drive: SiteDrive, itemIds: readonly string[], labelChecks?: ReadonlyMap<string, string>) {
+          const driveId = await before('index.site_check', drive);
+          return batchCheck(batchCtx, { kind: 'drive', siteId, driveId }, itemIds, labelChecks);
+        },
+      });
+    },
+  });
+}

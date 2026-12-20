@@ -11,9 +11,10 @@ identity.
 It is off by default. A deployment that doesn't turn it on is unchanged: same
 routes, same tools, same template output.
 
-Today the sync copy does no work of its own. This page covers the mode, the
-deployment and the checks, so the identity has somewhere to live before
-anything uses it.
+This page covers the mode, the deployment and the checks. What the sync copy
+reads is on two other pages: people's mail through [index
+grants](index-grants.md), and shared sites an administrator picks, through
+this identity, with [chosen sites](index-sites.md). Both are off by default.
 
 ## What runs in sync mode
 
@@ -70,7 +71,10 @@ parameter, `false` by default. With it set to `true` they also deploy
   `<appName>-sync`, that belongs to this app alone.
 
 The template grants the sync identity nothing. Any permission it later gets is
-granted by an administrator, outside the templates. To find its principal:
+granted by an administrator, outside the templates: for [chosen
+sites](index-sites.md), Graph's `Sites.Selected` and the read role on each
+picked site, with the [site identity script](site-identity-script.md). To find
+its principal:
 
 ```bash
 az identity show --resource-group <rg> --name <appName>-sync --query principalId -o tsv

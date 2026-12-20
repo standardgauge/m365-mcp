@@ -20,8 +20,11 @@ The step order for a whole tenant, with a check per item, is the
 
 ## Who can grant consent, and who can use the admin UI
 
-Every permission is delegated; there are no application permissions. That
-changes which roles are needed:
+Every permission on this registration is delegated; there are no application
+permissions. (Chosen sites, off by default, give the sync copy's own managed
+identity Graph's `Sites.Selected`; granting that is a separate step with its
+own roles, in [chosen sites](index-sites.md).) That changes which roles are
+needed:
 
 - **Tenant-wide admin consent** can be granted by a Privileged Role
   Administrator, or by a Cloud Application Administrator, Application
