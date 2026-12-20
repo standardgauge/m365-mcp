@@ -41,7 +41,10 @@ forward on its image alone.
   site, mailbox and OneDrive; if any opens it stops every read and records the
   trip until an administrator clears it. While any label is blocked, it reads
   a known label back from a Word file and a PDF first, and an empty answer
-  refuses every shared site. `scripts/site-identity.js` grants and removes one
+  refuses every shared site. An audit row naming the site is written before
+  every Graph read of a chosen site or the proof site, the drive list and each
+  proof file included, and a row that can't be written refuses the read.
+  `scripts/site-identity.js` grants and removes one
   site with an administrator's own sign-in and audits every Graph permission,
   site grant and Exchange assignment the identity holds against the picked
   sites ([docs/site-identity-script.md](docs/site-identity-script.md)). With
