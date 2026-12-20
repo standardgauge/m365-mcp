@@ -38,12 +38,16 @@ when you're done. It lasts about an hour.
 ## The chosen list
 
 `grant` and `audit` compare against the sites picked in the console. Pass them
-as `--chosen <file>`, where the file is any of:
+as `--chosen <file>`, where the file is the JSON the console's Indexed Sites
+route returns (`GET /api/manage/indexed-sites`, signed in to the console), or
+its `sites` array on its own. Save it as it comes.
 
-- the JSON the console's Indexed Sites route returns (`GET
-  /api/manage/indexed-sites`, signed in to the console);
-- a JSON array of site ids;
-- one site id per line, as shown in the console's Indexed Sites table.
+Every row carries `expiresAt`, when the pick's lifetime runs out (`null` for
+always). A pick past its `expiresAt` counts as not chosen: `grant` refuses it,
+and the audit reports a grant still on it as an extra site. So the file must
+keep that field. A list of bare site ids, or a row without `expiresAt`, is
+refused, because it can't say a pick has expired, and an expired site's grant
+would pass the audit.
 
 ## Commands
 
@@ -52,19 +56,19 @@ All of them take `--identity <client id>`.
 | Command | What it does |
 |---|---|
 | `assign-role` | Gives the identity Graph's `Sites.Selected`. If it already has it, takes it off and puts it back, which is the test event for the Entra alert rule. Removing it for that moment doesn't remove any site grant. |
-| `grant --site <id> --chosen <file>` | Grants the read role on one site. Refused, before any request, if the site isn't on the chosen list. Refused if the identity already holds another role there. |
+| `grant --site <id> --chosen <file>` | Grants the read role on one site. Refused, before any request, if the site isn't on the chosen list or its pick has expired. Refused if the identity already holds another role there. |
 | `remove --site <id>` | Removes every permission the identity holds on one site, and nothing anyone else holds. |
 | `remove-all` | Removes the identity's permissions from every site your sign-in can list. For incident response. Lists any site it couldn't check. |
 | `audit --chosen <file> --exchange <file> [--grant-registration <client id>]` | Reads and compares. Writes nothing. |
 
 ```bash
-node scripts/site-identity.js grant --identity <client id> --site <site id> --chosen chosen.txt
+node scripts/site-identity.js grant --identity <client id> --site <site id> --chosen chosen.json
 ```
 
 ## The audit
 
 ```bash
-node scripts/site-identity.js audit --identity <client id> --chosen chosen.txt \
+node scripts/site-identity.js audit --identity <client id> --chosen chosen.json \
   --exchange exchange.json --grant-registration <grant registration client id>
 ```
 
@@ -76,8 +80,8 @@ It checks, and prints `FAIL` with a line for each difference:
 - **Every site's grants.** For each site your sign-in can list, plus every
   picked site, every permission naming the identity. A picked site must be
   granted read and nothing more. Any other site granted to it is an extra
-  site, which includes a site taken off the chosen list whose grant is still
-  there.
+  site, which includes a site taken off the chosen list, or whose pick has
+  expired, whose grant is still there.
 - **The grant registration,** when you pass it. No app role at all, and
   delegated grants on Microsoft Graph only, for `Mail.Read` and the sign-in
   scopes (`openid`, `profile`, `email`, `offline_access`).
