@@ -22,7 +22,14 @@ import type { HttpRequest, InvocationContext } from '@azure/functions';
 jest.mock('@azure/data-tables', () => jest.requireActual<{ dataTablesModule: unknown }>('./fixtures/memoryTables').dataTablesModule);
 
 // The world the mocks below read. Set in beforeEach.
-var world: { tenant: TwoPersonTenant; index: TaggedIndex; keys: Map<string, string> };
+var world: {
+  tenant: TwoPersonTenant;
+  index: TaggedIndex;
+  keys: Map<string, string>;
+  /** The agent key policy each key carries, when it carries one. */
+  keyPolicies: Map<string, { services: string[]; readOnlyServices: string[]; allowedSites: Array<{ id: string; name: string }> }>;
+  tenantAllowedSites: Array<{ id: string; name: string }>;
+};
 
 const mockLogAccess = jest.fn();
 jest.mock('../services/auditLog.js', () => ({
@@ -40,7 +47,9 @@ jest.mock('../services/authMiddleware.js', () => ({
     const userId = world.keys.get(key);
     if (!userId) return null;
     const person = world.tenant.people.get(userId)!;
-    return { userId, session: { userId, tenantId: TENANT, email: person.email, deviceLabel: `key-${person.name}`, accessToken: 'unused', sessionToken: key } };
+    const policy = world.keyPolicies.get(key);
+    const agentKey = policy ? { agentKey: { keyId: `id-${key}`, label: `label-${key}`, policy } } : {};
+    return { userId, session: { userId, tenantId: TENANT, email: person.email, deviceLabel: `key-${person.name}`, accessToken: 'unused', sessionToken: key, ...agentKey } };
   },
 }));
 jest.mock('../services/tokenCache.js', () => ({
@@ -53,7 +62,7 @@ jest.mock('../services/graphClient.js', () => ({
 jest.mock('../services/serviceSettings.js', () => ({
   getEnabledServices: async () => ['mail', 'sharepoint'],
   getReadOnlyServices: async () => [],
-  getAllowedSites: async () => [{ id: SITE_DEALS, name: 'Deals' }],
+  getAllowedSites: async () => world.tenantAllowedSites,
 }));
 jest.mock('../services/settingsIntegrity.js', () => ({
   enforceSettingsIntegrity: () => Promise.resolve(),
@@ -182,7 +191,10 @@ function buildWorld(): typeof world {
   mail('AAMkAGI2-msg-a02', AVERY, 'folder-avery-inbox', []);
   mail('AAMkAGI2-msg-b01', BLAKE, 'folder-blake-inbox', [TAGS.blake.number, TAGS.client.number]);
   mail('AAMkAGI2-msg-b02', BLAKE, 'folder-blake-inbox', []);
-  return { tenant, index, keys: new Map([[KEY_A, AVERY], [KEY_B, BLAKE]]) };
+  return {
+    tenant, index, keys: new Map([[KEY_A, AVERY], [KEY_B, BLAKE]]), keyPolicies: new Map(),
+    tenantAllowedSites: [{ id: SITE_DEALS, name: 'Deals' }, { id: SITE_LISTS, name: 'Lists' }],
+  };
 }
 
 // ── Asking ──
@@ -300,6 +312,9 @@ describe.each(sides)('the wall, asked by $me', ({ me, own, other, mine }) => {
   it('filters by their own deal: tagged items first, the rest marked', async () => {
     const reply = await ask(me, 'pricing update', { tags: [own.name.toLowerCase()] });
     expect(reply.find?.filterTags).toEqual([own.number]);
+    // The find carries the current protocol major and only the fields that version's find takes.
+    expect(reply.find?.contract).toBe('4.0.0');
+    expect(Object.keys(reply.find ?? {}).sort()).toEqual(['contract', 'filterTags', 'partitions', 'person', 'question']);
     expect(reply.answer.tags?.filteredBy).toEqual([own.name]);
     expect(reply.answer.results[0]).toEqual(expect.objectContaining({ messageId: mine, tagMatch: true }));
     expect(reply.answer.results.slice(1).every((r) => r.tagMatch === false)).toBe(true);
@@ -382,6 +397,49 @@ describe('with tags off', () => {
   it('refuses a tags argument as unsupported, as it did before tags existed', async () => {
     await expect(ask('a', 'pricing update', { tags: [TAGS.avery.name] })).rejects.toThrow(/^Unsupported parameter\(s\) for search_by_meaning: tags\./);
     expect(world.tenant.requests.some((r) => r.path.includes('/lists/'))).toBe(false);
+  });
+});
+
+describe('the agent key and the site allow-list', () => {
+  const listReads = () => world.tenant.requests.filter((r) => r.path.includes('/lists/'));
+  const unavailable = 'Tags could not be read just now, so none were used.';
+
+  it('never reads the list for a mail-only key, though the person could open it', async () => {
+    world.keyPolicies.set(KEY_A, { services: ['mail'], readOnlyServices: [], allowedSites: [] });
+    const question = `pricing update on ${TAGS.avery.name}`;
+    const reply = await ask('a', question, { tags: [TAGS.client.name] });
+    expect(listReads()).toHaveLength(0);
+    expect(reply.find).not.toHaveProperty('boostTags');
+    expect(reply.find).not.toHaveProperty('filterTags');
+    expect(reply.answer.tags).toEqual({ recognised: [], filteredBy: [], notRecognised: [] });
+    expect(reply.answer.notes).toContain(unavailable);
+    expectNoTraceOf(TAGS.client, reply, question);
+  });
+
+  it('never reads the list for a key whose sites leave out the list\'s site', async () => {
+    world.keyPolicies.set(KEY_B, { services: ['mail', 'sharepoint'], readOnlyServices: [], allowedSites: [{ id: SITE_DEALS, name: 'Deals' }] });
+    const question = `pricing update on ${TAGS.blake.name}`;
+    const reply = await ask('b', question, { tags: [TAGS.client.name] });
+    expect(listReads()).toHaveLength(0);
+    expect(reply.find).not.toHaveProperty('boostTags');
+    expect(reply.answer.tags).toEqual({ recognised: [], filteredBy: [], notRecognised: [] });
+    expect(reply.answer.notes).toContain(unavailable);
+    expectNoTraceOf(TAGS.client, reply, question);
+  });
+
+  it('never reads the list when the tenant\'s allow-list leaves out its site', async () => {
+    world.tenantAllowedSites = [{ id: SITE_DEALS, name: 'Deals' }];
+    const reply = await ask('a', `pricing update on ${TAGS.avery.name}`);
+    expect(listReads()).toHaveLength(0);
+    expect(reply.find).not.toHaveProperty('boostTags');
+    expect(reply.answer.notes).toContain(unavailable);
+  });
+
+  it('reads the list for a key whose sites include the list\'s site', async () => {
+    world.keyPolicies.set(KEY_A, { services: ['mail', 'sharepoint'], readOnlyServices: [], allowedSites: [{ id: SITE_LISTS, name: 'Lists' }] });
+    const reply = await ask('a', `pricing update on ${TAGS.avery.name}`);
+    expect(listReads()).toHaveLength(1);
+    expect(reply.find?.boostTags).toEqual([TAGS.avery.number]);
   });
 });
 

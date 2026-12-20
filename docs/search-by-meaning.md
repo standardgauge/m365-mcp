@@ -164,7 +164,7 @@ ids and the code, and never the question.
 
 Each call is a JSON `POST` to `{SEARCH_BY_MEANING_INDEX_URL}/{call}` with a
 bearer token from the managed identity. Every body carries `contract`, the
-protocol version, now `2.0.0`; an answer with another major version is read as
+protocol version, now `4.0.0`; an answer with another major version is read as
 unavailable. An answer is read to at most 1 MiB, counted on the bytes as they
 arrive and before any of it is parsed; a longer one is cut off there and read
 as unavailable. The server makes two calls:

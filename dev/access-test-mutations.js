@@ -14,6 +14,8 @@
  *   refused-item-counted  `count` includes the hits the live read refused
  *   tag-list-shared       the first person's read of the tag list is kept and
  *                         used for everyone after them (tag wall test)
+ *   tag-list-ungated      the tag list is read whatever the agent key's
+ *                         services and sites allow (tag wall test)
  *
  * Each copy is made in a temporary directory (src/, scripts/ and the config,
  * with node_modules linked), so the working tree is never changed. A broken
@@ -106,8 +108,20 @@ const MUTANTS = [
       },
       {
         file: 'src/services/meaningSearch.ts',
-        find: "ctx.tags ? readTagList(ctx.graph, ctx.tags.location, 'caller', AbortSignal.timeout(CALLER_READ_TIMEOUT_MS)) : null",
-        replace: "ctx.tags ? (sharedTagList ??= readTagList(ctx.graph, ctx.tags.location, 'caller', AbortSignal.timeout(CALLER_READ_TIMEOUT_MS))) : null",
+        find: "? readTagList(ctx.graph, ctx.tags.location, 'caller', AbortSignal.timeout(CALLER_READ_TIMEOUT_MS))",
+        replace: "? (sharedTagList ??= readTagList(ctx.graph, ctx.tags.location, 'caller', AbortSignal.timeout(CALLER_READ_TIMEOUT_MS)))",
+      },
+    ],
+  },
+  {
+    name: 'tag-list-ungated',
+    what: "the tag list is read whatever the agent key's services and sites allow",
+    test: TAG_TEST,
+    edits: [
+      {
+        file: 'src/services/meaningSearch.ts',
+        find: '  if (!ctx.sitesAllowed) return false;\n  if (!location) return true;\n  return allowedSites.length === 0 || allowedSites.some((s) => s.id === location.siteId);\n',
+        replace: '  return ctx.sitesAllowed || location === null || allowedSites.length >= 0;\n',
       },
     ],
   },

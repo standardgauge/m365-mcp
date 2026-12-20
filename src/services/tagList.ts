@@ -112,7 +112,7 @@ export type ReadMode = 'caller' | 'whole';
 export type TagListRead =
   | { ok: true; entries: TagEntry[] }
   /** The list couldn't be read, or not in full. Never says which entry, or why, beyond a code. */
-  | { ok: false; reason: 'not_configured' | 'read_failed' | 'too_long' | 'malformed' };
+  | { ok: false; reason: 'not_configured' | 'not_permitted' | 'read_failed' | 'too_long' | 'malformed' };
 
 const NOT_CONFIGURED: TagListRead = { ok: false, reason: 'not_configured' };
 

@@ -81,11 +81,13 @@ them fails it:
 | `refused-item-counted` | `count` includes the hits the live read refused |
 
 The same check runs the [tag wall test](search-by-meaning-tags.md#tests) as it
-is, which must pass, and against one more broken copy, which must fail it:
+is, which must pass, and against two more broken copies, each of which must
+fail it:
 
 | Mutant | What is broken |
 |---|---|
 | `tag-list-shared` | The first person's read of the tag list is kept and used for everyone after them |
+| `tag-list-ungated` | The tag list is read whatever the agent key's services and sites allow |
 
 Each copy is made in a temporary directory, so the working tree is never
 changed. A copy that fails to compile doesn't count as caught. If a change to the

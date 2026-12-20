@@ -48,7 +48,7 @@ import { LIVE_READ_CONCURRENCY, liveReadRule, LiveReader, type LiveItem, type Li
 import type { TextChunk } from './meaningLiveRead.js';
 import {
   CALLER_READ_TIMEOUT_MS, MAX_FILTER_TAGS, MAX_TAG_NAME_CHARS, readTagList, resolveTagNames, tagsInQuestion,
-  type TagListLocation,
+  type TagListLocation, type TagListRead,
 } from './tagList.js';
 
 type GraphLike = Pick<Client, 'api'>;
@@ -566,6 +566,20 @@ function resourceOf(t: ReadTarget): string {
   return t.type === 'message' ? `message/${t.messageId}` : `${t.siteId}/${t.driveId}/${t.itemId}`;
 }
 
+const TAG_LIST_NOT_PERMITTED: TagListRead = { ok: false, reason: 'not_permitted' };
+
+/**
+ * Whether this caller and key may read the tag list: SharePoint open to them,
+ * and the list's site in the site allow-list in force (the tenant's, narrowed
+ * by the key's picks; empty means every site). The key's services and sites
+ * only ever narrow what the person's own sign-in could read.
+ */
+function tagListPermitted(ctx: MeaningContext, location: TagListLocation | null, allowedSites: AgentKeySitePick[]): boolean {
+  if (!ctx.sitesAllowed) return false;
+  if (!location) return true;
+  return allowedSites.length === 0 || allowedSites.some((s) => s.id === location.siteId);
+}
+
 /**
  * Answer one question. Throws MeaningRefusal for a call it won't answer at
  * all; every other outcome is an answer, by meaning and keyword or by keyword
@@ -584,7 +598,13 @@ export async function searchByMeaning(args: MeaningArgs, ctx: MeaningContext): P
   if (parsed.siteIds) readableSites = new Set(parsed.siteIds.filter((id) => !readableSites || readableSites.has(id)));
 
   // The tag list is read as the caller, so Microsoft 365 returns only the entries they can open.
-  const tagListRead = ctx.tags ? readTagList(ctx.graph, ctx.tags.location, 'caller', AbortSignal.timeout(CALLER_READ_TIMEOUT_MS)) : null;
+  // It is SharePoint content, so it is read only when SharePoint is open to this caller and key and
+  // the list's site is in the sites they may see; otherwise tags are unavailable, as for a failed read.
+  const tagListRead = ctx.tags
+    ? tagListPermitted(ctx, ctx.tags.location, narrowed)
+      ? readTagList(ctx.graph, ctx.tags.location, 'caller', AbortSignal.timeout(CALLER_READ_TIMEOUT_MS))
+      : Promise.resolve(TAG_LIST_NOT_PERMITTED)
+    : null;
   const [{ partitions, incomplete: partitionsIncomplete }, tagList] = await Promise.all([buildPartitions(ctx, parsed, now), tagListRead]);
   let incomplete = partitionsIncomplete;
   const recognised = tagList?.ok ? tagsInQuestion(parsed.question, tagList.entries) : [];

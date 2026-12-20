@@ -53,7 +53,12 @@ With the switch on and the site or list id missing, the tool still takes
 out shows up on the first question instead of doing nothing quietly.
 
 People need read access to the list's site to use it at all, and to each entry
-they should be able to search by. The sync copy needs the list's site among
+they should be able to search by. The list is SharePoint content, so an agent
+key reads it only when it could read the site anyway: SharePoint has to be open
+to the person and the key, and the list's site has to be in the sites allowed,
+the tenant's allow-list narrowed by the key's own picks. A mail-only key, or a
+key whose sites leave out the list's site, gets the answer for a list that
+can't be read. Put the list on a site every key that should use tags may see. The sync copy needs the list's site among
 the sites it is granted, read only, like any other site it reads.
 
 ## What a question does with tags
@@ -91,7 +96,8 @@ the same live read as the caller, with every control the read tools apply.
 ### When the list can't be read
 
 When the read fails, takes longer than three seconds, or the list is too long,
-the question goes on without tags. The answer carries the note "Tags could not
+or the caller's key may not read the list's site (see
+[turning it on](#turning-it-on)), the question goes on without tags. The answer carries the note "Tags could not
 be read just now, so none were used." and empty `tags` lists. It says nothing
 about which entry or why.
 
@@ -160,9 +166,11 @@ items by who may open them. Each sees only their own names, in a question, as
 a filter and in the answer, including when both ask at once. A name from the
 other side gives the same answer, word for word, and the same request to the
 index, as a name on no entry at all, and never appears in the answer, a log
-line or an audit row. CI runs it against a server that keeps the first
-person's read of the list and uses it for everyone, and fails unless the test
-fails there ([proving the test can fail](search-by-meaning-access-test.md#proving-the-test-can-fail)). `tagList.test.ts` covers the read, matching and digests, and
+line or an audit row. A mail-only key, a key whose sites leave out the list's
+site, and a tenant allow-list without it each read nothing and get no tag. CI
+runs it against a server that keeps the first person's read of the list and
+uses it for everyone, and against one that reads the list whatever the key
+allows, and fails unless the test fails against each ([proving the test can fail](search-by-meaning-access-test.md#proving-the-test-can-fail)). `tagList.test.ts` covers the read, matching and digests, and
 `searchByMeaningSurface.test.ts` holds the tool list and manifest unchanged
 with tags off.
 
