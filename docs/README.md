@@ -66,6 +66,10 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   two people with different access, on every change against a fake Graph and
   before go-live against a real site; what counts as a leak, and the mutants
   CI proves it catches
+- [Search by meaning: tags](search-by-meaning-tags.md) — off by default: a
+  SharePoint list of deal, client and subject names, read as the person asking
+  so a name behind a wall is never matched or revealed; names in a question
+  boost, names the agent gives filter, and only numbers reach the index
 - [Sync-only copy](sync-copy.md) — running the image a second time with no
   tools, routes, address or sign-in, as a separate app with its own managed
   identity that the answering app never carries, and the checks that hold it

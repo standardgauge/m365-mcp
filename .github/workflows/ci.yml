@@ -223,7 +223,9 @@ jobs:
 
       # The two-person access test for search_by_meaning has to fail against
       # a server with the live read removed, with the wrong person's sign-in,
-      # and with a refused item counted (docs/search-by-meaning-access-test.md).
+      # and with a refused item counted (docs/search-by-meaning-access-test.md),
+      # and the tag wall test against one person's tag list used for everyone
+      # (docs/search-by-meaning-tags.md).
       - name: Access test catches what it should
         run: npm run check:access-mutations
 

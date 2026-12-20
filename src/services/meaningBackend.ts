@@ -15,8 +15,8 @@
  * The index protocol. Every call is a JSON POST to `{url}/{call}`, carrying
  * the protocol version in `contract` and a bearer token for the index's
  * audience. Two calls are used here: `find` (the question, the partitions
- * this server built, optional dates; answers ranked candidates and a report
- * per partition) and `forget` (items the live read showed must go, each with
+ * this server built, optional dates and tag numbers; answers ranked
+ * candidates and a report per partition) and `forget` (items the live read showed must go, each with
  * its reason). An answer is `{ ok: true, ... }` or a refusal
  * `{ ok: false, refusal: { code, kind } }`. The answer is checked field by
  * field; anything that doesn't fit is treated as the index being unavailable.
@@ -25,7 +25,7 @@
 import { CachedTokenCredential, ContainerAppManagedIdentityCredential } from './managedIdentity.js';
 
 /** The protocol version this server speaks. An answer with another major version is refused. */
-export const INDEX_PROTOCOL_VERSION = '2.0.0';
+export const INDEX_PROTOCOL_VERSION = '4.0.0';
 
 /** Longest question, in characters. */
 export const QUESTION_MAX_CHARS = 1500;
@@ -61,6 +61,8 @@ export interface Candidate {
   chunk: number;
   /** 1 is best. */
   rank: number;
+  /** Only when the find named tags to filter by: whether the item carries one. */
+  tagMatch?: boolean;
 }
 
 export interface PartitionReport {
@@ -85,6 +87,10 @@ export interface FindInput {
   question: string;
   partitions: Partition[];
   dates?: { from?: string; to?: string };
+  /** Numbers of tags recognised in the question, from entries the person can open. Items carrying one move up. */
+  boostTags?: number[];
+  /** Numbers of tags the agent named, from entries the person can open. Items carrying one come first. */
+  filterTags?: number[];
 }
 
 /** The two refusal-table reasons after which the index is told to forget an item. */
@@ -295,8 +301,11 @@ export function readFindAnswer(answer: unknown, sent: readonly Partition[]): Fin
     if (!partition) return UNAVAILABLE;
     const source = parsePlacement(raw.source, partition);
     if (!source || !isText(raw.itemId, 1024) || !isCount(raw.chunk) || !isCount(raw.rank, 1)) return UNAVAILABLE;
+    if (raw.tagMatch !== undefined && typeof raw.tagMatch !== 'boolean') return UNAVAILABLE;
     if (!sent.some((p) => samePartition(p, partition))) continue;
-    candidates.push({ partition, source, itemId: raw.itemId, chunk: raw.chunk, rank: raw.rank });
+    const candidate: Candidate = { partition, source, itemId: raw.itemId, chunk: raw.chunk, rank: raw.rank };
+    if (typeof raw.tagMatch === 'boolean') candidate.tagMatch = raw.tagMatch;
+    candidates.push(candidate);
   }
   candidates.sort((a, b) => a.rank - b.rank);
 
@@ -326,6 +335,8 @@ export class IndexBackend implements MeaningBackend {
       partitions: input.partitions,
     };
     if (input.dates && (input.dates.from || input.dates.to)) body.dates = { ...input.dates };
+    if (input.boostTags && input.boostTags.length > 0) body.boostTags = [...input.boostTags];
+    if (input.filterTags && input.filterTags.length > 0) body.filterTags = [...input.filterTags];
     let answer: unknown;
     try {
       answer = await this.transport('find', body, signal);
