@@ -104,6 +104,12 @@ files first. If Graph answers empty for either, or returns a different label,
 or either file was stored less than a day after the label was published, no
 shared site is read. With no label blocked there is nothing to prove.
 
+The proof reads the proof site, so it is audited like any other read of a
+picked site: an `index.label_proof` row naming the site is written before its
+drives are listed, and an `index.label_proof_read` row naming the site, drive
+and file before each file is read. If a row can't be written, the cycle stops
+before that read.
+
 The proof shows the label call is switched on. It doesn't replace reading the
 label inside each file: the batch read still refuses a file on either
 ([index batch](index-batch.md)).
@@ -235,7 +241,8 @@ new one, so the tripwire runs at least hourly while sync runs.
 
 Within a cycle the loop opens one picked site at a time. The site must still be
 picked, within its lifetime, on the allow-list, and granted, and the drives it
-reads must be the site's own. Before every change feed page, batch read and
+reads must be the site's own. An audit row naming the site is written before
+its drives are listed, and the site isn't opened if it can't be. Before every change feed page, batch read and
 batch check, the cycle, the tripwire record and the chosen list are checked
 again, and an audit row naming the site and drive is written. If the row can't
 be written, the read is refused.
