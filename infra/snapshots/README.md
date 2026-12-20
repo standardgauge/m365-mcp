@@ -13,6 +13,7 @@ subscription, resource group and secrets in them are placeholders.
 | `main.companion-subnets`, `container-app.companion-subnets` | `zoneRedundant` and `companionSubnets` |
 | `main.sync-copy`, `container-app.sync-copy` | `syncCopy` ([sync-only copy](../../docs/sync-copy.md)) |
 | `companion-subnets` | `infra/companion-subnets.bicep` alone, with the values the templates pass it. A template's snapshot does not carry a module's outputs; this one does. |
+| `key-checks` | `infra/key-checks.bicep`, the functions the templates check application keys with, over fixed cases. Deploys nothing. `bicep snapshot` leaves a `@secure()` parameter unknown, so a template's snapshot can't show a key being refused; `src/__tests__/keyChecks.test.ts` reads these results. |
 
 CI's Template Snapshots job evaluates every parameters file again and fails if
 the result differs from its snapshot. A template change that alters what any

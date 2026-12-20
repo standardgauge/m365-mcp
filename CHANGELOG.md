@@ -115,9 +115,12 @@ forward on its image alone.
   table, sends no `createTable` and refuses the account-wide table client.
   `MCP_INDEX_GRANT_KEY` reaches the sync copy as its one secret, a Key Vault
   reference to a secret only the storage identity may read, from the
-  templates' new `mcpIndexGrantKey` parameter, which `syncCopy` requires and
-  which the deployment refuses if it equals either session store key. The
-  template check and its snapshots hold all of it.
+  templates' new `mcpIndexGrantKey` parameter, which `syncCopy` requires. The
+  deployment refuses a value that isn't 64 hex characters, or that decodes to
+  either session store key, comparing keys as the code reads them (trimmed,
+  either case; `infra/key-checks.bicep`). The sync copy refuses to start
+  without a usable grant key, so it never becomes ready unable to open a
+  grant. The template check and its snapshots hold all of it.
 - Automatic settings backup with point-in-time restore
   ([docs/settings-backup.md](docs/settings-backup.md)). After every settings
   change, at startup and hourly, the server writes a full JSON snapshot of the

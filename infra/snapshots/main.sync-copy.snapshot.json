@@ -1080,7 +1080,7 @@
       "name": "kv-zbmxb4rzbw3je/mcp-index-grant-key",
       "properties": {
         "contentType": "text/plain",
-        "value": "[if(empty(unknown()), fail('syncCopy needs mcpIndexGrantKey: 64 hex characters, not either session store key'), parameters('indexGrantKey'))]"
+        "value": "[if(and(equals(length(toLower(trim(unknown()))), 64), empty(filter(range(0, length(_1.normalizedKey(parameters('key')))), lambda('i', not(contains('0123456789abcdef', substring(_1.normalizedKey(parameters('key')), lambdaVariables('i'), 1))))))), parameters('indexGrantKey'), fail('syncCopy needs mcpIndexGrantKey: 64 hex characters, not either session store key'))]"
       },
       "type": "Microsoft.KeyVault/vaults/secrets"
     },

@@ -68,8 +68,12 @@ parameter, `false` by default. With it set to `true` they also deploy
   grants](index-grants.md)). The templates take it as `mcpIndexGrantKey`,
   which `syncCopy` requires, write it to the deployment's Key Vault as
   `mcp-index-grant-key`, and give the app a Key Vault reference to it. The
-  deployment fails if it equals either session store key. No client secret,
-  no session store key, no other Key Vault reference.
+  deployment fails if it isn't 64 hex characters or decodes to either session
+  store key; keys are compared as the code reads them, trimmed and in either
+  case (`infra/key-checks.bicep`, held to its cases by
+  `infra/snapshots/key-checks.*`). The app also refuses to start without a
+  usable grant key, so a bad one stops the new revision before it is ready.
+  No client secret, no session store key, no other Key Vault reference.
 - **Three identities:** the image-pull identity the answering app already
   uses, which holds only `AcrPull` on the registry, and two user-assigned
   identities that belong to this app alone:

@@ -55,7 +55,9 @@ and the daily cap. The sync copy needs all of them and must hold neither
 
 With `syncCopy` on, the templates deliver `MCP_INDEX_GRANT_KEY` to the sync
 copy from Key Vault (template parameter `mcpIndexGrantKey`), readable only by
-the sync copy's storage identity, and turn grants on there. They don't yet set
+the sync copy's storage identity, and turn grants on there. The deployment
+refuses a key that isn't 64 hex characters or that decodes to either session
+store key, and the sync copy refuses to start without a usable one. They don't yet set
 the registration's settings or the window on either copy
 ([sync-only copy](sync-copy.md#deploying-it)).
 

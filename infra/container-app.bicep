@@ -1,3 +1,5 @@
+import { sameKey } from 'key-checks.bicep'
+
 @description('Azure region for all resources.')
 param location string = resourceGroup().location
 
@@ -543,8 +545,9 @@ module syncCopyApp 'sync-copy.bicep' = if (syncCopy) {
     tablesCreatedByCaller: []
     keyVaultName: keyVault.outputs.vaultName
     // The sync copy holds neither session store key, so it can't check this
-    // itself; refuse the deployment instead.
-    indexGrantKey: (mcpIndexGrantKey == mcpSessionHmacKey || mcpIndexGrantKey == mcpDataEncryptionKey) ? fail('mcpIndexGrantKey must not be either session store key') : mcpIndexGrantKey
+    // itself; refuse the deployment instead. sameKey compares the keys as the
+    // code decodes them, so `AA…` and `aa…` count as the same key.
+    indexGrantKey: (sameKey(mcpIndexGrantKey, mcpSessionHmacKey) || sameKey(mcpIndexGrantKey, mcpDataEncryptionKey)) ? fail('mcpIndexGrantKey must not be either session store key') : mcpIndexGrantKey
   }
 }
 

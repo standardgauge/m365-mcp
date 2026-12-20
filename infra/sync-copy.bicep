@@ -29,6 +29,8 @@
 //   - One secret, the index grant key, as a Key Vault reference. No client
 //     secret and neither session store key.
 
+import { isHexKey } from 'key-checks.bicep'
+
 @description('Azure region.')
 param location string
 
@@ -156,7 +158,7 @@ resource grantKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
   parent: vault
   name: 'mcp-index-grant-key'
   properties: {
-    value: empty(indexGrantKey) ? fail('syncCopy needs mcpIndexGrantKey: 64 hex characters, not either session store key') : indexGrantKey
+    value: isHexKey(indexGrantKey) ? indexGrantKey : fail('syncCopy needs mcpIndexGrantKey: 64 hex characters, not either session store key')
     contentType: 'text/plain'
   }
 }
