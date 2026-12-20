@@ -56,7 +56,7 @@ All of them take `--identity <client id>`.
 | Command | What it does |
 |---|---|
 | `assign-role` | Gives the identity Graph's `Sites.Selected`. If it already has it, takes it off and puts it back, which is the test event for the Entra alert rule. Removing it for that moment doesn't remove any site grant. |
-| `grant --site <id> --chosen <file>` | Grants the read role on one site. Refused, before any request, if the site isn't on the chosen list or its pick has expired. Refused if the identity already holds another role there. |
+| `grant --site <id> --chosen <file>` | Grants the read role on one site. Refused, before any request, if the site isn't on the chosen list or its pick has expired. Counts as already granted only when the identity holds exactly one permission there and it is `read` alone. Refused if the identity holds any other role there, including a `read` beside a `write` or wider grant; remove those first. |
 | `remove --site <id>` | Removes every permission the identity holds on one site, and nothing anyone else holds. |
 | `remove-all` | Removes the identity's permissions from every site your sign-in can list. For incident response. Lists any site it couldn't check. |
 | `audit --chosen <file> --exchange <file> [--grant-registration <client id>]` | Reads and compares. Writes nothing. |
