@@ -8,7 +8,10 @@
  *    isn't granted, a site role wider than read, anything Exchange holds for
  *    either app, a stale Exchange inventory, and a grant registration with
  *    more than Mail.Read;
- *  - grant refuses a site that isn't on the chosen list;
+ *  - grant refuses a site that isn't on the chosen list, or whose pick has
+ *    expired, and the audit reports an expired pick's grant as an extra site;
+ *  - the chosen list must carry each pick's lifetime: a bare list of site ids
+ *    is refused;
  *  - remove and remove-all take the identity off sites and leave other apps'
  *    grants alone;
  *  - the token comes only from the environment and is never printed.
@@ -24,7 +27,7 @@ const script = require('../../scripts/site-identity.js') as {
   remove: (graph: unknown, opts: Record<string, unknown>) => Promise<string[]>;
   removeAll: (graph: unknown, opts: Record<string, unknown>) => Promise<string[]>;
   assignRole: (graph: unknown, opts: Record<string, unknown>) => Promise<string[]>;
-  parseChosen: (text: string) => string[];
+  parseChosen: (text: string) => Array<{ siteId: string; expiresAt: number | null }>;
   main: (argv: string[], env: NodeJS.ProcessEnv, fetchImpl: typeof fetch, out: (l: string) => void) => Promise<number>;
 };
 
@@ -41,6 +44,11 @@ const SITE_B = 'fabrikam.sharepoint.com,bbbb,2222';
 const SITE_C = 'fabrikam.sharepoint.com,cccc,3333';
 const NOW = Date.parse('2026-12-20T12:00:00Z');
 const TOKEN = 'admin-token-secret-value';
+
+/** Chosen-list rows that last always, as parseChosen returns them. */
+function picks(...ids: string[]) {
+  return ids.map((siteId) => ({ siteId, expiresAt: null as number | null }));
+}
 
 interface Perm { id: string; roles: string[]; appId: string }
 
@@ -138,7 +146,7 @@ function graph() {
 }
 
 function run(over: Record<string, unknown> = {}) {
-  return script.audit(graph(), { identity: IDENTITY, chosen: [SITE_A, SITE_B], exchangeText: exchange(), grantRegistration: GRANT_REG, now: NOW, ...over });
+  return script.audit(graph(), { identity: IDENTITY, chosen: picks(SITE_A, SITE_B), exchangeText: exchange(), grantRegistration: GRANT_REG, now: NOW, ...over });
 }
 
 beforeEach(reset);
@@ -170,7 +178,24 @@ describe('audit', () => {
   });
 
   it('reports a site removed from the chosen list whose grant is still on the identity', async () => {
-    expect((await run({ chosen: [SITE_A] })).findings).toEqual([`extra site ${SITE_B}: granted but not chosen`]);
+    expect((await run({ chosen: picks(SITE_A) })).findings).toEqual([`extra site ${SITE_B}: granted but not chosen`]);
+  });
+
+  it('reports an expired pick whose grant is still on the identity as an extra site', async () => {
+    const chosen = [{ siteId: SITE_A, expiresAt: null }, { siteId: SITE_B, expiresAt: NOW - 1000 }];
+    const result = await run({ chosen });
+    expect(result.findings).toEqual([`extra site ${SITE_B}: granted but its pick expired at ${new Date(NOW - 1000).toISOString()}`]);
+    expect(result.notes).toContain('checked 3 site(s), 1 chosen, 1 expired');
+  });
+
+  it('expires a pick at its expiresAt, not after', async () => {
+    expect((await run({ chosen: [...picks(SITE_A), { siteId: SITE_B, expiresAt: NOW }] })).findings).toHaveLength(1);
+    expect((await run({ chosen: [...picks(SITE_A), { siteId: SITE_B, expiresAt: NOW + 1 }] })).findings).toEqual([]);
+  });
+
+  it('passes an expired pick once its grant is removed', async () => {
+    world.sites.set(SITE_B, []);
+    expect((await run({ chosen: [...picks(SITE_A), { siteId: SITE_B, expiresAt: NOW - 1000 }] })).findings).toEqual([]);
   });
 
   it('reports a chosen site that isn\'t granted, and a role wider than read', async () => {
@@ -180,7 +205,7 @@ describe('audit', () => {
   });
 
   it('reports a site whose grants it couldn\'t read: an audit that couldn\'t look doesn\'t pass', async () => {
-    const chosen = [SITE_A, SITE_B, 'fabrikam.sharepoint.com,gone,0000'];
+    const chosen = picks(SITE_A, SITE_B, 'fabrikam.sharepoint.com,gone,0000');
     const findings = (await run({ chosen })).findings;
     expect(findings).toHaveLength(1);
     expect(findings[0]).toMatch(/^site fabrikam\.sharepoint\.com,gone,0000: grants could not be read/);
@@ -220,16 +245,23 @@ describe('audit', () => {
 
 describe('grant, remove and remove-all', () => {
   it('grant refuses a site that isn\'t on the chosen list, before any request', async () => {
-    await expect(script.grant(graph(), { identity: IDENTITY, site: SITE_C, chosen: [SITE_A, SITE_B] })).rejects.toThrow(/not on the chosen list/);
+    await expect(script.grant(graph(), { identity: IDENTITY, site: SITE_C, chosen: picks(SITE_A, SITE_B) })).rejects.toThrow(/not on the chosen list/);
+    expect(world.requests).toEqual([]);
+  });
+
+  it('grant refuses a site whose pick has expired, before any request', async () => {
+    world.sites.set(SITE_A, []);
+    const chosen = [{ siteId: SITE_A, expiresAt: NOW - 1000 }];
+    await expect(script.grant(graph(), { identity: IDENTITY, site: SITE_A, chosen, now: NOW })).rejects.toThrow(/pick expired at .*choose it again/);
     expect(world.requests).toEqual([]);
   });
 
   it('grant gives the read role and nothing more', async () => {
     world.sites.set(SITE_A, []);
-    expect(await script.grant(graph(), { identity: IDENTITY, site: SITE_A, chosen: [SITE_A] })).toEqual(['granted read']);
+    expect(await script.grant(graph(), { identity: IDENTITY, site: SITE_A, chosen: picks(SITE_A) })).toEqual(['granted read']);
     const post = world.requests.find((r) => r.method === 'POST')!;
     expect(post.body).toEqual({ roles: ['read'], grantedToIdentities: [{ application: { id: IDENTITY, displayName: 'mcp-sync' } }] });
-    expect(await script.grant(graph(), { identity: IDENTITY, site: SITE_A, chosen: [SITE_A] })).toEqual(['already granted read']);
+    expect(await script.grant(graph(), { identity: IDENTITY, site: SITE_A, chosen: picks(SITE_A) })).toEqual(['already granted read']);
   });
 
   it('remove takes the identity off one site and leaves other apps\' grants', async () => {
@@ -253,20 +285,44 @@ describe('grant, remove and remove-all', () => {
 });
 
 describe('the command line', () => {
-  it('reads the chosen list in each of its forms', () => {
-    expect(script.parseChosen(JSON.stringify({ enabled: true, sites: [{ siteId: SITE_A }, { siteId: SITE_B }] }))).toEqual([SITE_A, SITE_B]);
-    expect(script.parseChosen(JSON.stringify([SITE_A]))).toEqual([SITE_A]);
-    expect(script.parseChosen(`# chosen\n${SITE_A}\n\n${SITE_B}\n`)).toEqual([SITE_A, SITE_B]);
+  it('reads the console\'s JSON with each pick\'s lifetime', () => {
+    const expiresAt = '2027-01-19T12:00:00.000Z';
+    const body = { enabled: true, sites: [{ siteId: SITE_A, name: 'A', lifetime: '30d', expiresAt }, { siteId: SITE_B, name: 'B', lifetime: 'always', expiresAt: null }] };
+    const rows = [{ siteId: SITE_A, expiresAt: Date.parse(expiresAt) }, { siteId: SITE_B, expiresAt: null }];
+    expect(script.parseChosen(JSON.stringify(body))).toEqual(rows);
+    expect(script.parseChosen(JSON.stringify(body.sites))).toEqual(rows);
+  });
+
+  it('refuses a chosen list that drops a pick\'s lifetime', () => {
+    expect(() => script.parseChosen(JSON.stringify([SITE_A]))).toThrow(/no siteId/);
+    expect(() => script.parseChosen(`${SITE_A}\n${SITE_B}\n`)).toThrow(/Indexed Sites route/);
+    expect(() => script.parseChosen(JSON.stringify({ sites: [{ siteId: SITE_A }] }))).toThrow(/has no expiresAt/);
+    expect(() => script.parseChosen(JSON.stringify({ sites: [{ siteId: SITE_A, expiresAt: 'soon' }] }))).toThrow(/isn't a time/);
+    expect(() => script.parseChosen(JSON.stringify({ sites: [{ siteId: SITE_A, expiresAt: 1 }] }))).toThrow(/isn't a time/);
+    expect(() => script.parseChosen(JSON.stringify({ sites: [{ siteId: SITE_A, expiresAt: null }, { siteId: SITE_A, expiresAt: null }] }))).toThrow(/listed twice/);
+  });
+
+  it('grant from the command line refuses an expired pick in the console\'s JSON', async () => {
+    world.sites.set(SITE_A, []);
+    const dir = mkdtempSync(join(tmpdir(), 'site-identity-'));
+    writeFileSync(join(dir, 'chosen.json'), JSON.stringify({ sites: [{ siteId: SITE_A, expiresAt: new Date(Date.now() - 60_000).toISOString() }] }));
+    await expect(script.main(
+      ['grant', '--identity', IDENTITY, '--site', SITE_A, '--chosen', join(dir, 'chosen.json')],
+      { M365_ADMIN_GRAPH_TOKEN: TOKEN },
+      fakeFetch,
+      () => undefined,
+    )).rejects.toThrow(/pick expired/);
+    expect(world.requests).toEqual([]);
   });
 
   it('exits 1 on a difference, never prints the token, and sends it only to Graph', async () => {
     world.sites.get(SITE_C)!.push({ id: 'p-c2', roles: ['read'], appId: IDENTITY });
     const dir = mkdtempSync(join(tmpdir(), 'site-identity-'));
-    writeFileSync(join(dir, 'chosen.txt'), `${SITE_A}\n${SITE_B}\n`);
+    writeFileSync(join(dir, 'chosen.json'), JSON.stringify({ sites: [{ siteId: SITE_A, expiresAt: null }, { siteId: SITE_B, expiresAt: null }] }));
     writeFileSync(join(dir, 'exchange.json'), JSON.stringify({ generatedAt: new Date().toISOString(), checkedAppIds: [IDENTITY], servicePrincipals: [], roleAssignments: [] }));
     const out: string[] = [];
     const code = await script.main(
-      ['audit', '--identity', IDENTITY, '--chosen', join(dir, 'chosen.txt'), '--exchange', join(dir, 'exchange.json')],
+      ['audit', '--identity', IDENTITY, '--chosen', join(dir, 'chosen.json'), '--exchange', join(dir, 'exchange.json')],
       { M365_ADMIN_GRAPH_TOKEN: TOKEN },
       fakeFetch,
       (l) => out.push(l),
