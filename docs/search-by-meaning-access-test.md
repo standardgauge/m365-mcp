@@ -80,6 +80,13 @@ them fails it:
 | `wrong-sign-in` | The Graph client of the first person to ask is kept and used for everyone after them |
 | `refused-item-counted` | `count` includes the hits the live read refused |
 
+The same check runs the [tag wall test](search-by-meaning-tags.md#tests) as it
+is, which must pass, and against one more broken copy, which must fail it:
+
+| Mutant | What is broken |
+|---|---|
+| `tag-list-shared` | The first person's read of the tag list is kept and used for everyone after them |
+
 Each copy is made in a temporary directory, so the working tree is never
 changed. A copy that fails to compile doesn't count as caught. If a change to the
 server moves the code a mutation edits, the check fails until the mutation is

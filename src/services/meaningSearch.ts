@@ -13,12 +13,15 @@
  *      sites, and opens for the caller. The caller can narrow the list and
  *      can never name a partition.
  *   2. Count the question against the caller's limits (meaningLimits.ts).
- *   3. Ask the backend for candidates (meaningBackend.ts), and run keyword
+ *   3. With tags on, read the tag list as the caller (tagList.ts): names in
+ *      the question move tagged items up, and names the agent gave filter.
+ *      Only entries the caller can open are ever matched.
+ *   4. Ask the backend for candidates (meaningBackend.ts), and run keyword
  *      search as the caller, side by side.
- *   4. Merge the two lists by rank.
- *   5. Read the best 16 live as the caller (meaningLiveRead.ts). If fewer
+ *   5. Merge the two lists by rank, with items carrying a filter tag first.
+ *   6. Read the best 16 live as the caller (meaningLiveRead.ts). If fewer
  *      than 8 pass, read the next 16, once.
- *   6. Return up to 8, no more than three from one sender, thread or document
+ *   7. Return up to 8, no more than three from one sender, thread or document
  *      in the first pass, each with the passage cut from the live text.
  *
  * Whenever the backend is down, over a limit, slow, or has nothing for this
@@ -43,6 +46,10 @@ import {
 } from './meaningBackend.js';
 import { LIVE_READ_CONCURRENCY, liveReadRule, LiveReader, type LiveItem, type LiveReadCode, type ReadTarget } from './meaningLiveRead.js';
 import type { TextChunk } from './meaningLiveRead.js';
+import {
+  CALLER_READ_TIMEOUT_MS, MAX_FILTER_TAGS, MAX_TAG_NAME_CHARS, readTagList, resolveTagNames, tagsInQuestion,
+  type TagListLocation,
+} from './tagList.js';
 
 type GraphLike = Pick<Client, 'api'>;
 
@@ -103,6 +110,7 @@ export interface MeaningArgs {
   until?: unknown;
   includeMail?: unknown;
   siteIds?: unknown;
+  tags?: unknown;
 }
 
 interface Parsed {
@@ -111,6 +119,8 @@ interface Parsed {
   to?: string;
   includeMail: boolean;
   siteIds: string[] | null;
+  /** Tag names the agent gave to filter by. Null when none were given, or tags are off. */
+  tags: string[] | null;
 }
 
 /** A refusal of the whole call: no answer, and a reason code the caller can act on. */
@@ -133,7 +143,18 @@ function parseBound(value: unknown, name: string, endOfDay: boolean): string | u
   return `${new Date(ms).toISOString().slice(0, 19)}Z`;
 }
 
-function parseArgs(args: MeaningArgs): Parsed {
+/** Tag names to filter by. Read only with tags on; with them off `tags` is ignored like any unknown argument. */
+function parseTags(value: unknown): string[] | null {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) || value.some((t) => typeof t !== 'string' || t.trim() === '' || t.length > MAX_TAG_NAME_CHARS)) {
+    throw new MeaningRefusal('bad_argument', `tags must be a list of tag names, each at most ${MAX_TAG_NAME_CHARS} characters.`);
+  }
+  const names = [...new Set((value as string[]).map((t) => t.trim()))];
+  if (names.length > MAX_FILTER_TAGS) throw new MeaningRefusal('bad_argument', `name at most ${MAX_FILTER_TAGS} tags.`);
+  return names.length > 0 ? names : null;
+}
+
+function parseArgs(args: MeaningArgs, tagsOn: boolean): Parsed {
   if (typeof args.question !== 'string' || args.question.trim() === '') {
     throw new MeaningRefusal('question_empty', 'question is required.');
   }
@@ -165,7 +186,7 @@ function parseArgs(args: MeaningArgs): Parsed {
       throw new MeaningRefusal('too_many_sites', `name at most ${MAX_SITES_PER_QUESTION} sites in siteIds.`);
     }
   }
-  return { question, from, to, includeMail: args.includeMail !== false, siteIds };
+  return { question, from, to, includeMail: args.includeMail !== false, siteIds, tags: tagsOn ? parseTags(args.tags) : null };
 }
 
 // ── The call ──
@@ -182,6 +203,12 @@ export interface MeaningContext {
   sitesAllowed: boolean;
   /** The tenant's site allow-list. Empty means every site on the live read path. */
   tenantAllowedSites: AgentKeySitePick[];
+  /**
+   * Tags, when SEARCH_BY_MEANING_TAGS_ENABLED is on: where the list is, or
+   * null when it isn't set, which makes every read unavailable. Undefined
+   * when tags are off, and then nothing about tags runs or is said.
+   */
+  tags?: { location: TagListLocation | null };
   now?: () => number;
 }
 
@@ -202,6 +229,8 @@ export interface MeaningResult {
   /** The matching passage, cut from the text just read. Null when the item has no text to show. */
   passage: { chunk: number; text: string; changedSinceIndexed?: true } | null;
   foundBy: Array<'meaning' | 'keyword'>;
+  /** Only when the question filtered by tags: whether the item carries one. False ones fill out the answer. */
+  tagMatch?: boolean;
 }
 
 export interface MeaningAnswer {
@@ -212,6 +241,13 @@ export interface MeaningAnswer {
   mayBeIncomplete?: true;
   notes: string[];
   index?: { partitionsSearched: number; partitionsNotSearched: number; oldestSync: string | null };
+  /**
+   * Only with tags on, and only names from entries the caller can open:
+   * those recognised in the question, those filtered by, and the names given
+   * that match no tag the caller can see, as given. A name on an entry the
+   * caller can't open is reported exactly like a name on no entry at all.
+   */
+  tags?: { recognised: string[]; filteredBy: string[]; notRecognised: string[] };
 }
 
 const KEYWORD_NOTES: ReadonlyMap<KeywordOnlyReason, string> = new Map([
@@ -221,6 +257,10 @@ const KEYWORD_NOTES: ReadonlyMap<KeywordOnlyReason, string> = new Map([
   ['deadline', 'Meaning search took too long, so this is a keyword answer.'],
   ['nothing_indexed', 'Nothing you can search is in the meaning index yet, so this is a keyword answer.'],
 ]);
+
+const TAGS_UNAVAILABLE_NOTE = 'Tags could not be read just now, so none were used.';
+const TAGS_NOT_RECOGNISED_NOTE = 'Some tag names given match no tag you can see, so they were not used.';
+const TAGS_FILLED_NOTE = 'Results with tagMatch false do not carry the tags filtered by. They fill out the answer.';
 
 const INCOMPLETE_NOTE = 'Some items could not be checked just now, so this answer may be incomplete. Asking again later may find more.';
 
@@ -465,18 +505,25 @@ function passageOf(item: LiveItem, merged: Merged, reports: readonly PartitionRe
   return { chunk: k.number, text: k.text, changedSinceIndexed: true };
 }
 
-function toResult(item: LiveItem, merged: Merged, reports: readonly PartitionReport[], question: string): MeaningResult {
+function toResult(item: LiveItem, merged: Merged, reports: readonly PartitionReport[], question: string, filtering: boolean): MeaningResult {
   const passage = passageOf(item, merged, reports, question);
-  if (item.type === 'message') {
-    return {
+  const result: MeaningResult = item.type === 'message'
+    ? {
       type: 'message', messageId: item.messageId, subject: item.subject, from: item.from, receivedDateTime: item.receivedDateTime,
       webLink: item.webLink, passage, foundBy: merged.foundBy,
+    }
+    : {
+      type: 'file', siteId: item.siteId, driveId: item.driveId, itemId: item.itemId, name: item.name,
+      lastModifiedDateTime: item.lastModifiedDateTime, author: item.author, webUrl: item.webUrl, passage, foundBy: merged.foundBy,
     };
-  }
-  return {
-    type: 'file', siteId: item.siteId, driveId: item.driveId, itemId: item.itemId, name: item.name,
-    lastModifiedDateTime: item.lastModifiedDateTime, author: item.author, webUrl: item.webUrl, passage, foundBy: merged.foundBy,
-  };
+  // Only the index knows an item's tags. A keyword hit is never claimed to carry one.
+  if (filtering) result.tagMatch = merged.index?.tagMatch === true;
+  return result;
+}
+
+/** Items carrying a tag filtered by come first, in merged order; the rest follow and fill out the answer. */
+function tagMatchesFirst(merged: readonly Merged[]): Merged[] {
+  return [...merged.filter((m) => m.index?.tagMatch === true), ...merged.filter((m) => m.index?.tagMatch !== true)];
 }
 
 function itemDate(item: LiveItem): string {
@@ -526,7 +573,7 @@ function resourceOf(t: ReadTarget): string {
  */
 export async function searchByMeaning(args: MeaningArgs, ctx: MeaningContext): Promise<MeaningAnswer> {
   const now = (ctx.now ?? Date.now)();
-  const parsed = parseArgs(args);
+  const parsed = parseArgs(args, ctx.tags !== undefined);
   if (!ctx.mailAllowed && !ctx.sitesAllowed) {
     throw new MeaningRefusal('no_service', 'search_by_meaning needs mail or SharePoint, and neither is on for you and this key.');
   }
@@ -536,8 +583,13 @@ export async function searchByMeaning(args: MeaningArgs, ctx: MeaningContext): P
   let readableSites: Set<string> | null = narrowed.length > 0 ? new Set(narrowed.map((s) => s.id)) : null;
   if (parsed.siteIds) readableSites = new Set(parsed.siteIds.filter((id) => !readableSites || readableSites.has(id)));
 
-  const { partitions, incomplete: partitionsIncomplete } = await buildPartitions(ctx, parsed, now);
+  // The tag list is read as the caller, so Microsoft 365 returns only the entries they can open.
+  const tagListRead = ctx.tags ? readTagList(ctx.graph, ctx.tags.location, 'caller', AbortSignal.timeout(CALLER_READ_TIMEOUT_MS)) : null;
+  const [{ partitions, incomplete: partitionsIncomplete }, tagList] = await Promise.all([buildPartitions(ctx, parsed, now), tagListRead]);
   let incomplete = partitionsIncomplete;
+  const recognised = tagList?.ok ? tagsInQuestion(parsed.question, tagList.entries) : [];
+  const named = tagList?.ok && parsed.tags ? resolveTagNames(parsed.tags, tagList.entries) : { entries: [], notRecognised: [] };
+  const filtering = named.entries.length > 0;
 
   // Ask the backend and keyword search together; each is bounded on its own.
   const meaning = (async (): Promise<FindOutcome> => {
@@ -547,7 +599,11 @@ export async function searchByMeaning(args: MeaningArgs, ctx: MeaningContext): P
     if (verdict === 'limited') return { ok: false, fallback: 'person_limit' };
     if (verdict === 'unavailable') return { ok: false, fallback: 'unavailable' };
     const dates = parsed.from || parsed.to ? { ...(parsed.from ? { from: parsed.from } : {}), ...(parsed.to ? { to: parsed.to } : {}) } : undefined;
-    return ctx.backend.find({ person: lower(ctx.session.userId), question: parsed.question, partitions, dates }, AbortSignal.timeout(FIND_TIMEOUT_MS));
+    return ctx.backend.find({
+      person: lower(ctx.session.userId), question: parsed.question, partitions, dates,
+      ...(recognised.length > 0 ? { boostTags: recognised.map((e) => e.number) } : {}),
+      ...(filtering ? { filterTags: named.entries.map((e) => e.number) } : {}),
+    }, AbortSignal.timeout(FIND_TIMEOUT_MS));
   })();
   const [found, keyword] = await Promise.all([meaning, keywordHits(ctx, parsed, readableSites)]);
   if (!found.ok && 'refusal' in found) {
@@ -559,7 +615,7 @@ export async function searchByMeaning(args: MeaningArgs, ctx: MeaningContext): P
 
   const candidates = found.ok ? found.candidates : [];
   const reports = found.ok ? found.partitions : [];
-  const merged = mergeByRank(candidates, keyword.hits);
+  const merged = filtering ? tagMatchesFirst(mergeByRank(candidates, keyword.hits)) : mergeByRank(candidates, keyword.hits);
 
   // Live reads: the best READ_PASS, then the next READ_PASS once if too few passed.
   const reader = new LiveReader({
@@ -624,7 +680,7 @@ export async function searchByMeaning(args: MeaningArgs, ctx: MeaningContext): P
     await Promise.all([...forgets.values()].map((f) => backend.forget(f.partition, f.items)));
   }
 
-  const results = diversify(passed).map((p) => toResult(p.item, p.merged, reports, parsed.question));
+  const results = diversify(passed).map((p) => toResult(p.item, p.merged, reports, parsed.question, filtering));
   const notes: string[] = [];
   const answer: MeaningAnswer = {
     results,
@@ -643,6 +699,12 @@ export async function searchByMeaning(args: MeaningArgs, ctx: MeaningContext): P
       partitionsNotSearched: reports.length - searched.length,
       oldestSync: searched.some((r) => r.lastSuccess === null) ? null : (times[0] ?? null),
     };
+  }
+  if (tagList) {
+    answer.tags = { recognised: recognised.map((e) => e.name), filteredBy: named.entries.map((e) => e.name), notRecognised: named.notRecognised };
+    if (!tagList.ok) notes.push(TAGS_UNAVAILABLE_NOTE);
+    if (named.notRecognised.length > 0) notes.push(TAGS_NOT_RECOGNISED_NOTE);
+    if (filtering && results.some((r) => r.tagMatch === false)) notes.push(TAGS_FILLED_NOTE);
   }
   if (incomplete) {
     answer.mayBeIncomplete = true;

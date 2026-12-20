@@ -28,6 +28,18 @@ forward on its image alone.
 
 ### Added
 
+- Tags for `search_by_meaning` ([docs/search-by-meaning-tags.md](docs/search-by-meaning-tags.md)),
+  off unless `SEARCH_BY_MEANING_TAGS_ENABLED=true`. A firm keeps a SharePoint
+  list of deal, client and subject names, each with a number
+  (`SEARCH_BY_MEANING_TAG_LIST_SITE_ID`, `SEARCH_BY_MEANING_TAG_LIST_ID`). The
+  list is read as the person asking, so only entries they can open are used.
+  A name in a question moves tagged items up, and the new `tags` argument
+  filters by name, with results marked `tagMatch`. A name the person can't
+  open is reported exactly like one on no entry. Only numbers reach the index.
+  The sync copy can read the whole list with its own identity and describe a
+  version by keyed digests (`SEARCH_BY_MEANING_TAG_DIGEST_KEY`); sending it is
+  not built yet. With the setting off the tool list and behaviour are
+  unchanged.
 - An internal change feed for the server's own index sync
   ([docs/index-change-feed.md](docs/index-change-feed.md)), off unless
   `MCP_CHANGE_FEED_ENABLED=true`. It reports what changed in one mail folder

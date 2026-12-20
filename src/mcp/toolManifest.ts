@@ -15,6 +15,7 @@
 
 import { ATTENDEE_ITEM_SCHEMA, ATTENDEES_DESCRIPTION } from '../services/calendarAttendees.js';
 import { searchByMeaningEnabled } from '../services/meaningSettings.js';
+import { MAX_FILTER_TAGS, tagsEnabled } from '../services/tagList.js';
 
 export interface McpToolParameter {
   name: string;
@@ -1697,9 +1698,18 @@ export const SEARCH_BY_MEANING_TOOL: McpTool = {
   method: 'POST',
 };
 
+/** The `tags` parameter search_by_meaning gains while SEARCH_BY_MEANING_TAGS_ENABLED is on, and only then. */
+export const SEARCH_BY_MEANING_TAGS_PARAMETER: McpToolParameter = {
+  name: 'tags', type: 'array', items: 'string', maxItems: MAX_FILTER_TAGS,
+  description: 'Tag names to filter by. Items carrying one come first; the rest fill out the answer, marked tagMatch false.', required: false,
+};
+
 /** Returns the full MCP-compatible manifest object. */
 export function getManifest(): object {
-  const tools = searchByMeaningEnabled() ? [...TOOLS, SEARCH_BY_MEANING_TOOL] : TOOLS;
+  const meaning = tagsEnabled()
+    ? { ...SEARCH_BY_MEANING_TOOL, parameters: [...SEARCH_BY_MEANING_TOOL.parameters, SEARCH_BY_MEANING_TAGS_PARAMETER] }
+    : SEARCH_BY_MEANING_TOOL;
+  const tools = searchByMeaningEnabled() ? [...TOOLS, meaning] : TOOLS;
   return {
     schema_version: '1.0',
     name: process.env.MCP_INSTANCE_NAME ?? 'm365-mcp',

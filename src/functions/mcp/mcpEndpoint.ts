@@ -74,6 +74,7 @@ import { extractText, textFormatOf, unsupportedFormatError } from '../../service
 import { LabelGate } from '../../services/sensitivityLabels.js';
 import { searchByMeaning, searchByMeaningEnabled, type MeaningArgs } from '../../services/meaningSearch.js';
 import { configuredBackend, MAX_SITES_PER_QUESTION, QUESTION_MAX_CHARS } from '../../services/meaningBackend.js';
+import { MAX_FILTER_TAGS, tagSettings, tagsEnabled } from '../../services/tagList.js';
 import type { AgentKeyContext } from '../../services/agentKeys.js';
 import {
   ONENOTE_PAGE_LIMIT, ONENOTE_UPDATE_ACTIONS, ONENOTE_UPDATE_POSITIONS, PAGE_PARENT_EXPAND, PAGE_SELECT,
@@ -628,6 +629,19 @@ function isGraphNotFound(err: unknown): boolean {
 const PLANNER_TASK_UPDATE_FIELDS = [
   'title', 'bucketId', 'startDateTime', 'dueDateTime', 'status', 'priority', 'assigneeIds', 'description',
 ] as const;
+
+/** The `tags` argument search_by_meaning takes while SEARCH_BY_MEANING_TAGS_ENABLED is on, and only then. */
+const SEARCH_BY_MEANING_TAGS_PROPERTY = prop(
+  'array',
+  `Tag names to filter by: deals, clients or subjects on your firm's tag list. Items carrying one come first, marked ` +
+  `\`tagMatch: true\`; when too few do, the rest are filled from other items, marked \`tagMatch: false\`. A name that matches ` +
+  `no tag you can see is listed in \`tags.notRecognised\` and not used. At most ${MAX_FILTER_TAGS}.`,
+  { items: { type: 'string' }, maxItems: MAX_FILTER_TAGS },
+);
+
+function withTagsParameter(schema: Record<string, unknown>): Record<string, unknown> {
+  return { ...schema, properties: { ...(schema.properties as Record<string, unknown>), tags: SEARCH_BY_MEANING_TAGS_PROPERTY } };
+}
 
 /**
  * Whether search_by_meaning may reach mail and files for this caller: each
@@ -1188,6 +1202,7 @@ const tools: ToolDef[] = [
       const tenantId = getTenantIdFromSession(session);
       const access = await meaningServices(tenantId, session.userId, session.agentKey);
       const token = await getValidAccessTokenForSession(session);
+      const tags = tagSettings();
       return searchByMeaning(args as MeaningArgs, {
         graph: createGraphClient(token),
         tenantId,
@@ -1195,6 +1210,7 @@ const tools: ToolDef[] = [
         backend: configuredBackend(),
         ...access,
         tenantAllowedSites: await getAllowedSites(tenantId),
+        ...(tags.enabled ? { tags: { location: tags.location } } : {}),
       });
     },
   },
@@ -3487,7 +3503,7 @@ async function handleJsonRpc(msg: any, auth: { userId: string; session: any } | 
         tools: visibleTools.map((t) => ({
           name: t.name,
           description: t.description,
-          inputSchema: t.inputSchema,
+          inputSchema: t.name === 'search_by_meaning' && tagsEnabled() ? withTagsParameter(t.inputSchema) : t.inputSchema,
         })),
       },
     };
@@ -3685,7 +3701,9 @@ async function handleJsonRpc(msg: any, auth: { userId: string; session: any } | 
       // ignore it, and return success — a silently-dropped argument looks
       // identical to an honored one from the caller's side. Enforcing it here,
       // once, covers every tool including any added later.
-      const unsupported = findUnsupportedArgs(toolArgs, tool.inputSchema as { properties?: Record<string, unknown> });
+      // The schema checked is the one tools/list advertises, so `tags` is accepted only while tags are on.
+      const advertised = tool.name === 'search_by_meaning' && tagsEnabled() ? withTagsParameter(tool.inputSchema) : tool.inputSchema;
+      const unsupported = findUnsupportedArgs(toolArgs, advertised as { properties?: Record<string, unknown> });
       if (unsupported.length > 0) {
         logAccess({
           tenantId,

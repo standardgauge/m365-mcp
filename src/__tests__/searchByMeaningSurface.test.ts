@@ -10,7 +10,10 @@
  *     their key, hidden when neither is, and both discovery surfaces declare
  *     the same parameters;
  *   - on, with no backend reachable, a call gives the keyword answer with its
- *     reason rather than an error.
+ *     reason rather than an error;
+ *   - tags: with SEARCH_BY_MEANING_TAGS_ENABLED off the schema and manifest are
+ *     what they were and `tags` is refused as unsupported; on, both surfaces
+ *     declare `tags`, and a call takes it.
  */
 import { jest } from '@jest/globals';
 import type { HttpRequest, InvocationContext } from '@azure/functions';
@@ -94,6 +97,7 @@ const names = (tools: Array<{ name: string }>) => tools.map((t) => t.name);
 
 beforeEach(() => {
   delete process.env.SEARCH_BY_MEANING_ENABLED;
+  delete process.env.SEARCH_BY_MEANING_TAGS_ENABLED;
   delete process.env.SEARCH_BY_MEANING_INDEX_URL;
   delete process.env.SEARCH_BY_MEANING_INDEX_AUDIENCE;
   mockAuthenticateRequest.mockResolvedValue(AUTH);
@@ -102,6 +106,7 @@ beforeEach(() => {
 
 afterAll(() => {
   delete process.env.SEARCH_BY_MEANING_ENABLED;
+  delete process.env.SEARCH_BY_MEANING_TAGS_ENABLED;
 });
 
 describe('off by default', () => {
@@ -168,5 +173,61 @@ describe('on', () => {
     const result = (res.jsonBody as { result: { content: Array<{ text: string }>; isError?: boolean } }).result;
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('Refused (question_too_long)');
+  });
+});
+
+describe('tags', () => {
+  beforeEach(() => {
+    process.env.SEARCH_BY_MEANING_ENABLED = 'true';
+  });
+
+  const meaningSchema = async () => (await listed()).find((t) => t.name === 'search_by_meaning')!.inputSchema;
+  const manifestEntry = () => (getManifest() as { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }> }).tools.find((t) => t.name === 'search_by_meaning')!;
+
+  it.each([undefined, '', 'false', 'yes'])('SEARCH_BY_MEANING_TAGS_ENABLED=%p changes neither surface', async (value) => {
+    const baseline = await listed();
+    const baselineManifest = getManifest();
+    if (value !== undefined) process.env.SEARCH_BY_MEANING_TAGS_ENABLED = value;
+    expect(await listed()).toEqual(baseline);
+    expect(getManifest()).toEqual(baselineManifest);
+    expect(Object.keys((await meaningSchema()).properties)).not.toContain('tags');
+  });
+
+  it('off, refuses a tags argument as unsupported, as before', async () => {
+    const res = await rpc('tools/call', { name: 'search_by_meaning', arguments: { question: 'identity rollout', tags: ['Tailwind'] } });
+    const result = (res.jsonBody as { result: { content: Array<{ text: string }>; isError?: boolean } }).result;
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toMatch(/^Unsupported parameter\(s\) for search_by_meaning: tags\./);
+  });
+
+  it('on, both surfaces declare tags, and only that changes', async () => {
+    const before = await meaningSchema();
+    process.env.SEARCH_BY_MEANING_TAGS_ENABLED = 'true';
+    const after = await meaningSchema();
+    expect(after.properties.tags).toEqual(expect.objectContaining({ type: 'array', items: { type: 'string' }, maxItems: 10 }));
+    const { tags: _tags, ...rest } = after.properties;
+    expect(rest).toEqual(before.properties);
+    expect(after.required).toEqual(['question']);
+    expect(manifestEntry().inputSchema.properties.tags).toEqual(expect.objectContaining({ type: 'array' }));
+  });
+
+  it('on, a call takes tags and answers', async () => {
+    process.env.SEARCH_BY_MEANING_TAGS_ENABLED = 'true';
+    const res = await rpc('tools/call', { name: 'search_by_meaning', arguments: { question: 'identity rollout', tags: ['Tailwind'] } });
+    const result = (res.jsonBody as { result: { content: Array<{ text: string }>; isError?: boolean } }).result;
+    expect(result.isError).toBeUndefined();
+    const answer = JSON.parse(result.content[0].text);
+    expect(answer.tags).toEqual({ recognised: [], filteredBy: [], notRecognised: [] });
+    expect(answer.notes).toContain('Tags could not be read just now, so none were used.');
+  });
+
+  it('on, refuses a malformed tags argument with a reason code', async () => {
+    process.env.SEARCH_BY_MEANING_TAGS_ENABLED = 'true';
+    for (const tags of ['Tailwind', [1], [''], Array.from({ length: 11 }, (_, i) => `t${i}`)]) {
+      const res = await rpc('tools/call', { name: 'search_by_meaning', arguments: { question: 'identity rollout', tags } });
+      const result = (res.jsonBody as { result: { content: Array<{ text: string }>; isError?: boolean } }).result;
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Refused (bad_argument)');
+    }
   });
 });
