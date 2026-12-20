@@ -190,9 +190,19 @@ function alertRule(env: NodeJS.ProcessEnv, name: string, plane: AlertRuleRef['pl
   return { plane, resourceId: value, subscriptionId: m[1].toLowerCase(), resourceGroup: m[2] };
 }
 
-/** The two permission alert rules: one on each place a permission can be granted. */
+/**
+ * The two permission alert rules: one on each place a permission can be
+ * granted. They must be two rules. One rule named twice would pass the gate
+ * for both planes while watching only one of them, so the same resource id
+ * (Resource Manager ids are case-insensitive) is a misconfiguration.
+ */
 export function alertRules(env: NodeJS.ProcessEnv = process.env): AlertRuleRef[] {
-  return [alertRule(env, ALERT_RULE_ENTRA_ENV, 'entra'), alertRule(env, ALERT_RULE_EXCHANGE_ENV, 'exchange')];
+  const entra = alertRule(env, ALERT_RULE_ENTRA_ENV, 'entra');
+  const exchange = alertRule(env, ALERT_RULE_EXCHANGE_ENV, 'exchange');
+  if (entra.resourceId.toLowerCase() === exchange.resourceId.toLowerCase()) {
+    throw new SiteRefused('misconfigured', `${ALERT_RULE_ENTRA_ENV} and ${ALERT_RULE_EXCHANGE_ENV} must name two different rules`);
+  }
+  return [entra, exchange];
 }
 
 /** The files that prove label support, and the label they carry. */

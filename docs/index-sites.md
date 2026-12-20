@@ -164,10 +164,16 @@ the two rules, and nothing else there. Set:
 | `MCP_SITE_ALERT_RULE_ENTRA` | The Entra rule's resource id |
 | `MCP_SITE_ALERT_RULE_EXCHANGE` | The Exchange rule's resource id |
 
-Before every sync cycle the sync copy reads both rules through Azure Resource
-Manager and checks that each exists, is enabled, names the identity's object
-id (and the grant registration's client id, when `MCP_INDEX_GRANT_CLIENT_ID`
-is set) in its query, and has fired in the last 30 days. Sync doesn't start
+The two settings must name two different rules; one rule named in both is a
+misconfiguration and sync doesn't start. Before every sync cycle the sync copy
+reads both rules through Azure Resource Manager and checks that each exists,
+is enabled, watches its own log, names the identity's object id (and the grant
+registration's client id, when `MCP_INDEX_GRANT_CLIENT_ID` is set) in its
+query, and has fired in the last 30 days. Watching its own log means every
+query in the rule starts from that log's table, `AuditLogs` for the Entra rule
+and `OfficeActivity` for the Exchange rule, after any leading `//` comments,
+and never mentions the other one. A query that opens with `let`, `union` or
+anything else fails, so write it as in the examples above. Sync doesn't start
 until both have been seen to fire, so fire each on a test event: the script's
 `assign-role` command for the Entra rule, and the PowerShell step in
 [the script's page](site-identity-script.md#the-alert-test-events) for the
