@@ -9,3 +9,4 @@ param azureTenantId = '00000000-0000-0000-0000-000000007e17'
 param mcpSessionHmacKey = 'placeholder-not-a-secret'
 param mcpDataEncryptionKey = 'placeholder-not-a-secret'
 param syncCopy = true
+param mcpIndexGrantKey = 'placeholder-grant-key-not-a-secret'

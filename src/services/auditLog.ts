@@ -1,5 +1,5 @@
 import { TableClient } from '@azure/data-tables';
-import { getTableClient, getTableServiceClient, isStorageConfigured } from './storageClient.js';
+import { getTableClient, isStorageConfigured } from './storageClient.js';
 import { sendToLogAnalytics, toLogAnalyticsRecord } from './auditLogAnalytics.js';
 import { currentClientAddress } from './clientAddress.js';
 
@@ -9,9 +9,11 @@ let auditTableInit = false;
 
 async function ensureAuditTable(): Promise<void> {
   if (auditTableInit || !storageConfigured) return;
-  const svc = getTableServiceClient();
-  try { await svc.createTable('auditLog'); } catch { /* already exists */ }
-  auditTable = getTableClient('auditLog');
+  // Through the table's own client, so the sync copy, which may not use the
+  // service client and never creates a table, skips the create.
+  const table = getTableClient('auditLog');
+  try { await table.createTable(); } catch { /* already exists */ }
+  auditTable = table;
   auditTableInit = true;
 }
 

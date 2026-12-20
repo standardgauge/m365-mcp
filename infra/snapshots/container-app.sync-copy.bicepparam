@@ -12,3 +12,4 @@ param storageAccountName = 'stexample'
 param oauthRedirectUri = 'https://mcp.example.com/api/auth/callback'
 param frontendUrl = 'https://mcp.example.com/'
 param syncCopy = true
+param mcpIndexGrantKey = 'placeholder-grant-key-not-a-secret'

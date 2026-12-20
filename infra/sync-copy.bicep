@@ -14,14 +14,20 @@
 //     answering app never carries it: scripts/sync-identity-check.js fails CI
 //     if any other template references it, attaches any identity to the
 //     answering app beyond its own two, or grants a Graph application
-//     permission anywhere but to this identity.
+//     permission anywhere but to this identity. The template grants it
+//     nothing; Graph permissions are granted by an administrator, site by
+//     site, outside the template (docs/sync-copy.md).
+//   - A second identity of its own for storage and the grant key, also
+//     declared here and nowhere else, so the Graph identity never holds an
+//     Azure data role and the storage identity never holds a Graph grant.
+//     Its roles are on single tables, never the account: read on the tables
+//     the copy only reads, read and write on the ones it writes, and none on
+//     the session, MSAL cache or install nonce tables (sync-tables.json). On
+//     the vault it reads one secret, the grant key, and not the vault.
 //   - No ingress, so no address, public or internal. The probes reach the
 //     container port directly.
-//   - No secrets: no client secret, no session or data key, no storage or
-//     Key Vault access. Nothing in sync mode uses them.
-//
-// The template grants this identity nothing. Graph permissions are granted by
-// an administrator, site by site, outside the template (docs/sync-copy.md).
+//   - One secret, the index grant key, as a Key Vault reference. No client
+//     secret and neither session store key.
 
 @description('Azure region.')
 param location string
@@ -44,10 +50,36 @@ param acrPullIdentityId string
 @description('Container image tag to deploy.')
 param imageTag string
 
+@description('The storage account holding the settings tables. The storage identity gets roles on single tables in it, never on the account.')
+param storageAccountName string
+
+@description('Tables on the sync list that the calling template already creates. This module creates the rest.')
+param tablesCreatedByCaller array
+
+@description('The Key Vault the answering app\'s secrets are in. The grant key is written to it, and the storage identity may read that one secret.')
+param keyVaultName string
+
+@secure()
+@description('MCP_INDEX_GRANT_KEY: 64 hex characters, not either session store key. Encrypts the grant store and the change feed\'s cursors.')
+param indexGrantKey string
+
 // Same probes as the answering app: GET /health on the container port.
 var probes = loadJsonContent('probes.json')
 
 var syncAppName = '${answeringAppName}-sync'
+
+// The tables the sync copy may open and what it may do in each. The same list
+// is src/services/syncTables.ts, which refuses any other table at runtime;
+// scripts/sync-identity-check.js and syncTables.test.ts hold the three together.
+var syncTables = loadJsonContent('sync-tables.json')
+var readTables = syncTables.read
+var readWriteTables = syncTables.readWrite
+var allTables = concat(readTables, readWriteTables)
+
+// Storage Table Data Reader and Contributor, and Key Vault Secrets User.
+var tableReaderRoleId = '76199698-9eea-4c19-bc75-cec21354c6b6'
+var tableContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
+var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
 
 // ── The sync copy's own identity ──────────────────────────────────────────────
 resource syncIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
@@ -55,15 +87,107 @@ resource syncIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-
   location: location
 }
 
+// ── Its storage identity: single tables and the grant key, nothing else ──────
+resource syncStorageIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: '${appName}-sync-storage'
+  location: location
+}
+
+resource storageAccount 'Microsoft.Storage/storageAccounts@2023-01-01' existing = {
+  name: storageAccountName
+}
+
+resource tableService 'Microsoft.Storage/storageAccounts/tableServices@2023-01-01' existing = {
+  parent: storageAccount
+  name: 'default'
+}
+
+// The tables are created here, by the template, because a role on one table
+// can't create it: in sync mode the code never calls createTable
+// (src/services/storageClient.ts).
+resource createdTables 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-01-01' = [for name in filter(allTables, t => !contains(tablesCreatedByCaller, t)): {
+  parent: tableService
+  name: name
+}]
+
+resource readTableRefs 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-01-01' existing = [for name in readTables: {
+  parent: tableService
+  name: name
+}]
+
+resource readWriteTableRefs 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-01-01' existing = [for name in readWriteTables: {
+  parent: tableService
+  name: name
+}]
+
+resource readRoles 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (name, i) in readTables: {
+  scope: readTableRefs[i]
+  name: guid(readTableRefs[i].id, syncStorageIdentity.id, tableReaderRoleId)
+  dependsOn: [
+    createdTables
+  ]
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableReaderRoleId)
+    principalId: syncStorageIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}]
+
+resource readWriteRoles 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (name, i) in readWriteTables: {
+  scope: readWriteTableRefs[i]
+  name: guid(readWriteTableRefs[i].id, syncStorageIdentity.id, tableContributorRoleId)
+  dependsOn: [
+    createdTables
+  ]
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', tableContributorRoleId)
+    principalId: syncStorageIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}]
+
+// ── The grant key, and a role on that one secret ──────────────────────────────
+resource vault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
+  name: keyVaultName
+}
+
+resource grantKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  // checkov:skip=CKV_AZURE_41: the key has no natural expiry; rotating it ends every grant and cursor (docs/index-grants.md).
+  parent: vault
+  name: 'mcp-index-grant-key'
+  properties: {
+    value: empty(indexGrantKey) ? fail('syncCopy needs mcpIndexGrantKey: 64 hex characters, not either session store key') : indexGrantKey
+    contentType: 'text/plain'
+  }
+}
+
+resource grantKeyReaderRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: grantKeySecret
+  name: guid(grantKeySecret.id, syncStorageIdentity.id, keyVaultSecretsUserRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
+    principalId: syncStorageIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 // ── The sync copy ──────────────────────────────────────────────────────────────
 resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
   name: syncAppName
   location: location
+  // The app resolves its Key Vault reference while it is created, and its
+  // first storage call follows, so every role exists first.
+  dependsOn: [
+    readRoles
+    readWriteRoles
+    grantKeyReaderRole
+  ]
   identity: {
     type: 'UserAssigned'
     userAssignedIdentities: {
       '${acrPullIdentityId}': {}
       '${syncIdentity.id}': {}
+      '${syncStorageIdentity.id}': {}
     }
   }
   properties: {
@@ -75,6 +199,15 @@ resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
         {
           server: registryServer
           identity: acrPullIdentityId
+        }
+      ]
+      // The grant key and nothing else. A reference, read with the storage
+      // identity, so the value is not a Container App secret.
+      secrets: [
+        {
+          name: 'mcp-index-grant-key'
+          keyVaultUrl: grantKeySecret.properties.secretUriWithVersion
+          identity: syncStorageIdentity.id
         }
       ]
     }
@@ -102,6 +235,11 @@ resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
             { name: 'AzureWebJobsDisableHomepage', value: 'true' }
             // Not a secret: names an identity only this app can get tokens for.
             { name: 'SYNC_IDENTITY_CLIENT_ID',     value: syncIdentity.properties.clientId }
+            { name: 'MCP_INDEX_GRANT_KEY',         secretRef: 'mcp-index-grant-key' }
+            // Table Storage over Entra auth, as the storage identity, which
+            // holds roles on single tables only (src/services/storageClient.ts).
+            { name: 'AZURE_STORAGE_TABLE_ENDPOINT', value: storageAccount.properties.primaryEndpoints.table }
+            { name: 'AZURE_STORAGE_IDENTITY_CLIENT_ID', value: syncStorageIdentity.properties.clientId }
             { name: 'FUNCTIONS_EXTENSION_VERSION', value: '~4' }
             { name: 'WEBSITE_NODE_DEFAULT_VERSION', value: '~22' }
           ]

@@ -53,6 +53,12 @@ The answering copy, where people opt in, needs all of them except the window
 and the daily cap. The sync copy needs all of them and must hold neither
 `MCP_DATA_ENCRYPTION_KEY` nor `MCP_SESSION_HMAC_KEY`.
 
+With `syncCopy` on, the templates deliver `MCP_INDEX_GRANT_KEY` to the sync
+copy from Key Vault (template parameter `mcpIndexGrantKey`), readable only by
+the sync copy's storage identity, and turn grants on there. They don't yet set
+the registration's settings or the window on either copy
+([sync-only copy](sync-copy.md#deploying-it)).
+
 ### The grant registration
 
 Register a second app in Entra for grants, beside the one people sign in

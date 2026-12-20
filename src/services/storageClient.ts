@@ -1,6 +1,7 @@
 import { TableClient, TableServiceClient } from '@azure/data-tables';
 import type { TokenCredential } from '@azure/core-auth';
 import { CachedTokenCredential, ContainerAppManagedIdentityCredential } from './managedIdentity.js';
+import { isSyncMode, isSyncTable, SyncTableRefused } from './syncTables.js';
 
 /**
  * One place that decides how the server reaches Table Storage.
@@ -17,6 +18,12 @@ import { CachedTokenCredential, ContainerAppManagedIdentityCredential } from './
  * The connection string is the fallback for local development (Azurite) and
  * for an instance whose infra predates the endpoint. With neither set, the
  * Azurite emulator is assumed.
+ *
+ * In the sync copy (MCP_RUN_MODE=sync) the identity holds roles on single
+ * tables only, so a table not on the sync list (syncTables.ts) is refused
+ * before a client is built, the service client is refused outright, and
+ * createTable sends nothing: the template creates the sync tables, and a
+ * table-scoped role would answer 403 to it.
  */
 
 export const AZURITE_CONNECTION_STRING = 'UseDevelopmentStorage=true';
@@ -50,13 +57,24 @@ export function isStorageConfigured(): boolean {
 }
 
 export function getTableClient(tableName: string): TableClient {
+  const sync = isSyncMode();
+  if (sync && !isSyncTable(tableName)) throw new SyncTableRefused(tableName);
   const endpoint = tableEndpoint();
-  if (endpoint) return new TableClient(endpoint, tableName, storageCredential());
   const conn = connectionString();
-  return TableClient.fromConnectionString(conn, tableName, { allowInsecureConnection: insecureAllowed(conn) });
+  const client = endpoint
+    ? new TableClient(endpoint, tableName, storageCredential())
+    : TableClient.fromConnectionString(conn, tableName, { allowInsecureConnection: insecureAllowed(conn) });
+  if (sync) {
+    // The callers treat a resolved createTable as "the table is there", which
+    // in sync mode the template guarantees.
+    client.createTable = () => Promise.resolve();
+  }
+  return client;
 }
 
+/** Account-wide operations. Refused in the sync copy, whose roles are on single tables. */
 export function getTableServiceClient(): TableServiceClient {
+  if (isSyncMode()) throw new SyncTableRefused('(every table, through the service client)');
   const endpoint = tableEndpoint();
   if (endpoint) return new TableServiceClient(endpoint, storageCredential());
   const conn = connectionString();
