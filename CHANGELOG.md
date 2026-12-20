@@ -92,7 +92,7 @@ forward on its image alone.
   MCP endpoint, tools, REST routes, console or sign-in, and no application
   keys needed. An unknown `MCP_RUN_MODE` stops the container at startup. The
   templates' new `syncCopy` parameter deploys it as a second Container App
-  with no ingress, no secrets and a managed identity of its own, and the
+  with no ingress and a managed identity of its own, and the
   optional `SYNC_COPY_APP_NAME` deploy variable rolls it forward with each
   deploy. A new CI check, `scripts/sync-identity-check.js`, fails if the
   answering app is given that identity or any Graph application permission,
@@ -106,6 +106,21 @@ forward on its image alone.
   With the option off, routes, tools and template output are unchanged. The
   Functions worker's entry point is now `dist/startup/main.js`, which loads
   the same function files the old glob did.
+  The sync copy also gets a second identity, `<appName>-sync-storage`, for
+  Table Storage and the grant key, so the Graph identity holds no Azure role.
+  Its roles are on single tables listed in `infra/sync-tables.json`, read
+  where the copy only reads and read-write where it writes, never on the
+  account and never on the session, MSAL cache or install nonce tables. The
+  template creates those tables, and in sync mode the server opens no other
+  table, sends no `createTable` and refuses the account-wide table client.
+  `MCP_INDEX_GRANT_KEY` reaches the sync copy as its one secret, a Key Vault
+  reference to a secret only the storage identity may read, from the
+  templates' new `mcpIndexGrantKey` parameter, which `syncCopy` requires. The
+  deployment refuses a value that isn't 64 hex characters, or that decodes to
+  either session store key, comparing keys as the code reads them (trimmed,
+  either case; `infra/key-checks.bicep`). The sync copy refuses to start
+  without a usable grant key, so it never becomes ready unable to open a
+  grant. The template check and its snapshots hold all of it.
 - Automatic settings backup with point-in-time restore
   ([docs/settings-backup.md](docs/settings-backup.md)). After every settings
   change, at startup and hourly, the server writes a full JSON snapshot of the

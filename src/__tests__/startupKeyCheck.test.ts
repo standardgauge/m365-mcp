@@ -141,10 +141,50 @@ describe('the image runs the key check before the host', () => {
 });
 
 describe('run mode at startup', () => {
-  it('lets the sync copy start without application keys', () => {
-    const { code, output } = check({ MCP_RUN_MODE: 'sync', MCP_INDEX_GRANTS_ENABLED: 'true' });
+  const syncEnv = (grantKey: string | undefined): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = { MCP_RUN_MODE: 'sync', MCP_INDEX_GRANTS_ENABLED: 'true' };
+    if (grantKey !== undefined) env.MCP_INDEX_GRANT_KEY = grantKey;
+    return env;
+  };
+
+  it('lets the sync copy start with the grant key and no session store key', () => {
+    const { code, output } = check(syncEnv(goodKey()));
     expect(code).toBe(0);
-    expect(output).toMatch(/MCP_RUN_MODE is sync/);
+    expect(output).toMatch(/MCP_RUN_MODE is sync: grant key validated/);
+  });
+
+  it('accepts the grant key in upper case with surrounding whitespace, as grantKey() does', () => {
+    expect(check(syncEnv(`  ${goodKey().toUpperCase()}\n`)).code).toBe(0);
+  });
+
+  // A copy that can't decode its grant key opens no grant and reads no cursor,
+  // so it must not become ready.
+  it.each([
+    ['missing', undefined],
+    ['empty', ''],
+    ['not hex', 'foo'],
+    ['short (31 bytes)', randomBytes(31).toString('hex')],
+    ['long (33 bytes)', randomBytes(33).toString('hex')],
+    ['valid key with junk appended', `${goodKey()}zz`],
+    ['base64 instead of hex', randomBytes(32).toString('base64')],
+  ])('refuses the sync copy with a %s grant key', (_label, value) => {
+    const { code, output } = check(syncEnv(value));
+    expect(code).toBe(1);
+    expect(output).toMatch(/FATAL: Index grant refused \(misconfigured\): MCP_INDEX_GRANT_KEY must be 32 random bytes/);
+    expect(output).toMatch(/Refusing to start/);
+  });
+
+  it('refuses the sync copy when the grant key is a session store key', () => {
+    const key = goodKey();
+    const { code, output } = check({ ...syncEnv(key.toUpperCase()), [DEK]: key });
+    expect(code).toBe(1);
+    expect(output).toMatch(/must not be the same key as MCP_DATA_ENCRYPTION_KEY/);
+  });
+
+  it('never echoes the grant key in the refusal', () => {
+    const secret = `${goodKey()}zz`;
+    const { output } = check(syncEnv(secret));
+    expect(output).not.toContain(secret.slice(0, 64));
   });
 
   // Threat review C10: with the feature off, the image refuses to start as a sync copy.

@@ -15,6 +15,8 @@
 //     --template-file infra/main.bicep \
 //     --parameters infra/parameters.dev.json
 
+import { sameKey } from 'key-checks.bicep'
+
 @description('Azure region for all resources.')
 param location string = resourceGroup().location
 
@@ -78,7 +80,7 @@ param companionDatabaseSubnetPrefix string = '10.40.2.0/24'
 @description('The companion service\'s private endpoint subnet, inside vnetAddressPrefix. Used only when companionSubnets is true.')
 param companionPrivateEndpointSubnetPrefix string = '10.40.3.0/24'
 
-@description('Also deploy the sync-only copy: the same image as a second Container App with MCP_RUN_MODE=sync, no address, no secrets and its own managed identity, which this app never gets (docs/sync-copy.md). Off by default; with it off nothing here changes.')
+@description('Also deploy the sync-only copy: the same image as a second Container App with MCP_RUN_MODE=sync, no address, only the index grant key, and managed identities of its own, which this app never gets (docs/sync-copy.md). Off by default; with it off nothing here changes.')
 param syncCopy bool = false
 
 // ── Secrets (passed in at deploy time — never hard-code) ──────────────────────
@@ -99,6 +101,10 @@ param mcpSessionHmacKey string
 @secure()
 @description('64-hex-char AES-256-GCM data encryption key for access tokens and MSAL cache at rest.')
 param mcpDataEncryptionKey string
+
+@secure()
+@description('64-hex-char key for index grants and the change feed\'s cursors (MCP_INDEX_GRANT_KEY). Needed only with syncCopy, which writes it to Key Vault for the sync copy alone. Must not be either key above.')
+param mcpIndexGrantKey string = ''
 
 // ── Derived names ──────────────────────────────────────────────────────────────
 var acrName = replace('${appName}acr', '-', '')
@@ -600,12 +606,17 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
 }
 
 // ── Sync-only copy (syncCopy option, infra/sync-copy.bicep) ─────────────────
-// Its identity is declared inside the module and never passed back here: the
-// answering app above must not carry it (scripts/sync-identity-check.js).
+// Its identities are declared inside the module and never passed back here:
+// the answering app above must not carry them (scripts/sync-identity-check.js).
+// The module creates the sync tables this template doesn't and gives its
+// storage identity roles on those tables alone.
 module syncCopyApp 'sync-copy.bicep' = if (syncCopy) {
   name: '${appName}-sync-copy'
   dependsOn: [
     acrPullRoleAssignment
+    globalDenyListTable
+    userDenyListTable
+    serviceSettingsTable
   ]
   params: {
     location: location
@@ -615,6 +626,13 @@ module syncCopyApp 'sync-copy.bicep' = if (syncCopy) {
     registryServer: acr.properties.loginServer
     acrPullIdentityId: acrPullIdentity.id
     imageTag: imageTag
+    storageAccountName: storageAccount.name
+    tablesCreatedByCaller: ['GlobalDenyList', 'UserDenyList', 'serviceSettings']
+    keyVaultName: keyVault.outputs.vaultName
+    // The sync copy holds neither session store key, so it can't check this
+    // itself; refuse the deployment instead. sameKey compares the keys as the
+    // code decodes them, so `AA…` and `aa…` count as the same key.
+    indexGrantKey: (sameKey(mcpIndexGrantKey, mcpSessionHmacKey) || sameKey(mcpIndexGrantKey, mcpDataEncryptionKey)) ? fail('mcpIndexGrantKey must not be either session store key') : mcpIndexGrantKey
   }
 }
 

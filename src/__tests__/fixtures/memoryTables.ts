@@ -42,6 +42,11 @@ class MemoryTables {
     this.tables.set('auditLog', new Map());
   }
 
+  /** Create tables that aren't there yet, as a template would before the app starts. */
+  createTables(names: readonly string[]): void {
+    for (const name of names) if (!this.tables.has(name)) this.tables.set(name, new Map());
+  }
+
   table(name: string): Map<string, Entity> {
     const t = this.tables.get(name);
     if (!t) throw notFound('TableNotFound');

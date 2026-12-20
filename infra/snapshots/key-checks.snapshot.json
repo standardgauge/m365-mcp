@@ -1,0 +1,95 @@
+{
+  "diagnostics": [],
+  "outputs": {
+    "hexResults": [
+      {
+        "got": true,
+        "label": "lower-case hex",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "upper-case hex",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "surrounding whitespace",
+        "want": true
+      },
+      {
+        "got": false,
+        "label": "empty",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "whitespace only",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "not hex at all",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "short (31 bytes)",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "odd length (65 chars)",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "long (33 bytes)",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "one non-hex character",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "interior space",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "the old placeholder",
+        "want": false
+      }
+    ],
+    "sameResults": [
+      {
+        "got": true,
+        "label": "identical",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "differ only in case",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "differ only in surrounding whitespace",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "differ in case and whitespace",
+        "want": true
+      },
+      {
+        "got": false,
+        "label": "different keys",
+        "want": false
+      }
+    ]
+  },
+  "predictedResources": []
+}

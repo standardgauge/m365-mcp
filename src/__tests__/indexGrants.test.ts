@@ -19,7 +19,7 @@
  */
 import { jest } from '@jest/globals';
 import { randomBytes } from 'crypto';
-import { readdirSync, readFileSync } from 'fs';
+import { existsSync, readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 
 jest.mock('@azure/data-tables', () => jest.requireActual<{ dataTablesModule: unknown }>('./fixtures/memoryTables').dataTablesModule);
@@ -57,6 +57,7 @@ import { confirmStop, readStops, resetStopRecordForTests, writeStop } from '../s
 import { grantOperationsToday, reserveGrantOperation, resetUsageForTests } from '../services/indexGrants/usage.js';
 import { openGrantForSync, restrictToOwnMail, setGrantGraphFactoryForTests } from '../services/indexGrants/grantUse.js';
 import { setEnabledServices } from '../services/serviceSettings.js';
+import { SYNC_READ_TABLES, SYNC_READ_WRITE_TABLES } from '../services/syncTables.js';
 
 const TENANT = 'tenant-a';
 const OWNER = '11111111-1111-1111-1111-111111111111';
@@ -257,6 +258,8 @@ function grantRows() {
 
 beforeEach(async () => {
   memoryTables.clear();
+  // The sync copy never creates a table; the template does (infra/sync-copy.bicep).
+  memoryTables.createTables([...SYNC_READ_TABLES, ...SYNC_READ_WRITE_TABLES]);
   memoryTables.beforeWrite = null;
   memoryTables.beforeGet = null;
   memoryTables.beforeList = null;
@@ -816,5 +819,64 @@ describe('renewing', () => {
     const fn = src.lastIndexOf('export async function', at);
     expect(src.slice(fn, fn + 60)).toMatch(/^export async function loadGrantSecret\(/);
     expect(src.slice(fn, at)).toMatch(/assertSyncCopy\(\);/);
+  });
+});
+
+// ── The tables the sync copy uses ──
+
+/**
+ * The site module's tables (src/services/siteIndex). Read from its
+ * source when it is in the tree; until then its two tables are held for it.
+ */
+const SITE_TABLES = ['IndexChosenSites', 'IndexSiteTripwire'];
+function siteModuleTables(): string[] {
+  const dir = join(__dirname, '..', 'services', 'siteIndex');
+  if (!existsSync(dir)) return SITE_TABLES;
+  const names = readdirSync(dir)
+    .filter((f) => f.endsWith('.ts'))
+    .flatMap((f) => [...readFileSync(join(dir, f), 'utf8').matchAll(/\b\w*TABLE\w*\s*=\s*'(\w+)'|getTableClient\(\s*'(\w+)'/g)].map((m) => m[1] ?? m[2]));
+  return [...new Set(names)];
+}
+
+describe('the tables the sync copy uses', () => {
+  it('are the template\'s list: what a grant touches, and the site module\'s tables', async () => {
+    const touched = new Set<string>();
+    const written = new Set<string>();
+    const sync = (): boolean => process.env.MCP_RUN_MODE === 'sync';
+    memoryTables.beforeGet = (t) => void (sync() && touched.add(t));
+    memoryTables.beforeList = (t) => void (sync() && touched.add(t));
+    memoryTables.beforeWrite = (t) => {
+      if (!sync()) return;
+      touched.add(t);
+      written.add(t);
+    };
+
+    // A grant's whole life in the sync copy: open (which rotates the refresh
+    // token), the three operations, a recorded sync, and the end it reaches
+    // when its lifetime runs out (a stop row, then the grant row deleted).
+    const view = await optInGrant();
+    // As on an install where no policy has changed since the feed was turned
+    // on: the answering copy has never written the revision, so the sync copy
+    // seeds it, which is why it needs write there.
+    memoryTables.table('IndexPolicyRevision').clear();
+    const session = await open();
+    await session.readChanges(INBOX);
+    await session.batchRead(INBOX, ['m-new']);
+    await session.batchCheck(INBOX, ['m-new']);
+    await noteGrantSyncSucceeded(undefined, OWNER, view.grantId, clockMs);
+    clockMs += 91 * DAY;
+    expect(await refusal(open())).toBe('expired');
+
+    const listed = [...SYNC_READ_TABLES, ...SYNC_READ_WRITE_TABLES] as string[];
+    expect([...touched].filter((t) => !listed.includes(t))).toEqual([]);
+    // A table it writes must be read-write in the template; a read-only one never written.
+    expect([...written].filter((t) => !(SYNC_READ_WRITE_TABLES as readonly string[]).includes(t))).toEqual([]);
+    for (const t of ['IndexGrants', 'IndexGrantStops', 'IndexPolicyRevision', 'IndexChangeCursors', 'IndexGrantLeases', 'IndexGrantUsage', 'auditLog']) {
+      expect(written).toContain(t);
+    }
+    // Nothing listed that neither module uses: the list is no wider than the code.
+    const site = siteModuleTables();
+    expect(site.filter((t) => !listed.includes(t))).toEqual([]);
+    expect([...new Set([...touched, ...site])].sort()).toEqual([...listed].sort());
   });
 });

@@ -11,9 +11,10 @@ identity.
 It is off by default. A deployment that doesn't turn it on is unchanged: same
 routes, same tools, same template output.
 
-Today the sync copy does no work of its own. This page covers the mode, the
-deployment and the checks, so the identity has somewhere to live before
-anything uses it.
+Today the sync copy does no work of its own: nothing yet calls the grant and
+site entry points it exists to run. This page covers the mode, the deployment
+and the checks, so its identities, tables and key are in place before anything
+uses them.
 
 ## What runs in sync mode
 
@@ -63,13 +64,47 @@ parameter, `false` by default. With it set to `true` they also deploy
 - **No ingress.** The app has no address, public or internal. The probes in
   `infra/probes.json` reach `/health` on the container port directly.
 - **One replica**, always running.
-- **No secrets.** No client secret, no application keys, no storage account,
-  no Key Vault reference.
-- **Two identities:** the image-pull identity the answering app already uses,
-  which holds only `AcrPull` on the registry, and a new user-assigned identity,
-  `<appName>-sync`, that belongs to this app alone.
+- **One secret, the index grant key** (`MCP_INDEX_GRANT_KEY`, [index
+  grants](index-grants.md)). The templates take it as `mcpIndexGrantKey`,
+  which `syncCopy` requires, write it to the deployment's Key Vault as
+  `mcp-index-grant-key`, and give the app a Key Vault reference to it. The
+  deployment fails if it isn't 64 hex characters or decodes to either session
+  store key; keys are compared as the code reads them, trimmed and in either
+  case (`infra/key-checks.bicep`, held to its cases by
+  `infra/snapshots/key-checks.*`). The app also refuses to start without a
+  usable grant key, so a bad one stops the new revision before it is ready.
+  No client secret, no session store key, no other Key Vault reference.
+- **Three identities:** the image-pull identity the answering app already
+  uses, which holds only `AcrPull` on the registry, and two user-assigned
+  identities that belong to this app alone:
+  - `<appName>-sync`, the Graph identity a site grant is later given to. The
+    template grants it nothing, in Graph or in Azure.
+  - `<appName>-sync-storage`, for Table Storage and the grant key. It holds
+    roles on single tables and on the one secret, never on the storage
+    account or the vault, and nothing in Graph.
+- **Its own tables, and only those.** The template creates the tables below
+  and gives the storage identity one role on each, scoped to that table.
 
-The template grants the sync identity nothing. Any permission it later gets is
+  | Role | Tables |
+  |---|---|
+  | Storage Table Data Reader | `IndexChosenSites`, `serviceSettings`, `GlobalDenyList`, `UserDenyList`, `UserMailConfig`, `UserServiceOverrides` |
+  | Storage Table Data Contributor | `IndexGrants`, `IndexGrantStops`, `IndexPolicyRevision`, `IndexSiteTripwire`, `IndexChangeCursors`, `IndexGrantLeases`, `IndexGrantUsage`, `auditLog` |
+
+  Nothing on `mcpSessions`, `mcpMsalCache`, `mcpInstallNonces` or any other
+  table. The three per-person tables are there because a grant reads its
+  owner's mail, so the owner's own deny list, mail indexing switch and service
+  overrides apply to it. The grant tables need write because the sync copy
+  seals a rotated refresh token, records a sync and ends grants, and the
+  policy revision because the sync copy is what seeds it. The list is
+  `infra/sync-tables.json`.
+
+  A role on one table can't create a table or reach another. So in sync mode
+  `src/services/storageClient.ts` refuses any table not on the list
+  (`src/services/syncTables.ts`) before a request is built, refuses the
+  account-wide table client, and never sends `createTable`: the template has
+  created the tables.
+
+The template grants the Graph identity nothing. Any permission it later gets is
 granted by an administrator, outside the templates. To find its principal:
 
 ```bash
@@ -78,7 +113,14 @@ az identity show --resource-group <rg> --name <appName>-sync --query principalId
 
 The deploy workflow updates images and never applies Bicep, so an existing
 install turns the copy on by applying its template once with
-`syncCopy=true`. To roll the sync copy forward with each deploy after that,
+`syncCopy=true` and `mcpIndexGrantKey` set to a new key (`openssl rand -hex
+32`, not either session store key). Keep the key with the deployment's other
+secrets and pass the same value on every later apply: a different value is
+written as a new secret version, the sync copy follows it, and every stored
+grant and change feed cursor stops decrypting. The template doesn't yet set
+the grant registration's settings (`MCP_INDEX_GRANT_CLIENT_ID`,
+`MCP_INDEX_GRANT_CLIENT_SECRET`, `MCP_INDEX_MAIL_WINDOW_DAYS`, `AZURE_TENANT_ID`)
+on the sync copy, so until it does a grant can't be opened there. To roll the sync copy forward with each deploy after that,
 set the repository variable `SYNC_COPY_APP_NAME` to its app name. The deploy
 then moves it to the same image once the answering app has passed its smoke,
 and waits until its new revision reports healthy. With the variable unset,
@@ -98,8 +140,11 @@ It costs one always-on replica at 0.5 vCPU and 1 GiB.
 | The identity sets are exact, not just allowed: the answering app carries both of its user-assigned identities and the sync app carries both the image-pull identity and its own, each once. Every template deploying the module passes it `acrPullIdentity.id` as the image-pull identity. | the same check |
 | No template outside the sync module grants or declares a Microsoft Graph application permission (a Graph Bicep resource, an app role assignment, required resource access, Graph's app id), and no template runs a deployment script. In the sync module a Graph resource is allowed only if it is granted to the sync identity. | the same check |
 | The check covers everything the templates deploy. It reads every `.bicep` file under `infra/`, at any depth, and fails on a module that isn't one of them (a registry, template-spec, JSON or out-of-tree module), on a `Microsoft.Resources` nested deployment, template spec or deployment stack, on an import from outside them, and on any Bicep extension outside the sync module. A grant passed down a module chain lands in a file it checks. Resource types are matched in any case, as Bicep matches them, so `microsoft.resources/deployments` or `microsoft.app/containerapps` is held to the same rules. | the same check |
-| The sync app has no ingress and no secrets, names neither session store key (`MCP_SESSION_HMAC_KEY`, `MCP_DATA_ENCRYPTION_KEY`), sets `MCP_RUN_MODE=sync` and turns the host's landing page off. It is deployed only behind `syncCopy`, which defaults to `false`. | the same check |
-| The same holds in what the templates evaluate to, not only in how they're written. `infra/snapshots/` has `main` and `container-app` evaluated offline by `bicep snapshot` with every option at its default and with `syncCopy` on. Turning `syncCopy` on must add exactly the sync app and its own identity and leave every other resource unchanged, and the sync identity's resource id must appear in no other resource: nothing else carries it, grants to it or reads it. No snapshot may hold a Graph or `Microsoft.Resources` resource or an app role assignment. Bicep has already resolved every symbol, condition, module and `resourceId()` there, and types, keys and ids are compared without regard to case, so this half doesn't depend on reading Bicep source correctly. | the same check, on `infra/snapshots/*.snapshot.json`; CI's *Template Snapshots* job fails when a template no longer evaluates to its committed snapshot |
+| The sync app has no ingress, names neither session store key (`MCP_SESSION_HMAC_KEY`, `MCP_DATA_ENCRYPTION_KEY`), sets `MCP_RUN_MODE=sync` and turns the host's landing page off. It is deployed only behind `syncCopy`, which defaults to `false`. Its one secret is the grant key: a Key Vault reference to the module's own `mcp-index-grant-key`, read with the storage identity and bound to `MCP_INDEX_GRANT_KEY`. A second secret, a secret value or any other `secretRef` fails. | the same check |
+| The storage identity is declared only in `infra/sync-copy.bicep`, named exactly `'${appName}-sync-storage'`, and every Azure role the module assigns goes to it, never to the Graph identity. | the same check |
+| In the evaluated templates, the storage identity holds exactly one role per table in the list above, scoped to that table, the right role for each, plus Key Vault Secrets User on the grant key secret alone. A role on the account, the vault, any other table, or on `mcpSessions`, `mcpMsalCache` or `mcpInstallNonces` fails, and so does a missing one. Its id appears in no resource but the sync app and those roles, and the Graph identity holds no Azure role. `infra/sync-tables.json` must name exactly the tables the check holds. | the same check, on `infra/snapshots/` and `infra/sync-tables.json` |
+| The code, the template and the check have the same list, and the grant module touches exactly the listed tables (with the site module's), writing only the read-write ones. | `src/__tests__/syncTables.test.ts`; `src/__tests__/indexGrants.test.ts`, "the tables the sync copy uses", which runs a grant's whole life in sync mode and records every table read and written |
+| The same holds in what the templates evaluate to, not only in how they're written. `infra/snapshots/` has `main` and `container-app` evaluated offline by `bicep snapshot` with every option at its default and with `syncCopy` on. Turning `syncCopy` on must add exactly the sync app, its two identities, the grant key secret, the sync tables and the storage identity's roles, and leave every other resource unchanged, and the Graph identity's resource id must appear in no other resource: nothing else carries it, grants to it or reads it. No snapshot may hold a Graph or `Microsoft.Resources` resource or an app role assignment. Bicep has already resolved every symbol, condition, module and `resourceId()` there, and types, keys and ids are compared without regard to case, so this half doesn't depend on reading Bicep source correctly. | the same check, on `infra/snapshots/*.snapshot.json`; CI's *Template Snapshots* job fails when a template no longer evaluates to its committed snapshot |
 
 `src/__tests__/syncIdentityCheck.test.ts` runs the check against copies of the
 templates and snapshots broken in each of those ways, so a check that had

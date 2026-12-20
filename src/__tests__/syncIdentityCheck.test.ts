@@ -17,6 +17,7 @@ interface Check {
   readInfra: (dir: string) => Record<string, string>;
   readSnapshots: (dir: string) => Record<string, Snapshot>;
   distinct: (a: string, b: string) => boolean;
+  checkTableList: (list: unknown) => string[];
 }
 // A snapshot is Bicep's JSON, edited freely below.
 type Resource = Record<string, any>;
@@ -25,7 +26,7 @@ interface Snapshot {
   [key: string]: unknown;
 }
 
-const { checkTemplates, checkSnapshots, readInfra, readSnapshots, distinct } = require('../../scripts/sync-identity-check.js') as Check;
+const { checkTemplates, checkSnapshots, checkTableList, readInfra, readSnapshots, distinct } = require('../../scripts/sync-identity-check.js') as Check;
 
 const root = join(__dirname, '..', '..');
 const real = readInfra(join(root, 'infra'));
@@ -79,7 +80,7 @@ describe('sync identity check', () => {
       expect(problems).toEqual(
         expect.arrayContaining([
           expect.stringMatching(new RegExp(`^${file}: .*carries identity '\\$\\{syncIdentity\\.id\\}'`)),
-          expect.stringMatching(new RegExp(`^${file}: .*declares or references the sync identity`)),
+          expect.stringMatching(new RegExp(`^${file}: .*declares or references a sync identity`)),
         ]),
       );
     });
@@ -88,7 +89,7 @@ describe('sync identity check', () => {
       const files = withEdit(file, ANSWERING_IDENTITIES, `$1\n      '\${borrowed.id}': {}`);
       files[file] += SYNC_IDENTITY_EXISTING;
       const problems = checkTemplates(files);
-      expect(problems.some((p) => p.includes("declares or references the sync identity ('borrowed')"))).toBe(true);
+      expect(problems.some((p) => p.includes("declares or references a sync identity ('borrowed')"))).toBe(true);
       expect(problems.some((p) => p.includes("carries identity '${borrowed.id}'"))).toBe(true);
     });
 
@@ -355,7 +356,7 @@ resource nested '${type}@2022-09-01' = {
 
     it('finds the sync identity declared in a lowercase spelling', () => {
       const files = { ...real, 'main.bicep': real['main.bicep'] + SYNC_IDENTITY_DECL.replace('Microsoft.ManagedIdentity/userAssignedIdentities', 'microsoft.managedidentity/userassignedidentities') };
-      expect(checkTemplates(files)).toEqual([expect.stringMatching(/^main\.bicep: line \d+: declares or references the sync identity \('syncIdentity'\)/)]);
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/^main\.bicep: line \d+: declares or references a sync identity \('syncIdentity'\)/)]);
     });
 
     it('holds a Container App in a lowercase spelling to the answering rules', () => {
@@ -414,9 +415,48 @@ resource nested '${type}@2022-09-01' = {
       expect(checkTemplates(files)).toEqual([expect.stringMatching(/has an ingress/)]);
     });
 
-    it('fails with a secret', () => {
-      const files = withEdit(file, "activeRevisionsMode: 'Single'", "activeRevisionsMode: 'Single'\n      secrets: [\n        { name: 'azure-client-secret', value: 'x' }\n      ]");
-      expect(checkTemplates(files)).toEqual([expect.stringMatching(/carries secrets/)]);
+    it('fails with a secret beside the grant key', () => {
+      const files = withEdit(file, "      secrets: [\n", "      secrets: [\n        { name: 'azure-client-secret', value: 'x' }\n");
+      expect(checkTemplates(files)).toEqual(
+        expect.arrayContaining([expect.stringMatching(/carries 2 secrets; it may carry only mcp-index-grant-key/), expect.stringMatching(/carries a secret value/)]),
+      );
+    });
+
+    it('fails with a second secrets list', () => {
+      const files = withEdit(file, "activeRevisionsMode: 'Single'", "activeRevisionsMode: 'Single'\n      secrets: [\n        { name: 'other', value: 'x' }\n      ]");
+      expect(checkTemplates(files)).toEqual(expect.arrayContaining([expect.stringMatching(/must declare one secrets list holding only mcp-index-grant-key/)]));
+    });
+
+    it('fails when the grant key is read with the Graph identity', () => {
+      const files = withEdit(file, 'identity: syncStorageIdentity.id', 'identity: syncIdentity.id');
+      expect(checkTemplates(files)).toEqual(
+        expect.arrayContaining([expect.stringMatching(/secret is not read with syncStorageIdentity/), expect.stringMatching(/the sync app uses identity 'syncIdentity\.id'/)]),
+      );
+    });
+
+    it('fails when the grant key reference points at another secret', () => {
+      const files = withEdit(file, 'keyVaultUrl: grantKeySecret.properties.secretUriWithVersion', "keyVaultUrl: 'https://vault.example.com/secrets/mcp-session-hmac-key'");
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/does not reference grantKeySecret\.properties\.secretUriWithVersion/)]);
+    });
+
+    it('fails when the grant key secret is renamed', () => {
+      const files = withEdit(file, "  name: 'mcp-index-grant-key'\n  properties", "  name: 'mcp-session-hmac-key'\n  properties");
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/'grantKeySecret' must be named exactly 'mcp-index-grant-key'/)]);
+    });
+
+    it('fails when another setting names a secret', () => {
+      const files = withEdit(file, "{ name: 'MCP_RUN_MODE',                value: 'sync' }", "{ name: 'MCP_RUN_MODE',                value: 'sync' }\n            { name: 'OTHER', secretRef: 'other' }");
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/secretRefs are other, mcp-index-grant-key/)]);
+    });
+
+    it('fails when a role goes to the Graph identity', () => {
+      const files = withEdit(file, /(resource grantKeyReaderRole[\s\S]*?principalId: )syncStorageIdentity/, '$1syncIdentity');
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/role assignment 'grantKeyReaderRole' is not to syncStorageIdentity/)]);
+    });
+
+    it('fails when the storage identity is renamed to collide with the Graph identity', () => {
+      const files = withEdit(file, "name: '${appName}-sync-storage'", "name: '${appName}-sync'");
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/'syncStorageIdentity' is named '\$\{appName\}-sync', expected exactly '\$\{appName\}-sync-storage'/)]);
     });
 
     it('fails when given either session store key', () => {
@@ -554,7 +594,7 @@ resource nested '${type}@2022-09-01' = {
         const app = snaps[name].predictedResources.find((r) => isApp(r, 'm365-mcp-sync'))!;
         delete app.identity.userAssignedIdentities[syncIdOf(snaps[name])];
         expect(checkSnapshots(snaps)).toEqual(
-          expect.arrayContaining([expect.stringMatching(/must carry exactly one identity of its own besides its image-pull identity, carries 0/)]),
+          expect.arrayContaining([expect.stringMatching(/must carry exactly two identities of its own besides its image-pull identity, carries 1/)]),
         );
       });
 
@@ -571,7 +611,89 @@ resource nested '${type}@2022-09-01' = {
         app.properties.configuration.Ingress = { external: false, targetPort: 80 };
         app.properties.configuration.secrets = [{ name: 's', value: 'x' }];
         const problems = checkSnapshots(snaps);
-        expect(problems).toEqual(expect.arrayContaining([expect.stringMatching(/has an ingress/), expect.stringMatching(/carries secrets/)]));
+        expect(problems).toEqual(expect.arrayContaining([expect.stringMatching(/has an ingress/), expect.stringMatching(/the sync app's secret is 's'/), expect.stringMatching(/carries a secret value/)]));
+      });
+
+      it('gives the sync app a second secret', () => {
+        const snaps = copy();
+        const app = snaps[name].predictedResources.find((r) => isApp(r, 'm365-mcp-sync'))!;
+        app.properties.configuration.secrets.push({ name: 'mcp-session-hmac-key', value: 'x' });
+        expect(checkSnapshots(snaps)).toEqual(expect.arrayContaining([expect.stringMatching(/carries 2 secrets; it may carry only mcp-index-grant-key/)]));
+      });
+
+      it('binds another setting to a secret', () => {
+        const snaps = copy();
+        const app = snaps[name].predictedResources.find((r) => isApp(r, 'm365-mcp-sync'))!;
+        app.properties.template.containers[0].env.push({ name: 'OTHER', secretRef: 'mcp-index-grant-key' });
+        expect(checkSnapshots(snaps)).toEqual(expect.arrayContaining([expect.stringMatching(/binds OTHER to secret 'mcp-index-grant-key'/)]));
+      });
+
+      const storageIdOf = (snap: Snapshot): string =>
+        Object.keys(snap.predictedResources.find((r) => isApp(r, 'm365-mcp-sync'))!.identity.userAssignedIdentities).find((k) => /-sync-storage$/i.test(k))!;
+      const roleOn = (snap: Snapshot, table: string): Resource =>
+        snap.predictedResources.find((r) => /roleAssignments$/i.test(r.type) && new RegExp(`/tables/${table}/providers/`, 'i').test(r.id))!;
+      const tableId = (snap: Snapshot, table: string): string =>
+        snap.predictedResources.find((r) => /^microsoft\.storage\/storageaccounts\/tableservices\/tables$/i.test(r.type))!.id.replace(/\/tables\/[^/]+$/, `/tables/${table}`);
+      const grantTo = (snap: Snapshot, scope: string, role: string, principal: string): void => {
+        snap.predictedResources.push({
+          type: 'Microsoft.Authorization/roleAssignments',
+          id: `${scope}/providers/Microsoft.Authorization/roleAssignments/added`,
+          name: 'added',
+          properties: { principalId: `[reference('${principal}', '2023-01-31').principalId]`, roleDefinitionId: `/subscriptions/x/providers/Microsoft.Authorization/roleDefinitions/${role}` },
+        });
+      };
+
+      it('gives the storage identity a role on the account', () => {
+        const snaps = copy();
+        const account = snaps[name].predictedResources.find((r) => /^microsoft\.storage\/storageaccounts\/tableservices\/tables$/i.test(r.type))!.id.replace(/\/tableServices\/.*$/, '');
+        grantTo(snaps[name], account, '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3', storageIdOf(snaps[name]));
+        expect(checkSnapshots(snaps)).toEqual(expect.arrayContaining([expect.stringMatching(/storage identity holds a role on '.*storageaccounts\/[a-z0-9]+'; it may hold roles only on single sync tables/)]));
+      });
+
+      it.each(['mcpSessions', 'mcpMsalCache', 'mcpInstallNonces'])('gives the storage identity a role on %s', (table) => {
+        const snaps = copy();
+        grantTo(snaps[name], tableId(snaps[name], table), '76199698-9eea-4c19-bc75-cec21354c6b6', storageIdOf(snaps[name]));
+        expect(checkSnapshots(snaps)).toEqual(expect.arrayContaining([expect.stringMatching(new RegExp(`holds a role on ${table.toLowerCase()}; it must hold none on the session`))]));
+      });
+
+      it('gives the storage identity write on a table it only reads', () => {
+        const snaps = copy();
+        roleOn(snaps[name], 'GlobalDenyList').properties.roleDefinitionId = '/subscriptions/x/providers/Microsoft.Authorization/roleDefinitions/0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3';
+        expect(checkSnapshots(snaps)).toEqual(expect.arrayContaining([expect.stringMatching(/holds role 0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3 on '.*\/tables\/globaldenylist', expected 76199698/)]));
+      });
+
+      it('drops a role the copy needs', () => {
+        const snaps = copy();
+        const role = roleOn(snaps[name], 'IndexGrantStops');
+        snaps[name].predictedResources = snaps[name].predictedResources.filter((r) => r !== role);
+        expect(checkSnapshots(snaps)).toEqual([expect.stringMatching(/holds 0 roles on '.*\/tables\/indexgrantstops', expected exactly one/)]);
+      });
+
+      it('gives the storage identity a role on the whole vault', () => {
+        const snaps = copy();
+        const vault = snaps[name].predictedResources.find((r) => /vaults\/secrets$/i.test(r.type) && /mcp-index-grant-key$/.test(r.id))!.id.replace(/\/secrets\/.*$/, '');
+        grantTo(snaps[name], vault, '4633458b-17de-408a-b874-0445c86b69e6', storageIdOf(snaps[name]));
+        expect(checkSnapshots(snaps)).toEqual(expect.arrayContaining([expect.stringMatching(/storage identity holds a role on '.*\/vaults\/[^/']+'; it may hold roles only/)]));
+      });
+
+      it('gives the Graph identity an Azure role', () => {
+        const snaps = copy();
+        grantTo(snaps[name], tableId(snaps[name], 'IndexGrants'), '76199698-9eea-4c19-bc75-cec21354c6b6', syncIdOf(snaps[name]));
+        expect(checkSnapshots(snaps)).toEqual(expect.arrayContaining([expect.stringMatching(/the Graph identity holds Azure role/)]));
+      });
+
+      it('lets another resource refer to the storage identity', () => {
+        const snaps = copy();
+        const app = snaps[name].predictedResources.find((r) => isApp(r, 'm365-mcp'))!;
+        app.properties.template.containers[0].env.push({ name: 'X', value: `[reference('${storageIdOf(snaps[name])}', '2023-01-31').clientId]` });
+        expect(checkSnapshots(snaps)).toEqual(expect.arrayContaining([expect.stringMatching(/Microsoft\.App\/containerApps 'm365-mcp' refers to the storage identity/)]));
+      });
+
+      it('does not create a sync table', () => {
+        const snaps = copy();
+        const id = tableId(snaps[name], 'IndexGrantUsage');
+        snaps[name].predictedResources = snaps[name].predictedResources.filter((r) => r.id !== id);
+        expect(checkSnapshots(snaps)).toEqual([expect.stringMatching(/does not create table '.*\/tables\/indexgrantusage'/)]);
       });
 
       it('has no sync app, or the snapshot is missing', () => {
@@ -588,6 +710,23 @@ resource nested '${type}@2022-09-01' = {
         snaps[`${template}.default`] = snaps[name];
         expect(checkSnapshots(snaps).some((p) => p.includes(`${template}.default.snapshot.json: deploys a sync app`))).toBe(true);
       });
+    });
+  });
+
+  describe('the table list', () => {
+    const list = JSON.parse(readFileSync(join(root, 'infra', 'sync-tables.json'), 'utf8')) as { read: string[]; readWrite: string[] };
+
+    it('passes on infra/sync-tables.json', () => {
+      expect(checkTableList(list)).toEqual([]);
+    });
+
+    it('fails when the template list gains a table', () => {
+      expect(checkTableList({ ...list, readWrite: [...list.readWrite, 'mcpSessions'] })).toEqual([expect.stringMatching(/'readWrite' is \[.*mcpSessions\]/)]);
+    });
+
+    it('fails when a read table moves to read-write', () => {
+      const problems = checkTableList({ read: list.read.filter((t) => t !== 'serviceSettings'), readWrite: [...list.readWrite, 'serviceSettings'] });
+      expect(problems).toHaveLength(2);
     });
   });
 

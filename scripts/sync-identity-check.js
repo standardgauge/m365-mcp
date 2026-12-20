@@ -27,15 +27,21 @@
  *      script anywhere, since one could grant a permission out of sight. In the
  *      sync module a Graph resource is allowed only if its principal is the
  *      sync identity.
- *   4. The sync app itself has no ingress, no secrets, MCP_RUN_MODE=sync, the
- *      host's landing page off, no setting named for either session store key
+ *   4. The sync app itself has no ingress, MCP_RUN_MODE=sync, the host's
+ *      landing page off, no setting named for either session store key
  *      (MCP_SESSION_HMAC_KEY, MCP_DATA_ENCRYPTION_KEY: the sync copy reads mail
  *      through index grants and must never be able to decrypt a person's
- *      session), and exactly the image-pull identity and its
- *      own. Its own resolves the same way: one unconditional declaration named
- *      exactly '${appName}-sync'. The image-pull identity is a parameter, so
- *      every template deploying the module must pass it the resolved
- *      acrPullIdentity and nothing else.
+ *      session), and exactly the image-pull identity and its own two: the
+ *      Graph identity, declared once unconditionally and named exactly
+ *      '${appName}-sync', and the storage identity, named exactly
+ *      '${appName}-sync-storage'. Its one secret is the index grant key, a
+ *      Key Vault reference to the module's own 'mcp-index-grant-key' secret,
+ *      read with the storage identity and bound to MCP_INDEX_GRANT_KEY; no
+ *      other secret, no secret value, no other secretRef. Every Azure role
+ *      the module assigns goes to the storage identity, never the Graph
+ *      identity. The image-pull identity is a parameter, so every template
+ *      deploying the module must pass it the resolved acrPullIdentity and
+ *      nothing else.
  *   5. The templates that deploy it do so only behind `syncCopy`, which
  *      defaults to false.
  *   6. Every rule above holds in every template the deployment can reach, so
@@ -66,18 +72,30 @@
  *      template no longer evaluates to its snapshot). For each template, the
  *      sync-copy snapshot must be the default one plus exactly two resources,
  *      the sync app and its own identity, with every default resource
- *      unchanged. The sync identity's resource id, read from what the sync
+ *      unchanged. The Graph identity's resource id, read from what the sync
  *      app carries, appears in no other resource at all, so nothing else holds
  *      it, is granted to it or reads it. No snapshot holds a Microsoft Graph or
  *      Microsoft.Resources resource or an app role assignment. Types, keys and
  *      ids are compared without regard to case, as Azure compares them.
+ *   8. The storage identity's roles are exactly the table list below, on single
+ *      tables: Storage Table Data Reader on each table in READ_TABLES and
+ *      Storage Table Data Contributor on each in READ_WRITE_TABLES, every one
+ *      scoped to that table and not the account, plus Key Vault Secrets User
+ *      on the grant key secret alone. Nothing on any other table, and in
+ *      particular nothing on the session, MSAL cache or install nonce tables.
+ *      Its id appears in no resource but the sync app and those assignments.
+ *      The sync app's one secret is the grant key, by reference, read with the
+ *      storage identity. infra/sync-tables.json, which the template loops over,
+ *      must list exactly the same tables, and src/services/syncTables.ts,
+ *      which refuses any other table at runtime, is held to it by
+ *      src/__tests__/syncTables.test.ts.
  *
  * Both halves are functions over file contents, so
  * src/__tests__/syncIdentityCheck.test.ts can run them against deliberately
  * broken copies of the templates and snapshots as well as the real ones. The
  * check itself needs no Bicep CLI; the snapshots are committed.
  *
- *   node scripts/sync-identity-check.js   # every .bicep file under infra/, and infra/snapshots/
+ *   node scripts/sync-identity-check.js   # every .bicep file under infra/, infra/sync-tables.json and infra/snapshots/
  */
 'use strict';
 
@@ -102,13 +120,52 @@ const ANSWERING_IDENTITY_NAMES = {
   runtimeIdentity: "'${appName}-runtime'",
 };
 const SYNC_IDENTITY_NAME = "'${appName}-sync'";
+const SYNC_STORAGE_IDENTITY_SYMBOL = 'syncStorageIdentity';
+const SYNC_STORAGE_IDENTITY_NAME = "'${appName}-sync-storage'";
 
 // What the sync app carries: exactly these.
 const SYNC_IDENTITY_TYPE = 'UserAssigned';
-const SYNC_USER_IDENTITIES = ['${acrPullIdentityId}', '${syncIdentity.id}'];
+const SYNC_USER_IDENTITIES = ['${acrPullIdentityId}', '${syncIdentity.id}', '${syncStorageIdentity.id}'];
 /** Session store keys. The sync copy must never be given either (docs/index-grants.md). */
 const SESSION_KEYS = ['MCP_SESSION_HMAC_KEY', 'MCP_DATA_ENCRYPTION_KEY'];
-const SYNC_IDENTITY_REFS = ['acrPullIdentityId'];
+const SYNC_IDENTITY_REFS = ['acrPullIdentityId', 'syncStorageIdentity.id'];
+
+// The sync app's one secret: the index grant key, by Key Vault reference.
+const GRANT_KEY_SECRET = 'mcp-index-grant-key';
+const GRANT_KEY_ENV = 'MCP_INDEX_GRANT_KEY';
+const GRANT_KEY_SECRET_SYMBOL = 'grantKeySecret';
+
+/**
+ * The tables the sync copy may open (point 8). Read only where it only reads;
+ * read and write where it writes. Anything not here gets no role, and the
+ * code refuses to open it in sync mode.
+ */
+const READ_TABLES = [
+  'IndexChosenSites',
+  'serviceSettings',
+  'GlobalDenyList',
+  // A grant reads its owner's mail, so the owner's own policy applies to it.
+  'UserDenyList',
+  'UserMailConfig',
+  'UserServiceOverrides',
+];
+const READ_WRITE_TABLES = [
+  'IndexGrants',
+  'IndexGrantStops',
+  'IndexPolicyRevision',
+  'IndexSiteTripwire',
+  'IndexChangeCursors',
+  'IndexGrantLeases',
+  'IndexGrantUsage',
+  'auditLog',
+];
+/** Tables that hold people's sessions and sign-in state. Named so a role on one gets its own message. */
+const SESSION_TABLES = ['mcpSessions', 'mcpMsalCache', 'mcpInstallNonces'];
+
+// Built-in role ids.
+const TABLE_READER_ROLE = '76199698-9eea-4c19-bc75-cec21354c6b6';
+const TABLE_CONTRIBUTOR_ROLE = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3';
+const KEY_VAULT_SECRETS_USER_ROLE = '4633458b-17de-408a-b874-0445c86b69e6';
 // The module parameter that names the sync app's image-pull identity, and the
 // only value a deploying template may pass it.
 const SYNC_PULL_PARAM = 'acrPullIdentityId';
@@ -452,6 +509,50 @@ function closedGraph(file, src, code, found, names) {
 }
 
 /**
+ * Point 4, the sync app's secrets: exactly one, the grant key, as a Key Vault
+ * reference to the module's own 'mcp-index-grant-key' secret read with the
+ * storage identity, and bound to MCP_INDEX_GRANT_KEY and nothing else.
+ */
+function grantKeyOnly(app, found) {
+  const problems = [];
+  const at = app.code.search(/\n\s*secrets\s*:\s*\[/i);
+  const secretCount = (app.code.match(/\bsecrets\s*:/gi) || []).length;
+  if (at === -1 || secretCount !== 1) {
+    problems.push(`the sync app must declare one secrets list holding only ${GRANT_KEY_SECRET}`);
+  } else {
+    const open = app.code.indexOf('[', at);
+    let depth = 0;
+    let end = open;
+    for (; end < app.code.length; end += 1) {
+      if (app.code[end] === '[') depth += 1;
+      else if (app.code[end] === ']' && --depth === 0) break;
+    }
+    const entries = (app.code.slice(open + 1, end).match(/\{/g) || []).length;
+    if (entries !== 1) problems.push(`the sync app carries ${entries} secrets; it may carry only ${GRANT_KEY_SECRET}`);
+    const body = app.src.slice(open + 1, end);
+    const entry = (re) => (body.match(re) || [])[1];
+    if (/\bvalue\s*:/i.test(app.code.slice(open, end))) problems.push('the sync app carries a secret value; its one secret is a Key Vault reference');
+    if (entry(/\bname\s*:\s*'([^']*)'/) !== GRANT_KEY_SECRET) problems.push(`the sync app's secret is not named '${GRANT_KEY_SECRET}'`);
+    if ((entry(/\bkeyVaultUrl\s*:\s*([^\n]+)/) || '').trim() !== `${GRANT_KEY_SECRET_SYMBOL}.properties.secretUriWithVersion`) {
+      problems.push(`the sync app's secret does not reference ${GRANT_KEY_SECRET_SYMBOL}.properties.secretUriWithVersion`);
+    }
+    if ((entry(/\bidentity\s*:\s*([^\n]+)/) || '').trim() !== `${SYNC_STORAGE_IDENTITY_SYMBOL}.id`) {
+      problems.push(`the sync app's secret is not read with ${SYNC_STORAGE_IDENTITY_SYMBOL}`);
+    }
+  }
+  const refs = [...app.src.matchAll(/\bsecretRef\s*:\s*'([^']*)'/gi)].map((m) => m[1]);
+  if (refs.length !== 1 || refs[0] !== GRANT_KEY_SECRET) problems.push(`the sync app's secretRefs are ${refs.join(', ') || 'none'}; it may use only '${GRANT_KEY_SECRET}'`);
+  if (!new RegExp(`name:\\s*'${GRANT_KEY_ENV}',\\s*secretRef:\\s*'${GRANT_KEY_SECRET}'`).test(app.src)) problems.push(`the sync app does not bind ${GRANT_KEY_ENV} to '${GRANT_KEY_SECRET}'`);
+  const secrets = found.filter((d) => d.symbol === GRANT_KEY_SECRET_SYMBOL);
+  if (secrets.length !== 1 || !isType(secrets[0], 'Microsoft.KeyVault/vaults/secrets') || secrets[0].existing || secrets[0].condition !== null || secrets[0].loop) {
+    problems.push(`'${GRANT_KEY_SECRET_SYMBOL}' must be one unconditional Microsoft.KeyVault/vaults/secrets declared in this file`);
+  } else if (declProps(secrets[0]).get('name') !== `'${GRANT_KEY_SECRET}'`) {
+    problems.push(`'${GRANT_KEY_SECRET_SYMBOL}' must be named exactly '${GRANT_KEY_SECRET}'`);
+  }
+  return problems;
+}
+
+/**
  * Check a set of templates. `files` maps a path under infra/ (forward
  * slashes, e.g. `main.bicep` or `modules/x.bicep`) to its source. Returns a list of violations, each `<file>: <message>`; empty means
  * the check passes.
@@ -463,7 +564,7 @@ function checkTemplates(files) {
 
   // The names are what keeps the identities apart, so prove it on the
   // constants too: an edit that made two of them collide fails here.
-  const allNames = [...Object.values(ANSWERING_IDENTITY_NAMES), SYNC_IDENTITY_NAME];
+  const allNames = [...Object.values(ANSWERING_IDENTITY_NAMES), SYNC_IDENTITY_NAME, SYNC_STORAGE_IDENTITY_NAME];
   for (let a = 0; a < allNames.length; a += 1) {
     for (let b = a + 1; b < allNames.length; b += 1) {
       if (!distinct(allNames[a], allNames[b])) fail('sync-identity-check.js', `identity names ${allNames[a]} and ${allNames[b]} can resolve to the same identity`);
@@ -507,16 +608,24 @@ function checkTemplates(files) {
 
     if (isSync) {
       // 1 and 4, on the module itself.
-      const own = identities.filter((d) => d.symbol === SYNC_IDENTITY_SYMBOL && !d.existing);
-      if (own.length !== 1) fail(file, `must declare exactly one identity '${SYNC_IDENTITY_SYMBOL}'`);
-      if (identities.length !== own.length) fail(file, 'declares or references an identity other than its own');
+      for (const symbol of [SYNC_IDENTITY_SYMBOL, SYNC_STORAGE_IDENTITY_SYMBOL]) {
+        if (identities.filter((d) => d.symbol === symbol && !d.existing).length !== 1) fail(file, `must declare exactly one identity '${symbol}'`);
+      }
+      if (identities.some((d) => d.symbol !== SYNC_IDENTITY_SYMBOL && d.symbol !== SYNC_STORAGE_IDENTITY_SYMBOL)) fail(file, 'declares or references an identity other than its own two');
+      // Azure roles go to the storage identity. The Graph identity holds none.
+      for (const d of found.filter((x) => isType(x, 'Microsoft.Authorization/roleAssignments'))) {
+        const principal = d.code.match(/\bprincipalId\s*:\s*([^\n]+)/i);
+        if (!principal || principal[1].trim() !== `${SYNC_STORAGE_IDENTITY_SYMBOL}.properties.principalId`) {
+          fail(file, `line ${d.line}: role assignment '${d.symbol}' is not to ${SYNC_STORAGE_IDENTITY_SYMBOL}; only the storage identity holds an Azure role`);
+        }
+      }
       if (apps.length !== 1) {
         fail(file, `must declare exactly one Container App, found ${apps.length}`);
         continue;
       }
       const app = apps[0];
       if (/\bingress\s*:/i.test(app.code)) fail(file, 'the sync app has an ingress; it must have no address');
-      if (/\bsecrets\s*:|\bsecretRef\s*:|\bkeyVaultUrl\s*:/i.test(app.code)) fail(file, 'the sync app carries secrets; it needs none');
+      for (const p of grantKeyOnly(app, found)) fail(file, p);
       if (!/name:\s*'MCP_RUN_MODE',\s*value:\s*'sync'/.test(app.src)) fail(file, "the sync app does not set MCP_RUN_MODE to 'sync'");
       if (!/name:\s*'AzureWebJobsDisableHomepage',\s*value:\s*'true'/.test(app.src)) fail(file, "the sync app does not turn off the host's landing page");
       for (const key of SESSION_KEYS) {
@@ -533,13 +642,14 @@ function checkTemplates(files) {
         if (!SYNC_IDENTITY_REFS.includes(ref)) fail(file, `the sync app uses identity '${ref}'`);
       }
       for (const p of resolveIdentity(found, SYNC_IDENTITY_SYMBOL, SYNC_IDENTITY_NAME)) fail(file, p);
+      for (const p of resolveIdentity(found, SYNC_STORAGE_IDENTITY_SYMBOL, SYNC_STORAGE_IDENTITY_NAME)) fail(file, p);
       continue;
     }
 
     // 1. Nobody else declares, references or reads back the sync identity.
     for (const d of identities) {
-      if (/name:\s*'[^'\n]*-sync'/.test(d.src) || d.symbol === SYNC_IDENTITY_SYMBOL) {
-        fail(file, `line ${d.line}: declares or references the sync identity ('${d.symbol}'); it belongs to ${SYNC_MODULE} alone`);
+      if (/name:\s*'[^'\n]*-sync(-storage)?'/.test(d.src) || d.symbol === SYNC_IDENTITY_SYMBOL || d.symbol === SYNC_STORAGE_IDENTITY_SYMBOL) {
+        fail(file, `line ${d.line}: declares or references a sync identity ('${d.symbol}'); it belongs to ${SYNC_MODULE} alone`);
       }
     }
     const syncModules = found.filter((d) => d.kind === 'module' && resolveLocal(file, d.path) === SYNC_MODULE);
@@ -584,8 +694,8 @@ function checkTemplates(files) {
           fail(file, `line ${app.line}: Container App '${app.symbol}' uses identity '${ref}'`);
         }
       }
-      if (/\bsyncIdentity\b/.test(app.code)) {
-        fail(file, `line ${app.line}: Container App '${app.symbol}' refers to the sync identity`);
+      if (/\bsync(Storage)?Identity\b/.test(app.code)) {
+        fail(file, `line ${app.line}: Container App '${app.symbol}' refers to a sync identity`);
       }
     }
   }
@@ -649,6 +759,9 @@ function readInfra(dir) {
 const SNAPSHOT_TEMPLATES = ['main', 'container-app'];
 const CONTAINER_APP_TYPE = 'microsoft.app/containerapps';
 const IDENTITY_TYPE = 'microsoft.managedidentity/userassignedidentities';
+const TABLE_TYPE = 'microsoft.storage/storageaccounts/tableservices/tables';
+const ROLE_ASSIGNMENT_TYPE = 'microsoft.authorization/roleassignments';
+const VAULT_SECRET_TYPE = 'microsoft.keyvault/vaults/secrets';
 const FORBIDDEN_SNAPSHOT_TYPES = [
   [/^microsoft\.graph\//i, 'a Microsoft Graph resource'],
   [/approleassign/i, 'an app role assignment'],
@@ -727,8 +840,9 @@ function checkSnapshots(snapshots) {
       continue;
     }
 
-    // The sync app, and the identity that is its own: everything it carries
-    // except what it pulls images with.
+    // The sync app, and the two identities that are its own: everything it
+    // carries except what it pulls images with. The storage identity is the
+    // one its Key Vault reference reads with; the Graph identity is the other.
     const syncApps = syncRes.filter((r) => lower(prop(r, 'type')) === CONTAINER_APP_TYPE && isSyncApp(r));
     if (syncApps.length !== 1) {
       fail(sync, `must deploy exactly one Container App with MCP_RUN_MODE=sync, found ${syncApps.length}`);
@@ -743,14 +857,38 @@ function checkSnapshots(snapshots) {
     if (lower(prop(identity, 'type')) !== 'userassigned') {
       fail(sync, `the sync app's identity type is '${prop(identity, 'type')}', expected 'UserAssigned'`);
     }
-    if (own.length !== 1) {
-      fail(sync, `the sync app must carry exactly one identity of its own besides its image-pull identity, carries ${own.length}`);
+    if (own.length !== 2) {
+      fail(sync, `the sync app must carry exactly two identities of its own besides its image-pull identity, carries ${own.length}`);
       continue;
     }
-    const syncId = own[0];
     if (prop(config, 'ingress')) fail(sync, 'the sync app has an ingress; it must have no address');
+
+    // Its one secret: the grant key, by reference, read with one of its own.
     const secrets = prop(config, 'secrets');
-    if (Array.isArray(secrets) ? secrets.length : secrets) fail(sync, 'the sync app carries secrets; it needs none');
+    const secretList = Array.isArray(secrets) ? secrets : secrets ? [secrets] : [];
+    if (secretList.length !== 1) {
+      fail(sync, `the sync app carries ${secretList.length} secrets; it may carry only ${GRANT_KEY_SECRET}`);
+      continue;
+    }
+    const secret = secretList[0];
+    const storageId = lower(prop(secret, 'identity'));
+    if (prop(secret, 'name') !== GRANT_KEY_SECRET) fail(sync, `the sync app's secret is '${prop(secret, 'name')}', expected '${GRANT_KEY_SECRET}'`);
+    if (prop(secret, 'value') !== undefined) fail(sync, 'the sync app carries a secret value; its one secret is a Key Vault reference');
+    if (!own.includes(storageId)) {
+      fail(sync, `the sync app's secret is read with '${prop(secret, 'identity')}', not an identity of its own`);
+      continue;
+    }
+    const graphId = own.find((id) => id !== storageId);
+    if (!graphId.endsWith('-sync')) fail(sync, `the sync app's Graph identity is '${graphId}', expected one named <appName>-sync`);
+    if (!storageId.endsWith('-sync-storage')) fail(sync, `the sync app's storage identity is '${storageId}', expected one named <appName>-sync-storage`);
+    const grantKeySecrets = syncRes.filter((r) => lower(prop(r, 'type')) === VAULT_SECRET_TYPE && lower(prop(r, 'id')).endsWith(`/secrets/${GRANT_KEY_SECRET}`));
+    if (grantKeySecrets.length !== 1) {
+      fail(sync, `must deploy exactly one Key Vault secret '${GRANT_KEY_SECRET}', found ${grantKeySecrets.length}`);
+      continue;
+    }
+    const grantKeyId = lower(prop(grantKeySecrets[0], 'id'));
+    if (!lower(prop(secret, 'keyVaultUrl')).includes(`'${grantKeyId}'`)) fail(sync, `the sync app's secret does not reference '${prop(grantKeySecrets[0], 'id')}'`);
+
     const homepage = (prop(prop(prop(app, 'properties'), 'template'), 'containers') || []).some((c) =>
       (prop(c, 'env') || []).some((e) => prop(e, 'name') === 'AzureWebJobsDisableHomepage' && prop(e, 'value') === 'true'),
     );
@@ -759,36 +897,112 @@ function checkSnapshots(snapshots) {
       for (const e of prop(c, 'env') || []) {
         const name = String(prop(e, 'name') ?? '');
         if (SESSION_KEYS.some((k) => k.toLowerCase() === name.toLowerCase())) fail(sync, `the sync app names ${name}; it must hold no session store key`);
+        const ref = prop(e, 'secretRef');
+        if (ref !== undefined && !(ref === GRANT_KEY_SECRET && name === GRANT_KEY_ENV)) fail(sync, `the sync app binds ${name} to secret '${ref}'; only ${GRANT_KEY_ENV} may name a secret`);
       }
     }
 
-    // Turning syncCopy on adds the sync app and its identity, and changes
-    // nothing else: every default resource is there, unchanged.
+    // The storage identity's roles: exactly one per listed table, scoped to
+    // the table, and one on the grant key secret. A role names its principal
+    // by a reference to the identity's resource id.
     const key = (r) => `${lower(prop(r, 'type'))} ${lower(prop(r, 'id'))}`;
     const before = new Map(baseRes.map((r) => [key(r), canonical(r)]));
     const after = new Map(syncRes.map((r) => [key(r), r]));
+    const roleOf = (r) => lower(prop(prop(r, 'properties'), 'roleDefinitionId')).split('/').pop();
+    const scopeOf = (r) => lower(prop(r, 'id')).split('/providers/microsoft.authorization/roleassignments/')[0];
+    const principalOf = (r) => lower(prop(prop(r, 'properties'), 'principalId'));
+    const tablePrefix = (() => {
+      const t = syncRes.find((r) => lower(prop(r, 'type')) === TABLE_TYPE);
+      return t ? lower(prop(t, 'id')).replace(/\/tables\/[^/]+$/, '/tables/') : null;
+    })();
+    if (!tablePrefix) {
+      fail(sync, 'deploys no table; the sync tables are created by the template');
+      continue;
+    }
+    const wanted = new Map([
+      ...READ_TABLES.map((t) => [`${tablePrefix}${t.toLowerCase()}`, TABLE_READER_ROLE]),
+      ...READ_WRITE_TABLES.map((t) => [`${tablePrefix}${t.toLowerCase()}`, TABLE_CONTRIBUTOR_ROLE]),
+      [grantKeyId, KEY_VAULT_SECRETS_USER_ROLE],
+    ]);
+    const storageRoles = syncRes.filter((r) => lower(prop(r, 'type')) === ROLE_ASSIGNMENT_TYPE && principalOf(r).includes(`'${storageId}'`));
+    for (const r of syncRes) {
+      if (lower(prop(r, 'type')) === ROLE_ASSIGNMENT_TYPE && principalOf(r).includes(`'${graphId}'`)) {
+        fail(sync, `the Graph identity holds Azure role ${roleOf(r)} on '${scopeOf(r)}'; only the storage identity holds a role`);
+      }
+    }
+    const seen = new Map();
+    for (const r of storageRoles) {
+      const scope = scopeOf(r);
+      const table = scope.startsWith(tablePrefix) ? scope.slice(tablePrefix.length) : null;
+      if (table !== null && SESSION_TABLES.some((t) => t.toLowerCase() === table)) {
+        fail(sync, `the storage identity holds a role on ${table}; it must hold none on the session, MSAL cache or install nonce tables`);
+      } else if (!wanted.has(scope)) {
+        fail(sync, `the storage identity holds a role on '${scope}'; it may hold roles only on single sync tables and the grant key secret`);
+      } else if (wanted.get(scope) !== roleOf(r)) {
+        fail(sync, `the storage identity holds role ${roleOf(r)} on '${scope}', expected ${wanted.get(scope)}`);
+      }
+      seen.set(scope, (seen.get(scope) || 0) + 1);
+    }
+    for (const scope of wanted.keys()) {
+      const n = seen.get(scope) || 0;
+      if (n !== 1) fail(sync, `the storage identity holds ${n} roles on '${scope}', expected exactly one`);
+      if (scope.startsWith(tablePrefix) && !after.has(`${TABLE_TYPE} ${scope}`)) fail(sync, `does not create table '${scope}'`);
+    }
+
+    // Turning syncCopy on adds the sync app, its two identities, the grant key
+    // secret, the sync tables and the storage identity's roles, and changes
+    // nothing else: every default resource is there, unchanged.
     for (const [k, value] of before) {
       if (!after.has(k)) fail(sync, `drops '${k}', which the default deploys`);
       else if (canonical(after.get(k)) !== value) fail(sync, `changes '${k}' from what the default deploys`);
     }
-    const expected = new Set([key(app), `${IDENTITY_TYPE} ${syncId}`]);
+    const expected = new Set([key(app), `${IDENTITY_TYPE} ${graphId}`, `${IDENTITY_TYPE} ${storageId}`, key(grantKeySecrets[0]), ...storageRoles.map(key)]);
+    const syncTableIds = new Set([...READ_TABLES, ...READ_WRITE_TABLES].map((t) => `${TABLE_TYPE} ${tablePrefix}${t.toLowerCase()}`));
     for (const k of after.keys()) {
-      if (!before.has(k) && !expected.has(k)) fail(sync, `adds '${k}'; the sync copy may add only its app and its own identity`);
+      if (before.has(k) || expected.has(k) || syncTableIds.has(k)) continue;
+      fail(sync, `adds '${k}'; the sync copy may add only its app, its own identities, the grant key secret, the sync tables and the storage identity's roles on them`);
     }
     for (const k of expected) {
       if (!after.has(k)) fail(sync, `does not deploy '${k}'`);
       else if (before.has(k)) fail(sync, `'${k}' is deployed with syncCopy off too`);
     }
 
-    // The sync identity's id appears in no other resource: nothing else
-    // carries it, is granted to it or reads it.
+    // The Graph identity's id appears in no other resource: nothing else
+    // carries it, is granted to it or reads it. The storage identity's appears
+    // only in the app and its own roles.
+    // An id followed by anything but a name character, so the storage
+    // identity's id ('...-sync-storage') doesn't count as the Graph
+    // identity's ('...-sync'), while a child resource ('...-sync/...') does.
+    const mentions = (text, id) => new RegExp(`${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(text);
     for (const r of syncRes) {
-      if (r === app || expected.has(key(r))) continue;
-      if (canonical(r).toLowerCase().includes(syncId)) {
-        fail(sync, `${prop(r, 'type')} '${prop(r, 'name')}' refers to the sync identity '${syncId}'`);
-      }
+      const id = lower(prop(r, 'id'));
+      if (r === app || id === graphId || id === storageId) continue;
+      const text = canonical(r).toLowerCase();
+      if (mentions(text, graphId)) fail(sync, `${prop(r, 'type')} '${prop(r, 'name')}' refers to the sync identity '${graphId}'`);
+      if (!storageRoles.includes(r) && mentions(text, storageId)) fail(sync, `${prop(r, 'type')} '${prop(r, 'name')}' refers to the storage identity '${storageId}'`);
     }
   }
+  return problems;
+}
+
+/**
+ * Point 8 on infra/sync-tables.json, the list the sync module loops over: it
+ * must name exactly READ_TABLES and READ_WRITE_TABLES, each once.
+ */
+function checkTableList(list) {
+  const problems = [];
+  const fail = (msg) => problems.push(`sync-tables.json: ${msg}`);
+  for (const [field, want] of [['read', READ_TABLES], ['readWrite', READ_WRITE_TABLES]]) {
+    const got = prop(list, field);
+    if (!Array.isArray(got)) {
+      fail(`has no '${field}' list`);
+      continue;
+    }
+    const a = [...got].sort().join(',');
+    const b = [...want].sort().join(',');
+    if (a !== b) fail(`'${field}' is [${got.join(', ')}], expected [${want.join(', ')}] as scripts/sync-identity-check.js holds it`);
+  }
+  if (list && typeof list === 'object' && Object.keys(list).some((k) => k !== 'read' && k !== 'readWrite')) fail("may hold only 'read' and 'readWrite'");
   return problems;
 }
 
@@ -804,13 +1018,17 @@ function readSnapshots(dir) {
 
 if (require.main === module) {
   const dir = path.join(__dirname, '..', 'infra');
-  const problems = [...checkTemplates(readInfra(dir)), ...checkSnapshots(readSnapshots(path.join(dir, 'snapshots')))];
+  const problems = [
+    ...checkTemplates(readInfra(dir)),
+    ...checkTableList(JSON.parse(fs.readFileSync(path.join(dir, 'sync-tables.json'), 'utf8'))),
+    ...checkSnapshots(readSnapshots(path.join(dir, 'snapshots'))),
+  ];
   if (problems.length) {
     for (const p of problems) console.error(`::error::infra/${p}`);
     console.error(`sync identity check: ${problems.length} problem(s)`);
     process.exit(1);
   }
-  console.log('sync identity check: the answering app carries no sync identity and no Graph application permission');
+  console.log('sync identity check: the answering app carries no sync identity and no Graph application permission; the storage identity holds roles on the listed tables alone');
 }
 
-module.exports = { checkTemplates, checkSnapshots, readInfra, readSnapshots, lex, distinct };
+module.exports = { checkTemplates, checkSnapshots, checkTableList, readInfra, readSnapshots, lex, distinct, READ_TABLES, READ_WRITE_TABLES, SESSION_TABLES };
