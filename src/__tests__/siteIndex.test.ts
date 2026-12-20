@@ -407,6 +407,31 @@ describe('the tripwire', () => {
     expect(await refusal(cycle.openSite(CHOSEN))).toBe('cycle-ended');
   });
 
+  it('turning chosen sites off stops a cycle already running, before its next Graph call', async () => {
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    const site = await cycle.openSite(CHOSEN);
+    delete process.env[SITE_INDEX_ENV];
+    const before = graphCalls().length;
+    expect(await refusal(cycle.openSite(CHOSEN))).toBe('disabled');
+    expect(await refusal(site.readChanges({ driveId: DRIVE }))).toBe('disabled');
+    expect(await refusal(site.batchRead({ driveId: DRIVE }, ['f1']))).toBe('disabled');
+    expect(await refusal(site.batchCheck({ driveId: DRIVE }, ['f1']))).toBe('disabled');
+    expect(graphCalls().length).toBe(before);
+  });
+
+  it('a cycle already running stops when this stops being the sync copy, before its next Graph call', async () => {
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    const site = await cycle.openSite(CHOSEN);
+    const before = graphCalls().length;
+    process.env.MCP_DATA_ENCRYPTION_KEY = randomBytes(32).toString('hex');
+    expect(await refusal(site.readChanges({ driveId: DRIVE }))).toBe('session-key-present');
+    delete process.env.MCP_DATA_ENCRYPTION_KEY;
+    delete process.env.MCP_RUN_MODE;
+    expect(await refusal(cycle.openSite(CHOSEN))).toBe('not-sync-copy');
+    expect(await refusal(site.batchCheck({ driveId: DRIVE }, ['f1']))).toBe('not-sync-copy');
+    expect(graphCalls().length).toBe(before);
+  });
+
   it('refuses the cycle when the tripwire record can\'t be read', async () => {
     memoryTables.beforeGet = (table) => { if (table === 'IndexSiteTripwire') throw new Error('storage down'); };
     expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('record-unavailable');
