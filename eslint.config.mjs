@@ -51,6 +51,20 @@ export default [
     },
   },
 
+  // The index contract kit (src/contract), copied in unedited: the same
+  // rules as the source, type-aware against its own tsconfig, since it is
+  // not part of the server's build.
+  {
+    files: ['src/contract/**/*.ts'],
+    languageOptions: {
+      parser: tsParser,
+      parserOptions: {
+        project: './tsconfig.contract.json',
+        tsconfigRootDir,
+      },
+    },
+  },
+
   // Test files — parse without project reference (not in tsconfig.json includes)
   {
     files: ['src/__tests__/**/*.ts'],

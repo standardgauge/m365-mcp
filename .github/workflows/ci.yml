@@ -33,6 +33,11 @@ jobs:
       - name: TypeScript type check (admin UI)
         run: npx tsc -p tsconfig.admin.json
 
+      # The index contract kit is copied in unedited and isn't part of the
+      # server's build, so it is type-checked against its own tsconfig.
+      - name: TypeScript type check (index contract kit)
+        run: npx tsc -p tsconfig.contract.json
+
       - name: ESLint
         run: npx eslint . --max-warnings 0
 
