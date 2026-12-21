@@ -49,6 +49,16 @@ jest.mock('@azure/functions', () => ({
   ),
 }));
 
+// functions/index/indexConsole starts the console's retry loop when it loads.
+// With grants off its first sweep reaches for storage and logs after this file
+// has finished, and run in band (one worker, as on a two-core runner) that late
+// log fails the whole run with every test passing. The loop is not what this
+// file checks.
+jest.mock('../services/indexConsole/retryLoop.js', () => ({
+  ...jest.requireActual<object>('../services/indexConsole/retryLoop.js'),
+  startIndexConsole: () => undefined,
+}));
+
 const functionsDir = join(__dirname, '..', 'functions');
 const srcDir = join(__dirname, '..');
 
