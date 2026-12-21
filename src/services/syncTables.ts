@@ -7,7 +7,7 @@
  * mode storageClient.ts refuses every table not listed here before a request
  * is built, and never sends createTable: the template creates these tables.
  *
- *   read       the copy only reads them
+ *   read       the copy only reads them; storageClient.ts refuses a write
  *   readWrite  the copy writes them too
  *
  * The same list is infra/sync-tables.json, which the template loops over to
@@ -30,6 +30,9 @@ export const SYNC_READ_TABLES = [
   'UserDenyList',
   'UserMailConfig',
   'UserServiceOverrides',
+  // The sync loop's firm-wide switch. Read-only so the workload it stops can't
+  // delete or overwrite it (indexSync/control.ts).
+  'IndexSyncControl',
 ] as const;
 
 export const SYNC_READ_WRITE_TABLES = [
@@ -46,6 +49,9 @@ export const SYNC_READ_WRITE_TABLES = [
   'IndexGrantLeases',
   'IndexGrantUsage',
   'auditLog',
+  // The full-resync cap the sync loop counts walks from the start in
+  // (indexSync/control.ts). Never the switch, which is in the read list.
+  'IndexSyncResyncCap',
 ] as const;
 
 const SYNC_TABLES: ReadonlySet<string> = new Set<string>([...SYNC_READ_TABLES, ...SYNC_READ_WRITE_TABLES]);
@@ -61,6 +67,21 @@ export function isSyncMode(env: NodeJS.ProcessEnv = process.env): boolean {
 
 export function isSyncTable(name: string): boolean {
   return SYNC_TABLES.has(name);
+}
+
+const SYNC_READ_ONLY: ReadonlySet<string> = new Set<string>(SYNC_READ_TABLES);
+
+/** True for a table the sync copy may only read. */
+export function isSyncReadOnlyTable(name: string): boolean {
+  return SYNC_READ_ONLY.has(name);
+}
+
+/** Thrown in sync mode for a write to a table the storage identity holds only Reader on. */
+export class SyncTableReadOnly extends Error {
+  constructor(readonly table: string) {
+    super(`The sync copy may only read table '${table}' (src/services/syncTables.ts)`);
+    this.name = 'SyncTableReadOnly';
+  }
 }
 
 /** Thrown in sync mode for a table the storage identity holds no role on. */

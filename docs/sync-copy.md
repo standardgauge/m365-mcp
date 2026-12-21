@@ -11,10 +11,10 @@ identity.
 It is off by default. A deployment that doesn't turn it on is unchanged: same
 routes, same tools, same template output.
 
-Today the sync copy does no work of its own: nothing yet calls the grant and
-site entry points it exists to run. This page covers the mode, the deployment
-and the checks, so its identities, tables and key are in place before anything
-uses them.
+Its one piece of work so far is the [index sync loop](index-sync.md), off
+unless `MCP_INDEX_SYNC_LOOP_ENABLED=true`, which fills an outside index from
+opted-in mail through index grants. Nothing yet runs the site entry points.
+This page covers the mode, the deployment and the checks.
 
 ## What runs in sync mode
 
@@ -100,8 +100,8 @@ parameter, `false` by default. With it set to `true` they also deploy
 
   | Role | Tables |
   |---|---|
-  | Storage Table Data Reader | `IndexChosenSites`, `serviceSettings`, `GlobalDenyList`, `UserDenyList`, `UserMailConfig`, `UserServiceOverrides` |
-  | Storage Table Data Contributor | `IndexGrants`, `IndexGrantStops`, `IndexPolicyRevision`, `IndexSiteTripwire`, `IndexChangeCursors`, `IndexGrantLeases`, `IndexGrantUsage`, `auditLog` |
+  | Storage Table Data Reader | `IndexChosenSites`, `serviceSettings`, `GlobalDenyList`, `UserDenyList`, `UserMailConfig`, `UserServiceOverrides`, `IndexSyncControl` |
+  | Storage Table Data Contributor | `IndexGrants`, `IndexGrantStops`, `IndexPolicyRevision`, `IndexSiteTripwire`, `IndexChangeCursors`, `IndexGrantLeases`, `IndexGrantUsage`, `auditLog`, `IndexSyncResyncCap` |
 
   Nothing on `mcpSessions`, `mcpMsalCache`, `mcpInstallNonces` or any other
   table. The three per-person tables are there because a grant reads its

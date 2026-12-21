@@ -1,0 +1,491 @@
+/**
+ * One handing out of one partition, from `due` to the last write
+ * (docs/index-sync.md, "One work").
+ *
+ * The index decides what is due and this server decides what may be read. In
+ * order:
+ *
+ *  1. Only a mailbox is read. A site's work is dropped: this build has no
+ *     reader for sites.
+ *  2. The person's grant is opened with the opt-in number the index named.
+ *     Opening checks this server's own stop record and the number before the
+ *     refresh token is redeemed, and again before every operation, so a
+ *     target stopped on this server, or one whose numbers disagree, is never
+ *     read (indexGrants/grantUse.ts). Without a live grant carrying the same
+ *     number, nothing is sent. A stop the index makes on its own is heard only
+ *     as `target_stopped` on the next call, so it can cost the read already
+ *     in flight, never one after the refusal (docs/index-sync.md, "What a
+ *     stop guarantees").
+ *  3. The whole list of folders the grant walks, after policy, goes to the
+ *     index before anything else, within its time limit.
+ *  4. The check pass: every item the index asked about is checked as the
+ *     grant's owner, in groups of at most 20 in the order the index gave
+ *     them, and each group's answers go back in one call.
+ *  5. Each folder is followed from its cursor, or walked from the start when
+ *     the index gave none (counted against the full-resync cap), and each
+ *     page goes to the index as clean chunks, with the tag list. Pinned work
+ *     is no different: the index lists the cursors stored during the walk
+ *     pinned to the same version, so a pinned walk longer than one hold
+ *     carries on from them in the next work, and only a folder with none is
+ *     walked from the start.
+ *
+ * Before every step that reads or sends, the loop checks that it is still
+ * running, the firm-wide switch, the loop setting and the hold: it stops
+ * when any says so. The hold
+ * is the index's, so the loop stops a minute before it ends, and two copies
+ * never work one partition at once. A refusal that means the work is over
+ * (`epoch_changed`, `lease_lost`, `target_stopped`) ends it at once.
+ */
+
+import { ChangeFeedRefused } from '../changeFeed/config.js';
+import type { ChangePage } from '../changeFeed/changeFeed.js';
+import type { MailSourceList } from '../changeFeed/mailSources.js';
+import { GrantRefused } from '../indexGrants/config.js';
+import type { CheckOutcome, ReadOutcome } from '../indexBatch.js';
+import type { SwitchState, WalkScope, WalkVerdict } from './control.js';
+import { mailboxEntries, type SyncTagRead, type TagState } from './tags.js';
+import {
+  isTryLater,
+  retryAfterMs,
+  sourceKey,
+  workFields,
+  WRITER_LIMITS,
+  type ItemRef,
+  type ListUpdateOnWrite,
+  type Outcome,
+  type PartitionRef,
+  type SourceRef,
+  type TagListOnWrite,
+  type Work,
+  type WorkFields,
+  type WriteItem,
+  type WriterClient,
+} from './writer.js';
+
+/** The loop stops working a partition this long before its hold ends. */
+export const HOLD_MARGIN_MS = 60_000;
+/** The source list is sent this long ahead of its own deadline at the latest. */
+export const SOURCES_MARGIN_MS = 5_000;
+/** Times a part of the source list is sent again when the index can't commit it. */
+const SOURCE_PART_RETRIES = 2;
+
+/** The part of a grant the loop uses. The real one is indexGrants/grantUse.ts's GrantSession. */
+export interface MailboxSession {
+  readonly grantId: string;
+  readonly ownerId: string;
+  readonly optInNumber: number;
+  listFolders(limit: number, beforePage?: () => Promise<void>): Promise<MailSourceList>;
+  readChanges(folder: { folderId: string }, cursor?: string, pageSize?: number): Promise<ChangePage>;
+  batchRead(folder: { folderId: string }, itemIds: readonly string[]): Promise<ReadOutcome[]>;
+  batchCheck(folder: { folderId: string }, itemIds: readonly string[]): Promise<CheckOutcome[]>;
+}
+
+export interface SyncDeps {
+  writer: WriterClient;
+  /** Opens the person's grant for the opt-in number the index named. Throws GrantRefused. */
+  openGrant(ownerId: string, optInNumber: number): Promise<MailboxSession>;
+  noteSucceeded(ownerId: string, grantId: string): Promise<void>;
+  /** The index said the target is stopped at or before this record number. */
+  recordIndexStop(ownerId: string, recordNumber: number): Promise<void>;
+  policyRevision(): Promise<number>;
+  endedOwners(): Promise<string[]>;
+  readSwitch(): Promise<SwitchState>;
+  claimFullWalk(scope: WalkScope): Promise<WalkVerdict>;
+  readTags(): Promise<SyncTagRead>;
+  /** The loop setting, read on every step. */
+  enabled(): boolean;
+  now(): number;
+  /** Waits `ms`. Resolves false when the loop stopped before the wait was over. */
+  sleep(ms: number): Promise<boolean>;
+  /** True once the loop is stopping, read on every step, so a stop ends the work at its next step. */
+  stopped(): boolean;
+}
+
+export type WorkResult =
+  | { outcome: 'done'; written: number; checked: number }
+  /** The switch, the setting, the hold or the loop stopping ended it part way. Nothing more was read. */
+  | { outcome: 'halted'; why: 'switch' | 'disabled' | 'hold' | 'stopping' }
+  /** Nothing was read: no live grant with the same number, or a site. */
+  | { outcome: 'not_read'; why: string }
+  /**
+   * The index refused or couldn't take it; the work was dropped. With
+   * `backOffMs` the index was busy, couldn't answer, or named a wait: the loop
+   * backs off before it asks again, for at least that long.
+   */
+  | { outcome: 'dropped'; why: string; backOffMs?: number };
+
+class Halt extends Error {
+  constructor(readonly result: WorkResult) {
+    super(result.outcome);
+  }
+}
+
+function partitionKey(p: PartitionRef): string {
+  return p.kind === 'mailbox' ? `mailbox:${p.owner}` : `site:${p.site}`;
+}
+
+function chunked<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+/** Work one handing out. Never throws: every way it can end is a WorkResult. */
+export async function processWork(work: Work, deps: SyncDeps, tagState: TagState): Promise<WorkResult> {
+  try {
+    return await new WorkRun(work, deps, tagState).run();
+  } catch (err) {
+    if (err instanceof Halt) return err.result;
+    console.error('[indexSync] a work ended on an error:', err instanceof Error ? err.name : 'error');
+    return { outcome: 'dropped', why: 'error', backOffMs: 0 };
+  }
+}
+
+class WorkRun {
+  private readonly receivedAt: number;
+  private readonly deadline: number;
+  private readonly sourcesDeadline: number;
+  private fields!: WorkFields;
+  private session!: MailboxSession;
+  private tags: TagListOnWrite | null = null;
+  private listUpdate: ListUpdateOnWrite | null = null;
+  private tagRead: SyncTagRead = { kind: 'off' };
+  private written = 0;
+  private checked = 0;
+
+  constructor(private readonly work: Work, private readonly deps: SyncDeps, private readonly tagState: TagState) {
+    this.receivedAt = deps.now();
+    const holdEnd = Math.min(this.receivedAt + WRITER_LIMITS.holdSeconds * 1000, Date.parse(work.heldUntil));
+    this.deadline = holdEnd - HOLD_MARGIN_MS;
+    // The list has its own, shorter limit, but never outlives the hold: a heldUntil earlier than usual ends both.
+    this.sourcesDeadline = Math.min(
+      this.deadline,
+      this.receivedAt + (WRITER_LIMITS.sourceListSeconds - WRITER_LIMITS.sourcePartSeconds) * 1000 - SOURCES_MARGIN_MS,
+    );
+  }
+
+  /** Before every read and every call: the loop stopping, the switch, the setting and the hold. */
+  private async step(by: number = this.deadline): Promise<void> {
+    if (this.deps.stopped()) throw new Halt({ outcome: 'halted', why: 'stopping' });
+    if (!this.deps.enabled()) throw new Halt({ outcome: 'halted', why: 'disabled' });
+    const state = await this.deps.readSwitch();
+    // A stop that lands while the switch read is pending still ends the work before the next call.
+    if (this.deps.stopped()) throw new Halt({ outcome: 'halted', why: 'stopping' });
+    if (state !== 'running') throw new Halt({ outcome: 'halted', why: 'switch' });
+    if (this.deps.now() >= by) throw new Halt({ outcome: 'halted', why: 'hold' });
+  }
+
+  /** What a refused or failed call means for the work. Returns only for a result. */
+  private async expect<T>(outcome: Outcome<T>, call: string): Promise<T> {
+    if (outcome.ok) return outcome.result;
+    if ('unavailable' in outcome) throw new Halt({ outcome: 'dropped', why: `${call}:unavailable`, backOffMs: 0 });
+    const code = outcome.refusal.code;
+    const result: WorkResult = { outcome: 'dropped', why: `${call}:${code}` };
+    // Busy, or a wait named on any refusal: the next ask waits, rather than following at once.
+    const wait = retryAfterMs(outcome);
+    if (wait !== null || isTryLater(outcome)) result.backOffMs = wait ?? 0;
+    if (code === 'target_stopped') {
+      // A stop holds on both sides: end the matching grant here, covering this opt-in.
+      try {
+        await this.deps.recordIndexStop(this.session.ownerId, this.work.optInRecord + 1);
+      } catch (err) {
+        console.error('[indexSync] could not record the stop the index reported:', err instanceof Error ? err.name : 'error');
+      }
+    }
+    throw new Halt(result);
+  }
+
+  async run(): Promise<WorkResult> {
+    const { work, deps } = this;
+    if (work.partition.kind !== 'mailbox') return { outcome: 'not_read', why: 'site' };
+    const owner = work.partition.owner;
+
+    await this.step();
+    try {
+      this.session = await deps.openGrant(owner, work.optInRecord);
+    } catch (err) {
+      if (err instanceof GrantRefused) return { outcome: 'not_read', why: `grant:${err.reason}` };
+      throw err;
+    }
+    // Belt and braces: the session must be this person's, under the number the index named.
+    if (this.session.ownerId !== owner || this.session.optInNumber !== work.optInRecord) return { outcome: 'not_read', why: 'grant:mismatch' };
+
+    this.fields = workFields(work, await deps.policyRevision());
+
+    await this.step();
+    // The list is read only now, after the work was handed out (never one read before it).
+    this.tagRead = await deps.readTags();
+
+    let listed = false;
+    try {
+      const folders = await this.sendSources();
+      listed = true;
+      await this.checkPass(new Set(folders));
+      await this.walk(folders);
+    } catch (err) {
+      // A large mailbox takes many works: one that ran out of hold after the index took its list still synced.
+      if (listed && err instanceof Halt && err.result.outcome === 'halted' && err.result.why === 'hold') await this.noteSuccess(owner);
+      throw err;
+    }
+    await this.noteSuccess(owner);
+    return { outcome: 'done', written: this.written, checked: this.checked };
+  }
+
+  /** A sync succeeded: the 14 days without one, after which a grant ends, count from now. */
+  private async noteSuccess(owner: string): Promise<void> {
+    try {
+      await this.deps.noteSucceeded(owner, this.session.grantId);
+    } catch (err) {
+      console.error('[indexSync] could not record a successful sync:', err instanceof Error ? err.name : 'error');
+    }
+  }
+
+  // ── 3. The source list ──
+
+  private async sendSources(): Promise<string[]> {
+    await this.step(this.sourcesDeadline);
+    let list: MailSourceList;
+    try {
+      // Every page of the list passes the same step, so a hold or stop ends it before its next read.
+      list = await this.session.listFolders(WRITER_LIMITS.sourcesPerList, () => this.step(this.sourcesDeadline));
+    } catch (err) {
+      if (err instanceof Halt) throw err;
+      if (err instanceof GrantRefused) throw new Halt({ outcome: 'dropped', why: `grant:${err.reason}` });
+      // Mail off for the person, or for everyone: the mailbox has nothing to walk.
+      if (err instanceof ChangeFeedRefused && err.reason === 'source-refused') list = { overLimit: false, folderIds: [] };
+      else throw new Halt({ outcome: 'dropped', why: err instanceof ChangeFeedRefused ? `sources:${err.reason}` : 'sources:graph' });
+    }
+    if (list.overLimit) {
+      await this.step(this.sourcesDeadline);
+      await this.expect(await this.deps.writer.sources(this.fields, 0, true, true, []), 'sources');
+      return [];
+    }
+    const parts = list.folderIds.length === 0 ? [[]] : chunked(list.folderIds, WRITER_LIMITS.sourcesPerPart);
+    for (let part = 0; part < parts.length; part++) {
+      // eslint-disable-next-line security/detect-object-injection -- part is a numeric index into a local array
+      const sources: SourceRef[] = parts[part].map((folderId) => ({ kind: 'mail_folder', folderId }));
+      for (let attempt = 0; ; attempt++) {
+        await this.step(this.sourcesDeadline);
+        const sent = await this.deps.writer.sources(this.fields, part, part === parts.length - 1, false, sources);
+        if (attempt < SOURCE_PART_RETRIES && isTryLater(sent)) {
+          // The index commits a part within its limit or answers unavailable. The same part goes again
+          // at once, or after the wait the index named when that still leaves time to finish the list.
+          // Throttled with no wait named isn't sent again in this work: the loop backs off instead.
+          const wait = retryAfterMs(sent);
+          const busy = !sent.ok && 'refusal' in sent && sent.refusal.code === 'throttled';
+          if (wait !== null ? this.deps.now() + wait < this.sourcesDeadline : !busy) {
+            // A wait the loop's stop cut short ends the work: the part isn't sent before the wait is over.
+            if (wait && !(await this.deps.sleep(wait))) throw new Halt({ outcome: 'halted', why: 'stopping' });
+            continue;
+          }
+        }
+        await this.expect(sent, 'sources');
+        break;
+      }
+    }
+    return list.folderIds;
+  }
+
+  // ── 4. The check pass ──
+
+  private async checkPass(folders: ReadonlySet<string>): Promise<void> {
+    // The whole list, in groups of at most one check result each. A group is answered
+    // before the next is read, so a hold that runs out part way leaves the earlier groups confirmed.
+    for (const group of chunked(this.work.check, WRITER_LIMITS.batchItems)) await this.checkGroup(group, folders);
+  }
+
+  private async checkGroup(asked: readonly ItemRef[], folders: ReadonlySet<string>): Promise<void> {
+    const confirmedAt = new Date(this.deps.now()).toISOString();
+    const answers = new Map<string, 'allowed' | 'removed' | 'try_again'>();
+    const key = (i: ItemRef) => `${sourceKey(i.source)}\u0000${i.itemId}`;
+    const bySource = new Map<string, ItemRef[]>();
+    for (const item of asked) {
+      const k = sourceKey(item.source);
+      bySource.set(k, [...(bySource.get(k) ?? []), item]);
+    }
+    for (const items of bySource.values()) {
+      const source = items[0].source;
+      if (source.kind !== 'mail_folder' || !folders.has(source.folderId)) {
+        // A folder no longer on the list after policy: nothing in it is allowed.
+        for (const i of items) answers.set(key(i), 'removed');
+        continue;
+      }
+      await this.step();
+      let outcomes: CheckOutcome[];
+      try {
+        outcomes = await this.session.batchCheck({ folderId: source.folderId }, items.map((i) => i.itemId));
+      } catch (err) {
+        if (err instanceof GrantRefused) throw new Halt({ outcome: 'dropped', why: `grant:${err.reason}` });
+        outcomes = [];
+      }
+      const byId = new Map(outcomes.map((o) => [o.itemId, o.outcome]));
+      for (const i of items) answers.set(key(i), byId.get(i.itemId) ?? 'try_again');
+    }
+    await this.step();
+    const sent = await this.deps.writer.checkResults(this.fields, confirmedAt, asked.map((i) => ({ ...i, outcome: answers.get(key(i)) ?? 'try_again' })));
+    const result = await this.expect(sent, 'check_results');
+    this.checked += result.confirmed + result.removed;
+  }
+
+  // ── 5. The walk ──
+
+  /** The tags a write carries, and the list update the first write carries when the list changed. */
+  private prepareTags(): boolean {
+    const read = this.tagRead;
+    if (read.kind === 'off') {
+      this.tags = null;
+      return true;
+    }
+    if (read.kind === 'unavailable') return false;
+    const pinned = this.work.pinned;
+    if (pinned) {
+      // A pinned walk carries exactly the pinned version. A mailbox's entries are none whatever
+      // the version, so the pinned version's entries are always at hand and can't be lost: there is
+      // no case for pinned_list_lost here. It is needed once a write carries entries read from the
+      // list, which only a site's would.
+      this.tags = { version: pinned, entries: mailboxEntries() };
+      this.listUpdate = null;
+      return true;
+    }
+    const last = this.tagState.lastAccepted;
+    if (last && last.digest === read.digest) {
+      this.tags = { version: last, entries: mailboxEntries() };
+      this.listUpdate = null;
+    } else {
+      this.tags = { version: null, entries: mailboxEntries() };
+      this.listUpdate = read.update(last);
+    }
+    return true;
+  }
+
+  private async walk(folders: readonly string[]): Promise<void> {
+    if (!this.prepareTags()) return;
+    // For pinned work these are the cursors stored during the walk pinned to the same version: a
+    // walk longer than one hold carries on from where the last accepted page left it.
+    const cursors = new Map(this.work.cursors.map((c) => [sourceKey(c.source), c.cursor]));
+    // Folders the index already follows first: they are cheap. Walks from the start after.
+    const ordered = [...folders].sort((a, b) => Number(!cursors.has(sourceKey({ kind: 'mail_folder', folderId: a }))) - Number(!cursors.has(sourceKey({ kind: 'mail_folder', folderId: b }))));
+    for (const folderId of ordered) {
+      await this.walkFolder(folderId, cursors.get(sourceKey({ kind: 'mail_folder', folderId })) ?? null);
+    }
+  }
+
+  private async mayWalkFromStart(folderId: string): Promise<boolean> {
+    await this.step();
+    const verdict = await this.deps.claimFullWalk({ partition: partitionKey(this.work.partition), source: sourceKey({ kind: 'mail_folder', folderId }) });
+    return verdict === 'allowed';
+  }
+
+  private async walkFolder(folderId: string, handle: string | null): Promise<void> {
+    const source: SourceRef = { kind: 'mail_folder', folderId };
+    let from = handle;
+    if (from === null && !(await this.mayWalkFromStart(folderId))) return;
+    for (;;) {
+      await this.step();
+      let page: ChangePage;
+      try {
+        page = await this.session.readChanges({ folderId }, from ?? undefined, WRITER_LIMITS.batchItems);
+      } catch (err) {
+        if (err instanceof GrantRefused) throw new Halt({ outcome: 'dropped', why: `grant:${err.reason}` });
+        if (err instanceof ChangeFeedRefused) {
+          if (err.reason === 'disabled') throw new Halt({ outcome: 'halted', why: 'disabled' });
+          const dead = err.reason === 'cursor-invalid' || err.reason === 'cursor-expired' || err.reason === 'resync-required' || err.reason === 'link-refused';
+          if (dead && from !== null && (await this.mayWalkFromStart(folderId))) {
+            from = null;
+            continue;
+          }
+        }
+        // Refused or failed for now: the cursor stays where it is and the next work tries again.
+        return;
+      }
+      const items = await this.readPage(folderId, page);
+      if (items === null) return;
+      const batches = items.length === 0 ? [[]] : chunked(items, WRITER_LIMITS.batchItems);
+      for (let i = 0; i < batches.length; i++) {
+        const last = i === batches.length - 1;
+        // A page larger than a write is sent as a chain on one cursor: only the last says whether more waits.
+        // eslint-disable-next-line security/detect-object-injection -- i is a numeric index into a local array
+        await this.sendWrite({ source, fromCursor: i === 0 ? from : page.cursor, cursor: page.cursor, more: last ? !page.complete : true, items: batches[i] });
+      }
+      from = page.cursor;
+      if (page.complete) return;
+    }
+  }
+
+  /**
+   * The page's items, read as clean chunks. Null when any changed item has no
+   * verdict yet: the page isn't sent, so the cursor never moves past an item
+   * that was neither sent nor removed.
+   */
+  private async readPage(folderId: string, page: ChangePage): Promise<WriteItem[] | null> {
+    const upserts = page.changes.filter((c) => c.change === 'upsert').map((c) => c.id);
+    const read = new Map<string, ReadOutcome>();
+    for (const ids of chunked(upserts, WRITER_LIMITS.batchItems)) {
+      await this.step();
+      let outcomes: ReadOutcome[];
+      try {
+        outcomes = await this.session.batchRead({ folderId }, ids);
+      } catch (err) {
+        if (err instanceof GrantRefused) throw new Halt({ outcome: 'dropped', why: `grant:${err.reason}` });
+        return null;
+      }
+      for (const o of outcomes) read.set(o.itemId, o);
+    }
+    const items: WriteItem[] = [];
+    const seen = new Set<string>();
+    for (const change of page.changes) {
+      if (seen.has(change.id)) continue;
+      seen.add(change.id);
+      if (change.change === 'removed') {
+        items.push({ change: 'removed', itemId: change.id });
+        continue;
+      }
+      const o = read.get(change.id);
+      if (!o || o.outcome === 'try_again') return null;
+      if (o.outcome === 'removed') {
+        items.push({ change: 'removed', itemId: change.id });
+        continue;
+      }
+      if (o.chunks.length === 0) {
+        items.push({ change: 'without_text', itemId: o.itemId, contentVersion: o.contentVersion, itemDate: o.itemDate, reason: o.tooLarge ? 'too_large' : 'no_text' });
+        continue;
+      }
+      const names: { title?: string; subject?: string; path?: string } = {};
+      if (o.names.subject !== undefined) names.subject = o.names.subject;
+      if (o.names.title !== undefined) names.title = o.names.title;
+      if (o.names.path !== undefined) names.path = o.names.path;
+      items.push({ change: 'changed', itemId: o.itemId, contentVersion: o.contentVersion, itemDate: o.itemDate, names, chunks: o.chunks.map((c) => ({ number: c.number, text: c.text })) });
+    }
+    return items;
+  }
+
+  private async sendWrite(page: { source: SourceRef; fromCursor: string | null; cursor: string; more: boolean; items: WriteItem[] }): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      await this.step();
+      const sent = await this.deps.writer.write(this.fields, { ...page, tags: this.tags, ...(this.listUpdate ? { listUpdate: this.listUpdate } : {}) });
+      if (!sent.ok && 'refusal' in sent && sent.refusal.code === 'tag_list_stale' && this.tagRead.kind === 'list' && !this.work.pinned) {
+        // The index holds another newest version: send the list again as replacing that one, before anything else.
+        // Kept for the next work too, so a stale refusal that ends this one isn't met again there.
+        this.tagState.lastAccepted = sent.refusal.newest ?? null;
+        if (attempt === 0) {
+          // A wait named on the refusal holds here too: the replacement goes after it while the hold
+          // leaves time, and otherwise the work ends and the loop backs off for it.
+          const wait = retryAfterMs(sent);
+          if (wait === null || this.deps.now() + wait < this.deadline) {
+            this.prepareTags();
+            if (wait !== null) await this.deps.sleep(wait);
+            continue;
+          }
+        }
+      }
+      const result = await this.expect(sent, 'write');
+      if (this.listUpdate && result.tagList) {
+        this.tagState.lastAccepted = result.tagList;
+        this.tags = { version: result.tagList, entries: mailboxEntries() };
+        this.listUpdate = null;
+      }
+      this.written += result.written;
+      return;
+    }
+  }
+}

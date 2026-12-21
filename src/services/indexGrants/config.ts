@@ -82,7 +82,10 @@ export function requireGrantsEnabled(env: NodeJS.ProcessEnv = process.env): void
  *  - `misconfigured`: a grant setting is missing or unsafe.
  *  - `not-found`: no grant for this person.
  *  - `stopped`: this server's stop record covers the grant.
- *  - `opt-in-mismatch`: the index named a different opt-in than the grant carries.
+ *  - `opt-in-mismatch`: the index named a newer opt-in than the grant carries.
+ *  - `renewed`: the grant carries a newer opt-in than the session or the
+ *    index's work was cut for. The person renewed since; the grant is not
+ *    ended, and the next work naming the new number reads through it.
  *  - `expired`: the lifetime the person picked has run out.
  *  - `no-recent-sync`: 14 days without a successful sync.
  *  - `refresh-refused`: Entra refused the refresh token (signed out
@@ -107,6 +110,7 @@ export type GrantRefusal =
   | 'not-found'
   | 'stopped'
   | 'opt-in-mismatch'
+  | 'renewed'
   | 'expired'
   | 'no-recent-sync'
   | 'refresh-refused'

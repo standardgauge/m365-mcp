@@ -9,6 +9,8 @@ import {
   indexGrantsEnabled,
   mailWindowDays,
 } from '../services/indexGrants/config.js';
+import { SyncLoopConfigError, syncLoopEnabled, syncLoopSettings } from '../services/indexSync/config.js';
+import { checkWriterAddress, type Resolver } from '../services/indexSync/privateAddress.js';
 
 /**
  * Container startup gate for the application keys.
@@ -85,6 +87,40 @@ export function runStartupKeyCheck(
   return 1;
 }
 
+/**
+ * The sync loop's settings, in the sync copy with the loop turned on
+ * (docs/index-sync.md). Refuses to start when a setting is missing or wrong,
+ * or when the index writer's address is public: a name is resolved, and any
+ * answer that isn't private refuses, as does a name that doesn't resolve.
+ * With the loop off, or in the answering copy, it checks nothing.
+ */
+export async function runStartupSyncLoopCheck(
+  env: NodeJS.ProcessEnv,
+  log: (line: string) => void,
+  resolve?: Resolver,
+): Promise<number> {
+  try {
+    if (resolveRunMode(env) !== 'sync' || !syncLoopEnabled(env)) return 0;
+  } catch (err) {
+    if (err instanceof RunModeError) return 0;
+    throw err;
+  }
+  try {
+    const settings = syncLoopSettings(env);
+    await checkWriterAddress(settings.writer.url, resolve);
+  } catch (err) {
+    const message = err instanceof SyncLoopConfigError ? err.message : `the index writer's address could not be confirmed private: ${err instanceof Error ? err.message : String(err)}`;
+    log(`[startup] FATAL: ${message}`);
+    log('[startup] Refusing to start. The sync loop calls the index only at a private address; see docs/index-sync.md.');
+    return 1;
+  }
+  log('[startup] sync loop: index writer address is private');
+  return 0;
+}
+
 if (require.main === module) {
-  process.exitCode = runStartupKeyCheck(process.env, (line) => console.error(line));
+  const log = (line: string): void => console.error(line);
+  const code = runStartupKeyCheck(process.env, log);
+  if (code !== 0) process.exitCode = code;
+  else void runStartupSyncLoopCheck(process.env, log).then((c) => { process.exitCode = c; });
 }

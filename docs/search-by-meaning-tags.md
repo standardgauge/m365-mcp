@@ -145,8 +145,8 @@ re-read anything. The whole-list digest covers every column, so any edit is a
 new version.
 
 `describeListUpdate` in [`tagList.ts`](../src/services/tagList.ts) builds this
-from a whole read. Sending it, and the version handshake around it, belong to
-the sync loop and aren't built yet.
+from a whole read. The [sync loop](index-sync.md#tags) sends it and keeps the
+version handshake around it.
 
 ## What it doesn't do
 

@@ -96,6 +96,7 @@ import {
 } from '../services/indexConsole/consoleService.js';
 import { setAllowedSites } from '../services/serviceSettings.js';
 import { INDEX_PROTOCOL_VERSION } from '../services/meaningBackend.js';
+import { SYNC_READ_TABLES, SYNC_READ_WRITE_TABLES } from '../services/syncTables.js';
 import type { UserSession } from '../services/tokenCache.js';
 
 const TENANT = 'tenant-a';
@@ -626,6 +627,8 @@ describe('a rebuild waiting for the index', () => {
     await optInAsPerson();
     const graphCalls = installSyncGraph();
     const optInNumber = (await describeGrant(TENANT, OWNER))!.optInNumber;
+    // The sync copy creates no table: the templates make them before it starts.
+    memoryTables.createTables([...SYNC_READ_TABLES, ...SYNC_READ_WRITE_TABLES]);
     const session = await asSyncCopy(() => openGrantForSync({ ownerId: OWNER, optInNumber }));
     const readsBefore = graphCalls.length;
 

@@ -298,17 +298,26 @@ export async function renewGrant(input: {
  * holds, as one the index reports does. `stopId` names the stop row, for a
  * caller that must find it again on a later try (a clear and stop); a row
  * already written under that id stands as written.
+ *
+ * `only` ends the grant only while the row is still that grant at that opt-in
+ * number, for a caller that judged a view it read earlier. A renewal keeps the
+ * grant id and advances the number, so without it an ending judged on the old
+ * view would delete the person's fresh grant. When the row has moved on (or is
+ * gone), nothing is written: the grant that was judged no longer exists.
  */
 export async function endGrant(
   tenantIdIn: string | undefined,
   ownerId: string,
   reason: EndReason,
-  opts: { coversThrough?: number; source?: 'server' | 'index'; now?: number; stopId?: string } = {},
+  opts: { coversThrough?: number; source?: 'server' | 'index'; now?: number; stopId?: string; only?: { grantId: string; optInNumber: number } } = {},
 ): Promise<{ ended: boolean; stopId: string }> {
   requireGrantsEnabled();
   const tenantId = grantTenant(tenantIdIn);
   const now = opts.now ?? Date.now();
   const row = await readRow(tenantId, ownerId);
+  if (opts.only && (!row || row.grantId !== opts.only.grantId || Number(row.optInNumber) !== opts.only.optInNumber)) {
+    return { ended: false, stopId: '' };
+  }
   const kind: StopKind = STOP_REASONS.has(reason) ? 'stop' : 'ended';
   const coversThrough = Math.max(row ? Number(row.optInNumber) || 0 : 0, opts.coversThrough ?? 0);
   // Nothing to end and nothing the index needs to hear: no row to write.
@@ -410,6 +419,48 @@ export async function noteGrantSyncSucceeded(tenantId: string | undefined, owner
   } catch (err) {
     if (statusOf(err) !== 412 && statusOf(err) !== 404) throw err;
   }
+}
+
+/**
+ * Sync copy only: the people whose grant has ended, as this server holds them
+ * now. A person is on the list when the stop record has a row for them and no
+ * grant is held whose opt-in number every row leaves uncovered. The index is
+ * sent the whole list on every ask (`due`), so that a partition whose grant
+ * ended isn't counted as stale while its items expire by age.
+ *
+ * Reads both tables whole. Throws GrantRefused(`record-unavailable`) when
+ * either can't be read; the caller then doesn't ask the index for work.
+ */
+export async function endedGrantOwners(tenantIdIn?: string): Promise<string[]> {
+  requireGrantsEnabled();
+  assertSyncCopy();
+  const tenantId = grantTenant(tenantIdIn);
+  const prefix = `mail:${tenantId}:`;
+  const covered = new Map<string, number>();
+  const live = new Map<string, number>();
+  try {
+    await table();
+    for await (const e of getTableClient('IndexGrantStops').listEntities<{ coversThrough?: unknown }>()) {
+      const pk = String(e.partitionKey ?? '');
+      if (!pk.startsWith(prefix) || !String(e.rowKey ?? '').startsWith('stop_')) continue;
+      const owner = pk.slice(prefix.length);
+      const raw = typeof e.coversThrough === 'string' && /^\d{1,16}$/.test(e.coversThrough) ? Number(e.coversThrough) : Number.MAX_SAFE_INTEGER;
+      covered.set(owner, Math.max(covered.get(owner) ?? 0, raw));
+    }
+    const filter = `PartitionKey eq '${tenantId.replace(/'/g, "''")}'`;
+    for await (const e of getTableClient(TABLE).listEntities<{ optInNumber?: unknown }>({ queryOptions: { filter } })) {
+      live.set(String(e.rowKey), Number(e.optInNumber) || 0);
+    }
+  } catch (err) {
+    if (err instanceof GrantRefused) throw err;
+    throw new GrantRefused('record-unavailable', `the grants could not be listed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const ended: string[] = [];
+  for (const [owner, through] of covered) {
+    const optIn = live.get(owner);
+    if (optIn === undefined || optIn <= through) ended.push(owner);
+  }
+  return ended.sort();
 }
 
 /**

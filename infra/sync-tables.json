@@ -5,7 +5,8 @@
     "GlobalDenyList",
     "UserDenyList",
     "UserMailConfig",
-    "UserServiceOverrides"
+    "UserServiceOverrides",
+    "IndexSyncControl"
   ],
   "readWrite": [
     "IndexGrants",
@@ -15,6 +16,7 @@
     "IndexChangeCursors",
     "IndexGrantLeases",
     "IndexGrantUsage",
-    "auditLog"
+    "auditLog",
+    "IndexSyncResyncCap"
   ]
 }

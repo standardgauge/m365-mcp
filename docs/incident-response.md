@@ -250,6 +250,11 @@ Entra side and the server's own hold on tokens.
 6. **Stop traffic**: `az containerapp ingress disable -n m365-mcp -g
    rg-m365-mcp`, or scale to zero. Prefer these to deleting the app or the
    resource group, which destroys the evidence below.
+7. **Stop the index sync loop**, where a deployment runs one: set the
+   firm-wide switch in `IndexSyncControl` to `stopped` ([index sync
+   loop](index-sync.md#the-firm-wide-off-switch)). It stops at its next step.
+   To end every index grant as well, disable the grant registration's
+   enterprise application, as in step 1.
 
 Steps 3 and 4 delete or orphan the session rows, and step 1 shuts admins out of
 the admin UI within the hour. If the incident is not actively in progress, take

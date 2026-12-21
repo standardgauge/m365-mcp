@@ -44,6 +44,41 @@ forward on its image alone.
 
 ### Added
 
+- The index sync loop ([docs/index-sync.md](docs/index-sync.md)), off unless
+  `MCP_INDEX_SYNC_LOOP_ENABLED=true`, and only ever in the sync-only copy. It
+  asks an outside index's writer what is due, opens the person's index grant
+  only when it carries the opt-in number the index named, sends the whole list
+  of folders it walks after policy (a folder page Graph answers malformed
+  refuses the whole list, rather than leave a folder off it, and so does a next link that is present but null, that leads anywhere but the listing being paged, or that carries no paging position that starts exactly after the folders already read), answers the index's check pass, and sends
+  each changed folder as clean chunks with its cursor and the tag list
+  version. It calls the writer with the sync copy's own managed identity at a
+  private address only: the image refuses to start when the writer's address
+  is public, and every connection refuses a public DNS answer. A folder is
+  walked from the start at most once an hour and three times in 24 hours,
+  then held until an operator releases it. When the index says it is busy or
+  can't answer, on any call, the loop backs off before its next call, never
+  sooner than a wait the index names and never longer than 15 minutes.
+  Stopping the loop ends a work at its next step, a wait inside it included. A pinned pass over a mailbox too
+  large for one hold carries on in the next work from the cursors the index
+  stored during the pass, so each folder is walked from the start once a
+  pass. At most two Graph requests per
+  mailbox are in flight across replicas, now including the lookups that open
+  a grant, the folder list, batch read and batch check, and opening a grant
+  counts as one operation against the day's cap. A folder list whose next
+  link is unusable or repeats is refused whole, and each of its pages is
+  requested only after the loop checks its hold and stop. A grant checks its
+  stop record and its row again before every Graph request it sends, not only
+  before each operation, so a stop made on this server part way through a
+  paged folder list or a batch read ends it before its next request. A
+  session opened before the person renewed is refused without ending the
+  renewed grant. A firm-wide switch in the new `IndexSyncControl` table
+  stops it at its next step. The sync copy can only read that table, so it
+  can't clear its own stop; the full-resync counts it writes are in a
+  separate `IndexSyncResyncCap` table. The templates create both with
+  `syncCopy` on. Every step of the folder list stops by the end of the
+  index's hold, and a wait the index names is only taken if it ends before
+  the hold does. Mailbox writes carry no tag entries. Shared sites aren't read. With the
+  setting off nothing changes.
 - Tags for `search_by_meaning` ([docs/search-by-meaning-tags.md](docs/search-by-meaning-tags.md)),
   off unless `SEARCH_BY_MEANING_TAGS_ENABLED=true`. A firm keeps a SharePoint
   list of deal, client and subject names, each with a number
