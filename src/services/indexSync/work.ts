@@ -19,7 +19,11 @@
  *     them, and each group's answers go back in one call.
  *  5. Each folder is followed from its cursor, or walked from the start when
  *     the index gave none (counted against the full-resync cap), and each
- *     page goes to the index as clean chunks, with the tag list.
+ *     page goes to the index as clean chunks, with the tag list. Pinned work
+ *     is no different: the index lists the cursors stored during the walk
+ *     pinned to the same version, so a pinned walk longer than one hold
+ *     carries on from them in the next work, and only a folder with none is
+ *     walked from the start.
  *
  * Before every step that reads or sends, the loop checks the firm-wide
  * switch, the loop setting and the hold: it stops when any says so. The hold
@@ -299,7 +303,9 @@ class WorkRun {
     const pinned = this.work.pinned;
     if (pinned) {
       // A pinned walk carries exactly the pinned version. A mailbox's entries are none whatever
-      // the version, so the pinned version's entries are always at hand.
+      // the version, so the pinned version's entries are always at hand and can't be lost: there is
+      // no case for pinned_list_lost here. It is needed once a write carries entries read from the
+      // list, which only a site's would.
       this.tags = { version: pinned, entries: mailboxEntries() };
       this.listUpdate = null;
       return true;
@@ -317,6 +323,8 @@ class WorkRun {
 
   private async walk(folders: readonly string[]): Promise<void> {
     if (!this.prepareTags()) return;
+    // For pinned work these are the cursors stored during the walk pinned to the same version: a
+    // walk longer than one hold carries on from where the last accepted page left it.
     const cursors = new Map(this.work.cursors.map((c) => [sourceKey(c.source), c.cursor]));
     // Folders the index already follows first: they are cheap. Walks from the start after.
     const ordered = [...folders].sort((a, b) => Number(!cursors.has(sourceKey({ kind: 'mail_folder', folderId: a }))) - Number(!cursors.has(sourceKey({ kind: 'mail_folder', folderId: b }))));

@@ -63,6 +63,16 @@ its newest for the partition, or whose hold has ended. In order, the loop:
    cursor never moves past a message that was neither sent nor removed; the
    next work tries the page again.
 
+   **A pinned walk.** On the night a tag list change needs every item tagged
+   again, the index pins a pass to one list version and hands each mailbox out
+   with no cursors, which asks for a walk from the start. A mailbox too large
+   to walk inside one hold doesn't start again in the next work: the index
+   lists the cursors stored during the walk pinned to the same version, and
+   the loop follows them like any other cursor. Only a folder with none is
+   walked from the start, so each folder is walked from the start once a pass,
+   and the cap below is asked once for it. A walk pinned to a newer version
+   starts from the beginning again.
+
 A work ends early on a refusal that means it is over: `epoch_changed` (the
 partition was cleared), `lease_lost` (the hold ended or the partition went to
 another caller), and `target_stopped`. On `target_stopped` the loop also ends
@@ -148,6 +158,12 @@ already has a cursor, which is most of them most of the time, is followed
 without asking. The grant's daily operation cap still applies on top
 (`MCP_INDEX_GRANT_DAILY_OPERATIONS`).
 
+A pinned pass asks once for each folder, because the next work carries on from
+the cursors stored during the pass. An index that handed every pinned work out
+with no cursors at all would meet the cap instead: the folder waits for the
+hour and is held on the fourth walk inside 24 hours, so it can't make the loop
+read a mailbox again and again.
+
 ## Where the index is
 
 The loop calls the index writer with the sync copy's own managed identity, at a
@@ -182,6 +198,12 @@ carries the list update. A stale refusal names the index's newest version, and
 the loop sends the update again as replacing that one. A walk pinned to a
 version carries exactly that version. A list that can't be read whole writes
 nothing that work; the check pass still runs.
+
+The protocol has a call for a pinned walk whose list this side has lost
+(`pinned_list_lost`), and the loop never makes it. A mailbox write carries no
+entries, below, so the pinned version's entries are always at hand, even after
+a restart. The call is needed once a write carries entries read from the list,
+which only a site's would.
 
 **A mailbox write carries no tag entries.** Each write is meant to carry the
 entries its partition's holder can open, for name matching. A mailbox's holder
