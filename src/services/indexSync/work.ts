@@ -15,7 +15,8 @@
  *  3. The whole list of folders the grant walks, after policy, goes to the
  *     index before anything else, within its time limit.
  *  4. The check pass: every item the index asked about is checked as the
- *     grant's owner, and the answers go back in one call.
+ *     grant's owner, in groups of at most 20 in the order the index gave
+ *     them, and each group's answers go back in one call.
  *  5. Each folder is followed from its cursor, or walked from the start when
  *     the index gave none (counted against the full-resync cap), and each
  *     page goes to the index as clean chunks, with the tag list.
@@ -247,8 +248,12 @@ class WorkRun {
   // ── 4. The check pass ──
 
   private async checkPass(folders: ReadonlySet<string>): Promise<void> {
-    const asked = this.work.check;
-    if (asked.length === 0) return;
+    // The whole list, in groups of at most one check result each. A group is answered
+    // before the next is read, so a hold that runs out part way leaves the earlier groups confirmed.
+    for (const group of chunked(this.work.check, WRITER_LIMITS.batchItems)) await this.checkGroup(group, folders);
+  }
+
+  private async checkGroup(asked: readonly ItemRef[], folders: ReadonlySet<string>): Promise<void> {
     const confirmedAt = new Date(this.deps.now()).toISOString();
     const answers = new Map<string, 'allowed' | 'removed' | 'try_again'>();
     const key = (i: ItemRef) => `${sourceKey(i.source)}\u0000${i.itemId}`;
