@@ -2,10 +2,13 @@
  * Companion subnets invariant.
  *
  * With `companionSubnets=true` (and `zoneRedundant=true`, which creates the
- * virtual network) both templates add three subnets for a companion service
- * run beside this server, and security rules on the first of them
- * (docs/zone-redundancy.md, Subnets for a companion service). The security
- * group and the subnet ids come from companion-subnets.bicep, a module the
+ * virtual network) both templates add four subnets for a companion service
+ * run beside this server, and security rules on the first and the fourth
+ * (docs/zone-redundancy.md, Subnets for a companion service). The fourth is
+ * for the companion's backup-age check, the one job that reaches Azure
+ * Resource Manager. The security groups, the application security group the
+ * companion's registry endpoint joins, and the subnet ids come from
+ * companion-subnets.bicep, a module the
  * templates deploy only with the option on. Off by default, and off must deploy
  * and output exactly what the templates did before the option existed.
  *
@@ -47,7 +50,8 @@ interface Rule {
     protocol: string;
     sourceAddressPrefix: string;
     sourcePortRange: string;
-    destinationAddressPrefix: string;
+    destinationAddressPrefix?: string;
+    destinationApplicationSecurityGroups?: { id: string }[];
     destinationPortRange?: string;
     destinationPortRanges?: string[];
   };
@@ -58,6 +62,7 @@ const snapshot = (name: string): Snapshot =>
 
 const VNET = 'Microsoft.Network/virtualNetworks';
 const NSG = 'Microsoft.Network/networkSecurityGroups';
+const ASG = 'Microsoft.Network/applicationSecurityGroups';
 const MODULE = 'companion-subnets';
 
 const byType = (s: Snapshot, type: string): Resource[] =>
@@ -65,6 +70,11 @@ const byType = (s: Snapshot, type: string): Resource[] =>
 const subnetsOf = (s: Snapshot): Subnet[] => {
   const [vnet] = byType(s, VNET);
   return (vnet.properties as { subnets: Subnet[] }).subnets;
+};
+const named = (s: Snapshot, type: string, name: string): Resource => {
+  const found = byType(s, type).find((r) => r.name === name);
+  if (!found) throw new Error(`no ${type} ${name}`);
+  return found;
 };
 const subnet = (s: Snapshot, name: string): Subnet => {
   const found = subnetsOf(s).find((x) => x.name === name);
@@ -97,7 +107,8 @@ const isCidr = (s: string): boolean => /^\d+\.\d+\.\d+\.\d+(\/\d+)?$/.test(s);
 // Azure applies the matching rule with the lowest priority number, custom
 // rules first and then its defaults. An address is either an IP in the
 // network or a service tag; VirtualNetwork matches any address in the
-// network's space, Internet any address outside it.
+// network's space, Internet any address outside it. A rule naming application
+// security groups matches the addresses of their members, given as groups.
 const AZURE_DEFAULTS: Rule[] = [
   ['AllowVnetInBound', 65000, 'Inbound', 'Allow', 'VirtualNetwork', 'VirtualNetwork'],
   ['AllowAzureLoadBalancerInBound', 65001, 'Inbound', 'Allow', 'AzureLoadBalancer', '*'],
@@ -127,7 +138,12 @@ interface Flow {
   port: number;
 }
 
-function decide(rules: Rule[], vnetSpace: string, flow: Flow): string {
+function decide(
+  rules: Rule[],
+  vnetSpace: string,
+  flow: Flow,
+  groups: Record<string, string[]> = {},
+): string {
   const addressMatches = (rulePrefix: string, address: string): boolean => {
     if (rulePrefix === '*') return true;
     if (isCidr(rulePrefix)) return isCidr(address) && inside(address, rulePrefix);
@@ -145,7 +161,11 @@ function decide(rules: Rule[], vnetSpace: string, flow: Flow): string {
     .filter((r) => r.properties.direction === flow.direction)
     .filter((r) => r.properties.protocol === '*' || r.properties.protocol === flow.protocol)
     .filter((r) => addressMatches(r.properties.sourceAddressPrefix, flow.from))
-    .filter((r) => addressMatches(r.properties.destinationAddressPrefix, flow.to))
+    .filter((r) =>
+      r.properties.destinationApplicationSecurityGroups
+        ? r.properties.destinationApplicationSecurityGroups.some((g) => (groups[g.id] ?? []).includes(flow.to))
+        : addressMatches(r.properties.destinationAddressPrefix ?? '', flow.to),
+    )
     .filter(portMatches)
     .sort((a, b) => a.properties.priority - b.properties.priority)[0];
   return `${match.properties.access} (${match.name})`;
@@ -197,14 +217,14 @@ describe('companion subnets invariant', () => {
       );
     });
 
-    it('adds nothing but the security group and three subnets when turned on', () => {
+    it('adds nothing but the security groups, the application security group and four subnets when turned on', () => {
       // Take the option's additions back out of the "on" snapshot: what is left
       // has to be the "off" snapshot, resource for resource and output for
       // output.
       const on = snapshot(`${t}.companion-subnets`);
       const off = snapshot(`${t}.zone-redundant`);
       const stripped = on.predictedResources
-        .filter((r) => r.type !== NSG)
+        .filter((r) => r.type !== NSG && r.type !== ASG)
         .map((r) =>
           r.type === VNET
             ? {
@@ -229,14 +249,15 @@ describe('companion subnets invariant', () => {
     const env = subnet(s, 'companion-apps');
     const db = subnet(s, 'companion-database');
     const pe = subnet(s, 'companion-private-endpoints');
-    const [nsg] = byType(s, NSG);
+    const nsg = named(s, NSG, 'm365-mcp-companion-nsg');
     const rules = (nsg.properties as { securityRules: Rule[] }).securityRules;
 
-    it('places the three subnets in free ranges of the network', () => {
-      const prefixes = [server, env, db, pe].map((x) =>
+    it('places the four subnets in free ranges of the network', () => {
+      const check = subnet(s, 'companion-backup-check');
+      const prefixes = [server, env, db, pe, check].map((x) =>
         typeof x === 'string' ? x : x.properties.addressPrefix,
       );
-      expect(prefixes).toEqual(['10.40.0.0/23', '10.40.4.0/23', '10.40.2.0/24', '10.40.3.0/24']);
+      expect(prefixes).toEqual(['10.40.0.0/23', '10.40.4.0/23', '10.40.2.0/24', '10.40.3.0/24', '10.40.6.0/27']);
       for (const p of prefixes) expect(inside(p, vnetSpace)).toBe(true);
       for (let i = 0; i < prefixes.length; i++) {
         for (let j = i + 1; j < prefixes.length; j++) {
@@ -275,16 +296,21 @@ describe('companion subnets invariant', () => {
       // The module snapshot carries its outputs; a template snapshot does not.
       // Same security group here means the template passes the module the
       // values the module snapshot was taken with.
-      expect(byType(snapshot(MODULE), NSG)).toEqual([nsg]);
+      const m = snapshot(MODULE);
+      expect(byType(m, NSG)).toEqual(byType(s, NSG));
+      expect(byType(m, ASG)).toEqual(byType(s, ASG));
     });
 
-    it('outputs the three subnet ids and the security group from the module', () => {
+    it('outputs the four subnet ids, both security groups and the registry endpoint group from the module', () => {
       const vnetId = byType(s, VNET)[0].id as string;
       expect(snapshot(MODULE).outputs).toEqual({
         environmentSubnetId: `${vnetId}/subnets/companion-apps`,
         databaseSubnetId: `${vnetId}/subnets/companion-database`,
         privateEndpointSubnetId: `${vnetId}/subnets/companion-private-endpoints`,
         networkSecurityGroupId: nsg.id,
+        backupCheckSubnetId: `${vnetId}/subnets/companion-backup-check`,
+        backupCheckNetworkSecurityGroupId: named(s, NSG, 'm365-mcp-companion-backup-check-nsg').id,
+        registryEndpointApplicationSecurityGroupId: named(s, ASG, 'm365-mcp-companion-registry-endpoint').id,
       });
     });
 
@@ -373,6 +399,123 @@ describe('companion subnets invariant', () => {
         ...rules.filter((r) => r.properties.direction === 'Outbound').map((r) => r.properties.priority),
       );
       expect(back[0].properties.priority).toBe(lowest);
+    });
+  });
+
+  describe.each(templates)('%s.bicep with the option on: the backup-age check\'s subnet', (t) => {
+    const s = snapshot(`${t}.companion-subnets`);
+    const vnetSpace = (byType(s, VNET)[0].properties as { addressSpace: { addressPrefixes: string[] } })
+      .addressSpace.addressPrefixes[0];
+    const check = subnet(s, 'companion-backup-check');
+    const checkNsg = named(s, NSG, 'm365-mcp-companion-backup-check-nsg');
+    const registryGroup = named(s, ASG, 'm365-mcp-companion-registry-endpoint');
+    const rules = (checkNsg.properties as { securityRules: Rule[] }).securityRules;
+    const envRules = (named(s, NSG, 'm365-mcp-companion-nsg').properties as { securityRules: Rule[] })
+      .securityRules;
+
+    it('delegates the subnet to a workload profiles environment and puts its own security group on it', () => {
+      expect(check.properties.delegations?.map((d) => d.properties.serviceName)).toEqual([
+        'Microsoft.App/environments',
+      ]);
+      expect(check.properties.networkSecurityGroup?.id).toBe(checkNsg.id);
+    });
+
+    it('declares exactly these rules', () => {
+      const table = rules.map((r) => {
+        const p = r.properties;
+        const to = p.destinationApplicationSecurityGroups
+          ? p.destinationApplicationSecurityGroups.map((g) => g.id.split('/').pop()).join(',')
+          : p.destinationAddressPrefix;
+        return [p.direction, p.priority, p.access, p.protocol, p.sourceAddressPrefix,
+          to, p.destinationPortRanges?.join(',') ?? p.destinationPortRange].join(' ');
+      });
+      expect(table).toEqual([
+        'Inbound 110 Allow * 10.40.6.0/27 10.40.6.0/27 *',
+        'Inbound 120 Allow Tcp AzureLoadBalancer 10.40.6.0/27 30000-32767',
+        'Inbound 4096 Deny * * * *',
+        'Outbound 100 Deny * * 10.40.0.0/23 *',
+        'Outbound 101 Deny * * 10.40.4.0/23 *',
+        'Outbound 102 Deny * * 10.40.2.0/24 *',
+        'Outbound 110 Allow * 10.40.6.0/27 10.40.6.0/27 *',
+        'Outbound 120 Allow Tcp 10.40.6.0/27 m365-mcp-companion-registry-endpoint 443',
+        'Outbound 130 Allow Tcp 10.40.6.0/27 AzureResourceManager 443',
+        'Outbound 140 Allow Tcp 10.40.6.0/27 AzureActiveDirectory 443',
+        'Outbound 150 Allow Tcp 10.40.6.0/27 MicrosoftContainerRegistry 443',
+        'Outbound 160 Allow Tcp 10.40.6.0/27 AzureFrontDoor.FirstParty 443',
+        'Outbound 170 Allow Tcp 10.40.6.0/27 AzureMonitor 443',
+        'Outbound 180 Allow * 10.40.6.0/27 168.63.129.16 53',
+        'Outbound 4096 Deny * * * *',
+      ]);
+    });
+
+    it('gives Azure Resource Manager to this subnet and no other', () => {
+      expect(envRules.some((r) => r.properties.destinationAddressPrefix === 'AzureResourceManager')).toBe(false);
+    });
+
+    const checkIp = '10.40.6.10';
+    const checkIp2 = '10.40.6.20';
+    const serverIp = '10.40.1.10';
+    const envIp = '10.40.4.20';
+    const dbIp = '10.40.2.4';
+    // The registry's endpoint and another of the companion's endpoints, both
+    // in the private endpoint subnet; only the first is in the group.
+    const registryIp = '10.40.3.4';
+    const storageEndpointIp = '10.40.3.5';
+    const elsewhereInVnet = '10.40.200.1';
+    const groups = { [registryGroup.id as string]: [registryIp] };
+
+    const flows: [string, Flow, 'Allow' | 'Deny'][] = [
+      // In: the platform's own traffic only.
+      ['the platform load balancer probing the environment', { direction: 'Inbound', protocol: 'Tcp', from: 'AzureLoadBalancer', to: checkIp, port: 30001 }, 'Allow'],
+      ['the environment to itself', { direction: 'Inbound', protocol: 'Tcp', from: checkIp2, to: checkIp, port: 8080 }, 'Allow'],
+      ['this server to the check on 443', { direction: 'Inbound', protocol: 'Tcp', from: serverIp, to: checkIp, port: 443 }, 'Deny'],
+      ['the companion\'s environment to the check', { direction: 'Inbound', protocol: 'Tcp', from: envIp, to: checkIp, port: 443 }, 'Deny'],
+      ['elsewhere in the network to the check', { direction: 'Inbound', protocol: 'Tcp', from: elsewhereInVnet, to: checkIp, port: 443 }, 'Deny'],
+      ['the internet to the check', { direction: 'Inbound', protocol: 'Tcp', from: 'Internet', to: checkIp, port: 443 }, 'Deny'],
+      // Out: the registry's endpoint and Azure Resource Manager.
+      ['the check to the registry\'s private endpoint on 443', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: registryIp, port: 443 }, 'Allow'],
+      ['the check to the registry\'s private endpoint on 80', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: registryIp, port: 80 }, 'Deny'],
+      ['the check to another private endpoint on 443', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: storageEndpointIp, port: 443 }, 'Deny'],
+      ['the check to Azure Resource Manager on 443', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: 'AzureResourceManager', port: 443 }, 'Allow'],
+      // Out: the platform services.
+      ['the check to Entra on 443', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: 'AzureActiveDirectory', port: 443 }, 'Allow'],
+      ['the check to the Microsoft registry on 443', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: 'MicrosoftContainerRegistry', port: 443 }, 'Allow'],
+      ['the check to Azure Monitor on 443', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: 'AzureMonitor', port: 443 }, 'Allow'],
+      ['the check to Azure DNS', { direction: 'Outbound', protocol: 'Udp', from: checkIp, to: '168.63.129.16', port: 53 }, 'Allow'],
+      // Nothing of the companion, nothing of this server.
+      ['the check to the database on 5432', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: dbIp, port: 5432 }, 'Deny'],
+      ['the check to the companion\'s environment on 443', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: envIp, port: 443 }, 'Deny'],
+      ['the check to this server on 443', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: serverIp, port: 443 }, 'Deny'],
+      ['the check to elsewhere in the network', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: elsewhereInVnet, port: 443 }, 'Deny'],
+      // No other internet.
+      ['the check to the internet on 443', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: 'Internet', port: 443 }, 'Deny'],
+      ['the check to Microsoft Graph on 443', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: 'MicrosoftGraph', port: 443 }, 'Deny'],
+      ['the check to AzureCloud on 443', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: 'AzureCloud', port: 443 }, 'Deny'],
+      ['the check to Azure Storage on 443', { direction: 'Outbound', protocol: 'Tcp', from: checkIp, to: 'Storage', port: 443 }, 'Deny'],
+    ];
+
+    it.each(flows)('%s', (_label, flow, expected) => {
+      expect(decide(rules, vnetSpace, flow, groups)).toMatch(new RegExp(`^${expected} `));
+    });
+
+    it('denies the database, the companion\'s environment and this server before any allow can match', () => {
+      const outbound = rules.filter((r) => r.properties.direction === 'Outbound');
+      const firstAllow = Math.min(
+        ...outbound.filter((r) => r.properties.access === 'Allow').map((r) => r.properties.priority),
+      );
+      for (const blocked of ['10.40.0.0/23', '10.40.4.0/23', '10.40.2.0/24']) {
+        const deny = outbound.filter((r) => r.properties.destinationAddressPrefix === blocked);
+        expect(deny).toHaveLength(1);
+        expect(deny[0].properties.access).toBe('Deny');
+        expect(deny[0].properties.priority).toBeLessThan(firstAllow);
+      }
+    });
+
+    it('keeps the check out of the companion\'s environment from that side too', () => {
+      const inbound: Flow = { direction: 'Inbound', protocol: 'Tcp', from: checkIp, to: envIp, port: 443 };
+      const outbound: Flow = { direction: 'Outbound', protocol: 'Tcp', from: envIp, to: checkIp, port: 443 };
+      expect(decide(envRules, vnetSpace, inbound)).toMatch(/^Deny /);
+      expect(decide(envRules, vnetSpace, outbound)).toMatch(/^Deny /);
     });
   });
 

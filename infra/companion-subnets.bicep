@@ -2,8 +2,16 @@
 // in its virtual network (docs/zone-redundancy.md, Subnets for a companion
 // service). main.bicep and container-app.bicep deploy it only when
 // companionSubnets is on, so with the option off neither template's resources
-// nor its outputs change. The three subnets themselves stay in the templates'
+// nor its outputs change. The four subnets themselves stay in the templates'
 // network resource, because a re-run sends the network's whole subnet list.
+//
+// The fourth subnet is for one job of the companion's that has to reach Azure
+// Resource Manager, in an internal environment of its own, so the companion's
+// main environment never gets that rule. Its security group is separate, and
+// the job's only route into the network is the companion registry's private
+// endpoint, which the companion's template adds to an application security
+// group declared here: the endpoint's addresses are allocated when it is
+// created, after this module runs.
 //
 // The companion's environment is a workload profiles environment (its subnet
 // is delegated to Microsoft.App/environments). That type's documented outbound
@@ -31,6 +39,15 @@ param databaseSubnetName string
 param databaseSubnetPrefix string
 param privateEndpointSubnetName string
 param privateEndpointSubnetPrefix string
+
+@description('Name of the security group placed on the backup-age check\'s subnet.')
+param backupCheckNsgName string
+
+@description('Name of the application security group the companion puts its registry\'s private endpoint in.')
+param registryEndpointGroupName string
+
+param backupCheckSubnetName string
+param backupCheckSubnetPrefix string
 
 // Rules for the companion service's environment subnet. In: one port, 443 on
 // the environment's internal ingress, from this server's subnet. Out: its
@@ -241,6 +258,230 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
   }
 }
 
+// The registry's private endpoint, once the companion's template puts it here.
+// It is the backup-age check's one destination inside the network.
+resource registryEndpointGroup 'Microsoft.Network/applicationSecurityGroups@2024-05-01' = {
+  name: registryEndpointGroupName
+  location: location
+}
+
+// Rules for the backup-age check's subnet: a scheduled job with no ingress
+// that lists a database server's backups through Azure Resource Manager. In:
+// only the platform's own traffic. Out: the companion registry's private
+// endpoint on 443, to pull its image, Azure Resource Manager on 443, and the
+// same platform services as the environment above. Nothing to this server's
+// subnet, the companion's environment or its database: those denies come
+// first. Nothing else in the private endpoint subnet either, since the allow
+// names the registry's endpoint and not the subnet. This is the only subnet
+// that gets the AzureResourceManager tag.
+resource backupCheckNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
+  name: backupCheckNsgName
+  location: location
+  properties: {
+    securityRules: [
+      {
+        name: 'AllowBackupCheckInternalInbound'
+        properties: {
+          priority: 110
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: '*'
+          sourceAddressPrefix: backupCheckSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: backupCheckSubnetPrefix
+          destinationPortRange: '*'
+        }
+      }
+      {
+        name: 'AllowLoadBalancerProbesInbound'
+        properties: {
+          priority: 120
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: 'AzureLoadBalancer'
+          sourcePortRange: '*'
+          destinationAddressPrefix: backupCheckSubnetPrefix
+          destinationPortRange: '30000-32767'
+        }
+      }
+      {
+        name: 'DenyAllInbound'
+        properties: {
+          priority: 4096
+          direction: 'Inbound'
+          access: 'Deny'
+          protocol: '*'
+          sourceAddressPrefix: '*'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: '*'
+        }
+      }
+      {
+        name: 'DenyServerSubnetOutbound'
+        properties: {
+          priority: 100
+          direction: 'Outbound'
+          access: 'Deny'
+          protocol: '*'
+          sourceAddressPrefix: '*'
+          sourcePortRange: '*'
+          destinationAddressPrefix: serverSubnetPrefix
+          destinationPortRange: '*'
+        }
+      }
+      {
+        name: 'DenyCompanionEnvironmentOutbound'
+        properties: {
+          priority: 101
+          direction: 'Outbound'
+          access: 'Deny'
+          protocol: '*'
+          sourceAddressPrefix: '*'
+          sourcePortRange: '*'
+          destinationAddressPrefix: environmentSubnetPrefix
+          destinationPortRange: '*'
+        }
+      }
+      {
+        name: 'DenyDatabaseOutbound'
+        properties: {
+          priority: 102
+          direction: 'Outbound'
+          access: 'Deny'
+          protocol: '*'
+          sourceAddressPrefix: '*'
+          sourcePortRange: '*'
+          destinationAddressPrefix: databaseSubnetPrefix
+          destinationPortRange: '*'
+        }
+      }
+      {
+        name: 'AllowBackupCheckInternalOutbound'
+        properties: {
+          priority: 110
+          direction: 'Outbound'
+          access: 'Allow'
+          protocol: '*'
+          sourceAddressPrefix: backupCheckSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: backupCheckSubnetPrefix
+          destinationPortRange: '*'
+        }
+      }
+      {
+        name: 'AllowRegistryEndpointOutbound'
+        properties: {
+          priority: 120
+          direction: 'Outbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: backupCheckSubnetPrefix
+          sourcePortRange: '*'
+          destinationApplicationSecurityGroups: [
+            {
+              id: registryEndpointGroup.id
+            }
+          ]
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowAzureResourceManagerOutbound'
+        properties: {
+          priority: 130
+          direction: 'Outbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: backupCheckSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'AzureResourceManager'
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowEntraOutbound'
+        properties: {
+          priority: 140
+          direction: 'Outbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: backupCheckSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'AzureActiveDirectory'
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowMicrosoftContainerRegistryOutbound'
+        properties: {
+          priority: 150
+          direction: 'Outbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: backupCheckSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'MicrosoftContainerRegistry'
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowFrontDoorFirstPartyOutbound'
+        properties: {
+          priority: 160
+          direction: 'Outbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: backupCheckSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'AzureFrontDoor.FirstParty'
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowAzureMonitorOutbound'
+        properties: {
+          priority: 170
+          direction: 'Outbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: backupCheckSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'AzureMonitor'
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowAzureDnsOutbound'
+        properties: {
+          priority: 180
+          direction: 'Outbound'
+          access: 'Allow'
+          protocol: '*'
+          sourceAddressPrefix: backupCheckSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: '168.63.129.16'
+          destinationPortRange: '53'
+        }
+      }
+      {
+        name: 'DenyAllOutbound'
+        properties: {
+          priority: 4096
+          direction: 'Outbound'
+          access: 'Deny'
+          protocol: '*'
+          sourceAddressPrefix: '*'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: '*'
+        }
+      }
+    ]
+  }
+}
+
 // The companion service's templates take these as parameters and create no
 // subnet or security rule of their own. Read them from this module's
 // deployment (docs/zone-redundancy.md).
@@ -248,3 +489,6 @@ output environmentSubnetId string = resourceId('Microsoft.Network/virtualNetwork
 output databaseSubnetId string = resourceId('Microsoft.Network/virtualNetworks/subnets', vnetName, databaseSubnetName)
 output privateEndpointSubnetId string = resourceId('Microsoft.Network/virtualNetworks/subnets', vnetName, privateEndpointSubnetName)
 output networkSecurityGroupId string = nsg.id
+output backupCheckSubnetId string = resourceId('Microsoft.Network/virtualNetworks/subnets', vnetName, backupCheckSubnetName)
+output backupCheckNetworkSecurityGroupId string = backupCheckNsg.id
+output registryEndpointApplicationSecurityGroupId string = registryEndpointGroup.id
