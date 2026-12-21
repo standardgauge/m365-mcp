@@ -18,8 +18,8 @@
  *
  * A cycle opens one chosen site at a time. The site must be on the chosen
  * list within its lifetime and on the allow-list, and Graph must let the
- * identity list its drives; the audit row naming the site is written before
- * that list is asked for. Its session offers three operations, each on one
+ * identity list its drives, every page of them; the audit row naming the
+ * site is written before that list is asked for. Its session offers three operations, each on one
  * of the site's own drives: the change feed, the batch read and the batch
  * check. Before each one it checks that chosen sites are still on and this is
  * still the sync copy, then the cycle, the tripwire record and the chosen list
@@ -91,21 +91,53 @@ async function audit(tenantId: string, operation: string, resource: string): Pro
   }
 }
 
-/** The site's own drive ids, as Graph lists them to the identity. */
+/**
+ * Most pages of a site's drive list followed. A site with more document
+ * libraries than this many pages hold is refused rather than read in part.
+ */
+export const MAX_DRIVE_PAGES = 50;
+
+const GRAPH_V1 = 'https://graph.microsoft.com/v1.0/';
+
+/**
+ * The site's own drive ids, as Graph lists them to the identity: every page,
+ * or a refusal. A page that isn't a drive list, a continuation that isn't
+ * Graph's, one that comes back a second time, or more than MAX_DRIVE_PAGES
+ * pages refuses the site, because a partial list would leave libraries
+ * unread while the administrator was told the whole site is indexed.
+ */
 async function siteDrives(raw: GraphLike, siteId: string): Promise<Set<string>> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let res: any;
-  try {
-    res = await restrictToSite(raw, siteId, null).api(`/sites/${encodeGraphId(siteId, 'siteId')}/drives`).select('id').get();
-  } catch (err) {
-    if (err instanceof SiteRefused) throw err;
-    const status = (err as { statusCode?: number } | null)?.statusCode;
-    if (status === 403 || status === 404) throw new SiteRefused('site-not-granted', 'Graph refuses the site to the identity; grant it first');
-    throw new SiteRefused('record-unavailable', `the site's drives could not be listed (${status ?? 'error'})`);
-  }
+  const graph = restrictToSite(raw, siteId, null);
   const ids = new Set<string>();
-  for (const d of Array.isArray(res?.value) ? res.value : []) if (typeof d?.id === 'string' && d.id) ids.add(d.id);
-  return ids;
+  const seen = new Set<string>();
+  let next: string | null = null;
+  for (let pages = 1; ; pages++) {
+    if (pages > MAX_DRIVE_PAGES) throw new SiteRefused('record-unavailable', `the site's drive list runs past ${MAX_DRIVE_PAGES} pages`);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let res: any;
+    try {
+      res = next === null
+        ? await graph.api(`/sites/${encodeGraphId(siteId, 'siteId')}/drives`).select('id').get()
+        : await graph.api(next).get();
+    } catch (err) {
+      if (err instanceof SiteRefused) throw err;
+      const status = (err as { statusCode?: number } | null)?.statusCode;
+      if (status === 403 || status === 404) throw new SiteRefused('site-not-granted', 'Graph refuses the site to the identity; grant it first');
+      throw new SiteRefused('record-unavailable', `the site's drives could not be listed (${status ?? 'error'})`);
+    }
+    if (!Array.isArray(res?.value)) throw new SiteRefused('record-unavailable', 'Graph answered the drive list without a list of drives');
+    for (const d of res.value) {
+      if (typeof d?.id !== 'string' || !d.id) throw new SiteRefused('record-unavailable', 'Graph listed a drive with no id');
+      ids.add(d.id);
+    }
+    if (!Object.prototype.hasOwnProperty.call(res, '@odata.nextLink')) return ids;
+    const link: unknown = res['@odata.nextLink'];
+    // Only Graph's own continuation; restrictToSite then holds it to this site's drive list.
+    if (typeof link !== 'string' || !link.startsWith(GRAPH_V1)) throw new SiteRefused('record-unavailable', 'the drive list\'s next page is not a Graph link');
+    if (seen.has(link)) throw new SiteRefused('record-unavailable', 'the drive list\'s next page repeats an earlier one');
+    seen.add(link);
+    next = link;
+  }
 }
 
 async function requireChosenAndAllowed(tenantId: string, siteId: string, now: number): Promise<void> {

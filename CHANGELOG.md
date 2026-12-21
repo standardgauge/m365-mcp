@@ -129,7 +129,10 @@ forward on its image alone.
   allow-list in the console, confirming that everything in each will be
   indexed, and the sync-only copy reads their files, change feed and labels
   with its own managed identity under Graph's `Sites.Selected`, through a
-  client that reads only the picked site's own drives and never writes. Before
+  client that reads only the picked site's own drives and never writes. It
+  lists every page of a site's drives, and refuses the site rather than read
+  it in part when a page is malformed, a next page repeats or leaves the site,
+  or the list runs past 50 pages. Before
   every sync cycle it checks that both permission alert rules exist, are two
   different rules each reading its own audit log, are on, name the identity
   and have fired in the last 30 days, then tries a set-aside
