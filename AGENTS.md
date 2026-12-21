@@ -24,7 +24,13 @@ Run all of them before opening a pull request. The snapshot check needs the
 Bicep CLI at the version CI pins; a change under `infra/` that alters what a
 template deploys regenerates the snapshots (`infra/snapshots/README.md`). The admin UI's component
 tests live in `src/admin/__tests__/` and run in jsdom; the server's Jest suite
-in `src/__tests__/` does not see them. CI runs the same set plus a
+in `src/__tests__/` does not see them. Jest restarts a worker that has grown
+past 512 MB between test files (`workerIdleMemoryLimit` in `package.json`):
+ts-jest workers grow with every file they compile, and three of them left
+alone reach 3.8 GiB over the whole suite, which gets them killed in a 4 GiB
+container. With the limit the suite peaks near 1.8 GiB and finishes sooner.
+Don't remove it to save the restarts. In a smaller container, run
+`npm test -- --maxWorkers=2`. CI runs the same set plus a
 dependency audit, a secrets scan, CodeQL, a DCO sign-off check on every commit
 in a pull request (`CONTRIBUTING.md`), the two-replica check
 (`dev/two-replica-check.js` against Azurite; run it locally with `npx
