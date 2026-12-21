@@ -1030,7 +1030,7 @@ describe('renewing', () => {
     optIn += 1;
     asSyncCopy();
     calls = [];
-    expect(await refusal(session.listFolders(10))).toBe('opt-in-mismatch');
+    expect(await refusal(session.listFolders(10))).toBe('renewed');
     expect(calls).toHaveLength(0);
     // The renewed grant is still there, with no stop written for it, and opens with its own number.
     expect(await describeGrant(undefined, OWNER)).toEqual(expect.objectContaining({ optInNumber: optIn }));
@@ -1038,7 +1038,7 @@ describe('renewing', () => {
     await expect(open()).resolves.toBeDefined();
     // The old session stays refused.
     calls = [];
-    expect(await refusal(session.batchCheck(INBOX, ['m-new']))).toBe('opt-in-mismatch');
+    expect(await refusal(session.batchCheck(INBOX, ['m-new']))).toBe('renewed');
     expect(calls).toHaveLength(0);
   });
 
