@@ -56,7 +56,7 @@ import { INDEX_GRANTS_ENV, type GrantLifetime } from '../services/indexGrants/co
 import { restrictToSite, setSiteGraphFactoryForTests } from '../services/siteIndex/siteGraph.js';
 import { resetTripwireForTests } from '../services/siteIndex/tripwire.js';
 import { querySource, setArmGetForTests } from '../services/siteIndex/alertGate.js';
-import { MAX_DRIVE_PAGES, startSiteCycle } from '../services/siteIndex/siteUse.js';
+import { MAX_DRIVE_PAGES, startSiteCycle, type SiteSession } from '../services/siteIndex/siteUse.js';
 import { setAllowedSites } from '../services/serviceSettings.js';
 import { addGlobalDenyEntry } from '../services/denyList.js';
 
@@ -702,6 +702,34 @@ describe('label support', () => {
       expect(await refusal(site.batchRead({ driveId: DRIVE }, ['f1']))).toBe('label-proof-missing');
       expect(await refusal(site.batchCheck({ driveId: DRIVE }, ['f1']))).toBe('label-proof-missing');
       expect(await refusal(cycle.openSite(CHOSEN))).toBe('label-proof-missing');
+      expect(graphCalls().length).toBe(before);
+    });
+
+    // The check before an operation and the operation's own read of the label
+    // policy are two reads; the first label is blocked between them.
+    async function blockAfterCheck(op: () => Promise<unknown>): Promise<string> {
+      let reads = 0;
+      memoryTables.beforeList = async (table) => {
+        if (table !== 'GlobalDenyList' || ++reads !== 2) return;
+        memoryTables.beforeList = null;
+        await asAnsweringCopy(() => addGlobalDenyEntry(TENANT, 'label', LABEL, 'admin@fabrikam.com'));
+      };
+      try {
+        return await refusal(op());
+      } finally {
+        memoryTables.beforeList = null;
+      }
+    }
+
+    it.each([
+      ['readChanges', (site: SiteSession) => site.readChanges({ driveId: DRIVE })],
+      ['batchRead', (site: SiteSession) => site.batchRead({ driveId: DRIVE }, ['f1'])],
+      ['batchCheck', (site: SiteSession) => site.batchCheck({ driveId: DRIVE }, ['f1'])],
+    ])('%s refuses a label blocked between its check and its own label read, before any Graph call', async (_name, op) => {
+      const cycle = await unblockedCycle();
+      const site = await cycle.openSite(CHOSEN);
+      const before = graphCalls().length;
+      expect(await blockAfterCheck(() => op(site))).toBe('label-proof-missing');
       expect(graphCalls().length).toBe(before);
     });
 

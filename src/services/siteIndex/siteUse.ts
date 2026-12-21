@@ -208,6 +208,15 @@ export async function startSiteCycle(input: { tenantId?: string; now?: () => num
     await proveLabelSupport(restrictToSite(raw, proof.siteId, drives), proof);
   }
 
+  // In a cycle without a proof: the blocked labels, refusing once there are any.
+  const unprovedLabels = async (): Promise<ReadonlySet<string>> => {
+    const blocked = await loadBlocked();
+    if (blocked.size > 0) {
+      throw new SiteRefused('label-proof-missing', 'a label was blocked after this cycle started without a label proof; start a new cycle');
+    }
+    return blocked;
+  };
+
   const startedAt = clock();
   const endsAt = startedAt + CYCLE_MS;
   // Every operation rechecks the switch and the copy, so turning chosen sites
@@ -220,9 +229,7 @@ export async function startSiteCycle(input: { tenantId?: string; now?: () => num
     const now = clock();
     if (now >= endsAt) throw new SiteRefused('cycle-ended', 'the cycle\'s tripwire is too old; start a new cycle');
     await assertNotTripped(tenantId);
-    if (!labelsProved && (await loadBlocked()).size > 0) {
-      throw new SiteRefused('label-proof-missing', 'a label was blocked after this cycle started without a label proof; start a new cycle');
-    }
+    if (!labelsProved) await unprovedLabels();
     return now;
   };
 
@@ -244,8 +251,15 @@ export async function startSiteCycle(input: { tenantId?: string; now?: () => num
         await audit(tenantId, operation, `site:${siteId}/drive:${driveId}`);
         return driveId;
       };
-      const feedGrant: FeedGrant = { grantId: siteFeedId(siteId), tenantId, ownerId: SITE_DENY_SUBJECT, ownerEmail: '', graph };
-      const batchCtx: IndexBatchContext = { graph, tenantId, owner: { userId: SITE_DENY_SUBJECT, email: '' } };
+      // The check before each operation and the operation's own label read
+      // are separate reads, and a label can be blocked between them. So in a
+      // cycle without a proof the operation reads the policy through
+      // unprovedLabels too, before its first Graph call, and its label gate
+      // judges by that same read: the operation refuses, or runs with no label
+      // blocked, never under a blocked set the cycle didn't check.
+      const labelPolicy = labelsProved ? undefined : unprovedLabels;
+      const feedGrant: FeedGrant = { grantId: siteFeedId(siteId), tenantId, ownerId: SITE_DENY_SUBJECT, ownerEmail: '', graph, labelPolicy };
+      const batchCtx: IndexBatchContext = { graph, tenantId, owner: { userId: SITE_DENY_SUBJECT, email: '' }, labelPolicy };
 
       return Object.freeze({
         siteId,
