@@ -537,6 +537,8 @@ describe('a grant is refused after every way it can end', () => {
     calls = [];
     // An open session stops at its next operation, before any Graph request.
     expect(await refusal(session.readChanges(INBOX))).toBe('stopped');
+    // The folder list too, the first read of a sync work.
+    expect(await refusal(session.listFolders(10))).toBe('stopped');
     expect(calls).toHaveLength(0);
     expect(await refusal(open())).toBe('not-found');
     // A backup of the grant table taken before the stop is still refused.

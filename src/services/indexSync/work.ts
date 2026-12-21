@@ -9,9 +9,13 @@
  *     reader for sites.
  *  2. The person's grant is opened with the opt-in number the index named.
  *     Opening checks this server's own stop record and the number before the
- *     refresh token is redeemed, so a stopped target, or one whose numbers
- *     disagree, is never read (indexGrants/grantUse.ts). Without a live grant
- *     carrying the same number, nothing is sent.
+ *     refresh token is redeemed, and again before every operation, so a
+ *     target stopped on this server, or one whose numbers disagree, is never
+ *     read (indexGrants/grantUse.ts). Without a live grant carrying the same
+ *     number, nothing is sent. A stop the index makes on its own is heard only
+ *     as `target_stopped` on the next call, so it can cost the read already
+ *     in flight, never one after the refusal (docs/index-sync.md, "What a
+ *     stop guarantees").
  *  3. The whole list of folders the grant walks, after policy, goes to the
  *     index before anything else, within its time limit.
  *  4. The check pass: every item the index asked about is checked as the
