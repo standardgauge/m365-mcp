@@ -233,36 +233,55 @@ function readResults(v: unknown): Array<TargetResult | null> {
   }
 }
 
+/** Tries at writing a call's volume row before the failure is logged. */
+const VOLUME_WRITE_TRIES = 3;
+
 /**
  * Count an accepted call against its system's hour, and alert the operator
- * once an hour when a system goes past the threshold. Never throws.
+ * once that hour when a system goes past the threshold. Never throws.
+ *
+ * Each call writes its own row, keyed by its change id, into the partition
+ * for its system and hour, so concurrent calls never contend for one counter
+ * and none of them is dropped by a lost race; a retried write of the same
+ * call finds its row and counts once. The call then counts the hour's rows,
+ * and the call that sees more than the threshold creates the hour's `alert`
+ * row: that create succeeds once, and only the caller that made it logs.
+ * However a burst interleaves, the call whose row landed last sees every
+ * row, so a burst over the threshold always alerts.
  */
-async function noteVolume(tenantId: string, system: SystemCredential, now: number): Promise<void> {
+async function noteVolume(tenantId: string, system: SystemCredential, changeId: string, now: number): Promise<void> {
   try {
     const client = await table();
     const hour = Math.floor(now / 3_600_000);
-    const key = { partitionKey: `volume:${tenantId}`, rowKey: `${system.systemId}_${hour}` };
-    for (let i = 0; i < 3; i++) {
-      let row: ChangeEntity | null = null;
+    const partitionKey = `volume:${tenantId}:${system.systemId}:${hour}`;
+    for (let i = 1; ; i++) {
       try {
-        row = (await client.getEntity<ChangeEntity>(key.partitionKey, key.rowKey)) as ChangeEntity;
+        await client.createEntity({ partitionKey, rowKey: `call_${changeId}`, at: new Date(now).toISOString() });
+        break;
       } catch (err) {
-        if (statusOf(err) !== 404) throw err;
+        if (statusOf(err) === 409) break;
+        if (i >= VOLUME_WRITE_TRIES) throw err;
       }
-      const count = (Number(row?.count) || 0) + 1;
-      try {
-        if (row?.etag) await client.updateEntity({ ...key, count: String(count) }, 'Merge', { etag: row.etag });
-        else await client.createEntity({ ...key, count: String(count) });
-      } catch (err) {
-        const s = statusOf(err);
-        if (s === 409 || s === 412) continue;
-        throw err;
-      }
-      if (count === volumeAlertPerHour() + 1) {
-        console.error(`[indexChanges] ${VOLUME_ALERT_MARKER}: system=${system.systemId} (${system.name}) made more than ${volumeAlertPerHour()} calls this hour`);
-      }
-      return;
     }
+    try {
+      await client.getEntity(partitionKey, 'alert');
+      return;
+    } catch (err) {
+      if (statusOf(err) !== 404) throw err;
+    }
+    const threshold = volumeAlertPerHour();
+    let count = 0;
+    for await (const e of client.listEntities<{ rowKey?: string }>({ queryOptions: { filter: `PartitionKey eq '${partitionKey.replace(/'/g, "''")}'` } })) {
+      if (String(e.rowKey).startsWith('call_') && ++count > threshold) break;
+    }
+    if (count <= threshold) return;
+    try {
+      await client.createEntity({ partitionKey, rowKey: 'alert', at: new Date(now).toISOString(), count: String(count) });
+    } catch (err) {
+      // Another call alerted this hour already. Any other failure still alerts: a second alert beats none.
+      if (statusOf(err) === 409) return;
+    }
+    console.error(`[indexChanges] ${VOLUME_ALERT_MARKER}: system=${system.systemId} (${system.name}) made more than ${threshold} calls this hour`);
   } catch (err) {
     console.error('[indexChanges] call volume could not be counted:', err instanceof Error ? err.message : String(err));
   }
@@ -297,7 +316,7 @@ export async function takeChange(system: SystemCredential, call: ChangeCall, now
       state: 'open',
       results: '[]',
     });
-    await noteVolume(tenantId, system, now);
+    await noteVolume(tenantId, system, changeId, now);
   } catch (err) {
     if (statusOf(err) !== 409) throw new ChangeRefused('unavailable', 'the call could not be recorded');
     let row: ChangeEntity;
