@@ -890,8 +890,10 @@ describe('the tables the sync copy uses', () => {
     const site = siteModuleTables();
     expect(site.filter((t) => !listed.includes(t))).toEqual([]);
     const loop = syncLoopTables();
-    expect(loop).toEqual(['IndexSyncControl']);
-    expect(loop.filter((t) => !(SYNC_READ_WRITE_TABLES as readonly string[]).includes(t))).toEqual([]);
+    expect(loop.sort()).toEqual(['IndexSyncControl', 'IndexSyncResyncCap']);
+    // The switch is read-only to the copy it stops; only the cap is written.
+    expect(SYNC_READ_TABLES as readonly string[]).toContain('IndexSyncControl');
+    expect(SYNC_READ_WRITE_TABLES as readonly string[]).toContain('IndexSyncResyncCap');
     expect([...new Set([...touched, ...site, ...loop])].sort()).toEqual([...listed].sort());
   });
 });
