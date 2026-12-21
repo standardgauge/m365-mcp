@@ -26,6 +26,9 @@
  *    cursor doesn't move;
  *  - a list to check longer than 20 is checked and answered in groups of at
  *    most 20, across sources, every item answered once.
+ *  - the weekly presence check: answered after the walk, under the work,
+ *    with up to 20 items changed between an hour and 30 days ago that policy
+ *    allows and that have text; a pick that couldn't be made whole isn't sent;
  *  - the index's word on when to come back is kept: a busy or unavailable
  *    answer, or a named wait, on due, sources, write or check results makes
  *    the loop wait at least that long, within its bound, before the next call.
@@ -39,13 +42,15 @@ import type { CheckOutcome, ReadOutcome } from '../services/indexBatch.js';
 import type { SwitchState, WalkScope, WalkVerdict } from '../services/indexSync/control.js';
 import { SyncLoop, SWITCHED_OFF_WAIT_MS, UNAVAILABLE_WAIT_MS, type LoopHooks } from '../services/indexSync/loop.js';
 import { describeRead, newTagState, type SyncTagRead } from '../services/indexSync/tags.js';
-import { processWork, type MailboxSession, type SyncDeps, type WorkResult } from '../services/indexSync/work.js';
+import { PRESENCE_FOLDERS, processWork, type MailboxSession, type SyncDeps, type WorkResult } from '../services/indexSync/work.js';
 import { RETRY_AFTER_MAX_MS, WriterClient, type PartitionRef, type TagVersion, type Work } from '../services/indexSync/writer.js';
 import { INDEX_PROTOCOL_VERSION } from '../services/meaningBackend.js';
 
 const T0 = Date.parse('2026-12-21T09:00:00Z');
 const owner = (n: number): string => `${String(n).padStart(8, '0')}-0000-0000-0000-000000000000`;
 const KEY = randomBytes(32);
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
 
 // ── A fake index writer ──
 
@@ -65,6 +70,8 @@ interface FakePartition {
   stored: Map<string, string>;
   /** For each folder, the version the walk from the start that stored its cursor was pinned to. */
   walkPinned: Map<string, number | null>;
+  /** Its work is due the weekly presence check, until a presence call answers it. */
+  presenceDue: boolean;
 }
 
 type Call = { call: string; body: Record<string, unknown> };
@@ -79,7 +86,7 @@ class FakeIndex {
   constructor(readonly clock: { now: number }) {}
 
   add(o: string, opts: Partial<FakePartition> = {}): FakePartition {
-    const p: FakePartition = { owner: o, epoch: 1, optIn: 5, stopped: false, lease: null, heldUntil: 0, cursors: new Map(), check: [], pinned: null, whole: null, parts: [], stored: new Map(), walkPinned: new Map(), ...opts };
+    const p: FakePartition = { owner: o, epoch: 1, optIn: 5, stopped: false, lease: null, heldUntil: 0, cursors: new Map(), check: [], pinned: null, whole: null, parts: [], stored: new Map(), walkPinned: new Map(), presenceDue: false, ...opts };
     this.partitions.set(o, p);
     return p;
   }
@@ -126,7 +133,7 @@ class FakeIndex {
               .map(([folderId, cursor]) => ({ source: { kind: 'mail_folder', folderId }, cursor })),
             check: p.check.map((c) => ({ source: { kind: 'mail_folder', folderId: c.folderId }, itemId: c.itemId })),
             pinned: p.pinned,
-            presenceCheck: false,
+            presenceCheck: p.presenceDue,
             lease: p.lease,
             heldUntil: new Date(p.heldUntil).toISOString(),
           },
@@ -168,6 +175,11 @@ class FakeIndex {
       const items = body.items as Array<{ outcome: string }>;
       return this.answer({ confirmed: items.filter((i) => i.outcome === 'allowed').length, removed: items.filter((i) => i.outcome === 'removed').length });
     }
+    if (call === 'presence') {
+      const items = body.items as Array<{ source: unknown; itemId: string }>;
+      p.presenceDue = false;
+      return this.answer({ stored: items.filter((i) => p.stored.get(i.itemId) === 'changed') });
+    }
     return this.refuse('invalid_request');
   };
 
@@ -187,12 +199,19 @@ interface Mailbox {
   reads: string[];
   /** Items whose read has no verdict yet. */
   tryAgain: Set<string>;
+  /** Items policy refuses, and items read without text. */
+  removed: Set<string>;
+  noText: Set<string>;
+  /** When each item last changed. Two days before T0 when not set. */
+  changedAt: Map<string, number>;
+  /** The recent-mail listing fails. */
+  recentFails: boolean;
   /** Run inside every read, before it answers. */
   onRead?: (op: string) => Promise<void> | void;
 }
 
 function mailbox(o: string, folders: Record<string, string[]> = { inbox: ['m1', 'm2'] }): Mailbox {
-  return { owner: o, optIn: 5, stopped: false, folders: new Map(Object.entries(folders)), reads: [], tryAgain: new Set() };
+  return { owner: o, optIn: 5, stopped: false, folders: new Map(Object.entries(folders)), reads: [], tryAgain: new Set(), removed: new Set(), noText: new Set(), changedAt: new Map(), recentFails: false };
 }
 
 function sessionFor(box: Mailbox): MailboxSession {
@@ -220,9 +239,23 @@ function sessionFor(box: Mailbox): MailboxSession {
     },
     async batchRead(folder, ids) {
       await read(`read:${folder.folderId}`);
-      return ids.map((itemId): ReadOutcome => box.tryAgain.has(itemId)
-        ? { itemId, outcome: 'try_again', reason: 'throttled' }
-        : { itemId, outcome: 'changed', contentVersion: `c2:${itemId}`, itemDate: '2026-12-20T10:00:00Z', names: { subject: `about ${itemId}` }, chunks: [{ number: 0, text: `text of ${itemId}` }] });
+      return ids.map((itemId): ReadOutcome => {
+        if (box.tryAgain.has(itemId)) return { itemId, outcome: 'try_again', reason: 'throttled' };
+        if (box.removed.has(itemId)) return { itemId, outcome: 'removed' };
+        const chunks = box.noText.has(itemId) ? [] : [{ number: 0, text: `text of ${itemId}` }];
+        return { itemId, outcome: 'changed', contentVersion: `c2:${itemId}`, itemDate: '2026-12-20T10:00:00Z', names: { subject: `about ${itemId}` }, chunks };
+      });
+    },
+    async recentItems(folder, window, top) {
+      await read(`recent:${folder.folderId}`);
+      if (box.recentFails) throw new Error('Graph 503');
+      const after = Date.parse(window.changedAfter);
+      const before = Date.parse(window.changedBefore);
+      const at = (id: string) => box.changedAt.get(id) ?? T0 - 2 * DAY;
+      return (box.folders.get(folder.folderId) ?? [])
+        .filter((id) => at(id) >= after && at(id) <= before)
+        .sort((a, b) => at(b) - at(a))
+        .slice(0, top);
     },
     async batchCheck(folder, ids) {
       await read(`check:${folder.folderId}`);
@@ -1271,5 +1304,133 @@ describe('the index\'s word on when to come back', () => {
     expect(wait).toBeGreaterThanOrEqual(90_000);
     // One due, the work, and no second due before the wait.
     expect(r.index.calls.filter((c) => c.call === 'due')).toHaveLength(1);
+  });
+});
+
+describe('the weekly presence check', () => {
+  const inbox = (itemId: string) => ({ source: { kind: 'mail_folder', folderId: 'inbox' }, itemId });
+
+  it('isn\'t answered unless the work is due one', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o);
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'done', written: 2, checked: 0 });
+    expect(r.index.callsFor(o, 'presence')).toEqual([]);
+    expect(box.reads.some((op) => op.startsWith('recent:'))).toBe(false);
+  });
+
+  it('is answered after the walk, under the work, with items changed between an hour and 30 days ago that policy allows and that have text', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { inbox: ['fresh', 'm1', 'notext', 'blocked', 'old'], archive: ['m2'] }, { presenceDue: true });
+    box.changedAt.set('fresh', T0 - 30 * 60_000);
+    box.changedAt.set('old', T0 - 31 * DAY);
+    box.noText.add('notext');
+    box.removed.add('blocked');
+    const work = await dueWork(r);
+    expect(work.presenceCheck).toBe(true);
+    const result = await processWork(work, r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'done', written: 6, checked: 0, presence: { asked: 2, stored: 2 } });
+
+    const calls = r.index.callsFor(o);
+    expect(calls.at(-1)?.call).toBe('presence');
+    expect(calls.filter((c) => c.call === 'presence')).toHaveLength(1);
+    const asked = calls.at(-1)!.body;
+    expect(asked).toMatchObject({ epoch: work.epoch, optInRecord: work.optInRecord, lease: work.lease, policyRevision: 3 });
+    // Changed under an hour ago, over 30 days ago, without text, and refused by policy are all left out.
+    expect(asked.items).toEqual([inbox('m1'), { source: { kind: 'mail_folder', folderId: 'archive' }, itemId: 'm2' }]);
+    expect(r.index.partitions.get(o)!.presenceDue).toBe(false);
+    expect(r.succeeded).toEqual([o]);
+  });
+
+  it('asks about at most 20, and lists no folder once it has them', async () => {
+    const r = rig();
+    const o = owner(1);
+    const many = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => `${prefix}${i}`);
+    const box = add(r, o, { inbox: many('a', 15), archive: many('b', 10), later: ['c'] }, { presenceDue: true });
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(result).toMatchObject({ outcome: 'done', presence: { asked: 20, stored: 20 } });
+    const items = r.index.callsFor(o, 'presence')[0].body.items as Array<{ itemId: string }>;
+    expect(items.map((i) => i.itemId)).toEqual([...many('a', 15), ...many('b', 5)]);
+    expect(box.reads.filter((op) => op.startsWith('recent:'))).toEqual(['recent:inbox', 'recent:archive']);
+  });
+
+  it('looks in at most PRESENCE_FOLDERS folders, and a mailbox with nothing in the window answers with an empty pick', async () => {
+    const r = rig();
+    const o = owner(1);
+    const folders = Object.fromEntries(Array.from({ length: PRESENCE_FOLDERS + 5 }, (_, i) => [`f${i}`, [`m${i}`]]));
+    const box = add(r, o, folders, { presenceDue: true });
+    for (let i = 0; i < PRESENCE_FOLDERS + 5; i++) box.changedAt.set(`m${i}`, T0 - 40 * DAY);
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(result).toMatchObject({ outcome: 'done', presence: { asked: 0, stored: 0 } });
+    expect(box.reads.filter((op) => op.startsWith('recent:'))).toHaveLength(PRESENCE_FOLDERS);
+    expect(r.index.callsFor(o, 'presence').map((c) => c.body.items)).toEqual([[]]);
+  });
+
+  it('a pick with an item that has no verdict yet isn\'t sent: the check stays due and the next work answers it', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { inbox: ['m1', 'm2'] }, { presenceDue: true });
+    // The walk reads both; only the presence check's read meets an item with no verdict.
+    box.onRead = (op) => {
+      if (op === 'recent:inbox') box.tryAgain.add('m2');
+    };
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const first = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(first).toEqual({ outcome: 'done', written: 2, checked: 0 });
+    expect(r.index.callsFor(o, 'presence')).toEqual([]);
+    expect(r.index.partitions.get(o)!.presenceDue).toBe(true);
+    expect(r.succeeded).toEqual([o]);
+
+    box.onRead = undefined;
+    box.tryAgain.clear();
+    r.clock.now += 700_000;
+    const next = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(next).toMatchObject({ outcome: 'done', presence: { asked: 2, stored: 2 } });
+  });
+
+  it('a listing that fails isn\'t answered with a short pick', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { inbox: ['m1'] }, { presenceDue: true });
+    box.recentFails = true;
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(await processWork(await dueWork(r), r.deps, newTagState())).toEqual({ outcome: 'done', written: 1, checked: 0 });
+    expect(r.index.callsFor(o, 'presence')).toEqual([]);
+  });
+
+  it('a refusal ends the work as any other does, target_stopped ending the grant here, and the sync before it still counts', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o, { inbox: ['m1'] }, { presenceDue: true });
+    r.index.intercept = (call) => (call === 'presence' ? { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'target_stopped', kind: 'refused' } } : undefined);
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'dropped', why: 'presence:target_stopped' });
+    expect(r.stopsRecorded).toEqual([{ owner: o, record: 6 }]);
+    expect(r.succeeded).toEqual([o]);
+  });
+
+  it('a busy index answering it makes the loop back off', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o, { inbox: ['m1'] }, { presenceDue: true });
+    r.index.intercept = (call) => (call === 'presence' ? { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'throttled', kind: 'try_again', retryAfterSeconds: 90 } } : undefined);
+    expect(await processWork(await dueWork(r), r.deps, newTagState())).toEqual({ outcome: 'dropped', why: 'presence:throttled', backOffMs: 90_000 });
+  });
+
+  it('a hold that runs out part way through the pick sends nothing and reads nothing more', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { inbox: ['m1'], archive: ['m2'] }, { presenceDue: true });
+    box.onRead = (op) => {
+      if (op === 'recent:inbox') r.clock.now += 600_000;
+    };
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'halted', why: 'hold' });
+    expect(box.reads.at(-1)).toBe('recent:inbox');
+    expect(r.index.callsFor(o, 'presence')).toEqual([]);
+    // The sync before it counted once.
+    expect(r.succeeded).toEqual([o]);
   });
 });
