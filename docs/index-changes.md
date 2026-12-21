@@ -280,6 +280,10 @@ every row, so a burst over the threshold alerts however it interleaves. A
 row that can't be written after three tries logs `call volume could not be
 counted`.
 
+Every lookup of a call, answered or refused, is in the audit log too
+(`index.change_status`). A row names the system once its credential is
+proved; a request that proves none reads `system`.
+
 ## Settings
 
 | Setting | Copy | Default | |
