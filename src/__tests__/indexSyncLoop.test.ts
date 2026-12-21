@@ -889,6 +889,56 @@ describe('two copies running together', () => {
     expect(r.index.callsFor(o)).toEqual([]);
   });
 
+  /** A grant whose folder list takes `pages` Graph pages, running `beforePage` before each and `afterPage` after. */
+  function pagedListing(r: ReturnType<typeof rig>, box: Mailbox, pages: number, afterPage: (n: number) => void): string[] {
+    const read: string[] = [];
+    const openGrant = r.deps.openGrant;
+    r.deps.openGrant = async (who, optIn) => {
+      const session = await openGrant(who, optIn);
+      return {
+        ...session,
+        listFolders: async (_limit, beforePage) => {
+          for (let n = 1; n <= pages; n++) {
+            await beforePage?.();
+            read.push(`page ${n}`);
+            box.reads.push('folders');
+            afterPage(n);
+          }
+          return { overLimit: false, folderIds: [...box.folders.keys()] };
+        },
+      };
+    };
+    return read;
+  }
+
+  it('a hold that runs out part way through a paged folder list requests no later page', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { a: ['m1'], b: ['m2'] });
+    const work = await dueWork(r);
+    const read = pagedListing(r, box, 3, (n) => {
+      if (n === 1) r.clock.now += 600_000;
+    });
+    expect(await processWork(work, r.deps, newTagState())).toEqual({ outcome: 'halted', why: 'hold' });
+    expect(read).toEqual(['page 1']);
+    expect(r.index.callsFor(o)).toEqual([]);
+  });
+
+  it('the loop stopping part way through a paged folder list requests no later page', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { a: ['m1'], b: ['m2'] });
+    const work = await dueWork(r);
+    let stopping = false;
+    r.deps.stopped = () => stopping;
+    const read = pagedListing(r, box, 3, (n) => {
+      if (n === 1) stopping = true;
+    });
+    expect(await processWork(work, r.deps, newTagState())).toEqual({ outcome: 'halted', why: 'stopping' });
+    expect(read).toEqual(['page 1']);
+    expect(r.index.callsFor(o)).toEqual([]);
+  });
+
   it('no folder is listed once the hold the index named is within the margin', async () => {
     const r = rig();
     const o = owner(1);

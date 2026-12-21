@@ -176,7 +176,11 @@ refresh token is redeemed:
 
 Then the token is redeemed for `Mail.Read`, the rotated refresh token is
 stored, and the ids of the mailbox's Junk Email, Deleted Items and Drafts are
-looked up.
+looked up. That lookup is an operation like the others: it is reserved
+against the day's cap first, and its three requests hold the grant's lease
+and take its two shared Graph slots, so opening a grant while an earlier
+session is still reading never puts more than two requests in flight.
+Another replica holding the grant refuses the open as `try-again`.
 
 The session it returns offers four operations: `listFolders`, the list of the
 owner's folders after policy that the sync loop sends the index, and three on
@@ -199,7 +203,7 @@ index sent:
 - every request goes through a Graph client that refuses any method but GET,
   and any path outside the owner's own folder list, mail folders, their child
   folders and messages, before it is sent;
-- the folder list, the batch read and the batch check hold the grant's lease
+- the opening lookups, the folder list, the batch read and the batch check hold the grant's lease
   and share its two Graph slots with the change feed, so at most two requests
   are in flight per mailbox across replicas
   ([index change feed](index-change-feed.md#rate)).
@@ -213,7 +217,7 @@ index sent:
 | Write the audit row | `audit-unavailable`, nothing read. Audit writes for people's own calls fail open; a grant's don't |
 | Write the day's count | `record-unavailable` |
 | Reach Entra | `try-again`, the grant is kept |
-| Look up the excluded folders | `try-again` |
+| Look up the excluded folders, or hold the grant to do it | `try-again` |
 
 Each person's count of today's operations is available to their console page
 (`grantOperationsToday`).

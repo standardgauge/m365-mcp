@@ -22,7 +22,15 @@
  * list that is short by a folder reads to the index as that folder gone. Graph's
  * answer is read the same way: a page with no `value` array, or a folder with
  * no id, no name or an unreadable child count, refuses the whole list
- * (`graph-malformed`) rather than leave that folder off it.
+ * (`graph-malformed`) rather than leave that folder off it. So does a
+ * continuation that is there but unusable (not a string, empty, or one the
+ * walk was already given), or a walk that runs past its page bound: a list
+ * cut short by a bad link is as wrong as one with a bad row, and a link that
+ * repeats would otherwise be followed for ever.
+ *
+ * `beforePage`, when given, runs before every page is requested, the first
+ * and each continuation alike, so a caller's deadline or stop ends the walk
+ * before its next read rather than after the whole traversal returns.
  */
 
 import { GraphError } from '@microsoft/microsoft-graph-client';
@@ -81,16 +89,34 @@ function statusOf(err: unknown): number | undefined {
   return (err as { statusCode?: number } | null)?.statusCode;
 }
 
-/** Every page of a folder listing. Only Graph's own continuation is followed. */
-async function* pages(graph: GraphLike, path: string): AsyncGenerator<FolderRow[]> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let page: any = await graph.api(path).select('id,displayName,childFolderCount').top(PAGE_SIZE).get();
+/** What one walk shares across its listings: the links followed, the pages read, and the caller's check. */
+interface Walk {
+  readonly links: Set<string>;
+  pagesLeft: number;
+  readonly beforePage: () => Promise<void>;
+}
+
+async function readPage(walk: Walk, read: () => Promise<unknown>): Promise<unknown> {
+  if (walk.pagesLeft <= 0) throw malformed('Graph returned more folder pages than the list can need');
+  walk.pagesLeft--;
+  await walk.beforePage();
+  return read();
+}
+
+/** Every page of a folder listing. Only Graph's own continuation is followed, and each one once. */
+async function* pages(graph: GraphLike, path: string, walk: Walk): AsyncGenerator<FolderRow[]> {
+  let page = await readPage(walk, () => graph.api(path).select('id,displayName,childFolderCount').top(PAGE_SIZE).get());
   for (;;) {
     yield rowsOf(page);
-    const next = page?.['@odata.nextLink'];
-    if (typeof next !== 'string' || next === '') return;
+    const body = (page ?? {}) as Record<string, unknown>;
+    // Absent is the end of the list. Present but unusable is not: it would end the list short.
+    if (!Object.prototype.hasOwnProperty.call(body, '@odata.nextLink') || body['@odata.nextLink'] === undefined || body['@odata.nextLink'] === null) return;
+    const next = body['@odata.nextLink'];
+    if (typeof next !== 'string' || next === '') throw malformed('Graph returned a folder page with an unusable next link');
     if (!next.startsWith('https://graph.microsoft.com/v1.0/')) throw new ChangeFeedRefused('link-refused', 'Graph returned a folder link off its own host');
-    page = await graph.api(next).get();
+    if (walk.links.has(next)) throw malformed('Graph returned a folder link the list had already followed');
+    walk.links.add(next);
+    page = await readPage(walk, () => graph.api(next).get());
   }
 }
 
@@ -100,7 +126,7 @@ async function* pages(graph: GraphLike, path: string): AsyncGenerator<FolderRow[
  */
 export async function listMailSources(
   graph: GraphLike,
-  input: { tenantId: string; ownerId: string; bounds: MailBounds; limit: number },
+  input: { tenantId: string; ownerId: string; bounds: MailBounds; limit: number; beforePage?: () => Promise<void> },
 ): Promise<MailSourceList> {
   const { tenantId, ownerId, bounds, limit } = input;
   const enabled = await strictly('the enabled services', () => getEnabledServices(tenantId));
@@ -114,10 +140,13 @@ export async function listMailSources(
   const kept: string[] = [];
   const seen = new Set<string>();
   const queue: string[] = ['/me/mailFolders'];
+  // One listing per kept folder with children plus the root, each needing a second page only
+  // past PAGE_SIZE rows: twice that is more than a real mailbox under `limit` can ask for.
+  const walk: Walk = { links: new Set(), pagesLeft: 2 * (limit + 1), beforePage: input.beforePage ?? (async () => {}) };
   while (queue.length > 0) {
     const path = queue.shift() as string;
     try {
-      for await (const rows of pages(graph, path)) {
+      for await (const rows of pages(graph, path, walk)) {
         for (const row of rows) {
           if (seen.has(row.id)) continue;
           seen.add(row.id);

@@ -27,7 +27,8 @@ import { Client } from '@microsoft/microsoft-graph-client';
 import { logAccessStrict } from '../auditLog.js';
 import { readChanges, type ChangePage, type FeedGrant } from '../changeFeed/changeFeed.js';
 import { deleteGrantCursors } from '../changeFeed/cursorStore.js';
-import { holdGrant } from '../changeFeed/grantLease.js';
+import { ChangeFeedRefused } from '../changeFeed/config.js';
+import { holdGrant, type GrantFence } from '../changeFeed/grantLease.js';
 import { limitToGrant } from '../changeFeed/grantLimiter.js';
 import { listMailSources, type MailSourceList } from '../changeFeed/mailSources.js';
 import { batchCheck, batchRead, type CheckOutcome, type ReadOutcome } from '../indexBatch.js';
@@ -181,8 +182,11 @@ export interface GrantSession {
   readonly grantId: string;
   readonly ownerId: string;
   readonly optInNumber: number;
-  /** Every folder the grant walks, after policy, or only that there are more than `limit`. */
-  listFolders(limit: number): Promise<MailSourceList>;
+  /**
+   * Every folder the grant walks, after policy, or only that there are more than `limit`.
+   * `beforePage` runs before every folder page is requested; what it throws ends the listing.
+   */
+  listFolders(limit: number, beforePage?: () => Promise<void>): Promise<MailSourceList>;
   /** One change feed page for a folder, of at most `pageSize` items when given. */
   readChanges(folder: GrantFolder, cursor?: string, pageSize?: number): Promise<ChangePage>;
   /** Clean chunks for up to 20 messages in a folder. */
@@ -261,6 +265,33 @@ async function excludedFolderIds(graph: GraphLike): Promise<Set<string>> {
 }
 
 /**
+ * Run the opening lookups holding the grant's lease. Another replica holding
+ * it, or the lease lost part way, refuses the open as `try-again` before or
+ * instead of any request beyond the two shared slots.
+ */
+async function underLease<T>(grantId: string, work: (fence: GrantFence) => Promise<T>): Promise<T> {
+  let lease: { fence: GrantFence; release: () => Promise<void> };
+  try {
+    lease = await holdGrant(grantId);
+  } catch (err) {
+    if (err instanceof ChangeFeedRefused) throw new GrantRefused('try-again', `the grant could not be held to open it (${err.reason})`);
+    throw err;
+  }
+  try {
+    const out = await work(lease.fence);
+    try {
+      lease.fence.assertCanSend();
+    } catch (err) {
+      if (err instanceof ChangeFeedRefused) throw new GrantRefused('try-again', `the grant was not held through its opening (${err.reason})`);
+      throw err;
+    }
+    return out;
+  } finally {
+    await lease.release();
+  }
+}
+
+/**
  * The folder id the operation names, refused up front when it is an excluded
  * folder. The Graph client refuses one too, but the batch read turns a failed
  * request into a per-item outcome, so the refusal is made here as well.
@@ -310,7 +341,10 @@ export async function openGrantForSync(input: { tenantId?: string; ownerId: stri
   }
 
   const raw = graphFactory(refreshed.accessToken);
-  const excluded = await excludedFolderIds(guard(raw, view.ownerId, null));
+  // The opening lookups are an operation like any other: counted against the day's cap,
+  // and sent holding the grant's lease, through its two shared slots (threat model 19.4).
+  await reserveGrantOperation(tenantId, view.ownerId, clock());
+  const excluded = await underLease(view.grantId, (fence) => excludedFolderIds(limitToGrant(guard(raw, view.ownerId, null), view.grantId, fence)));
   const graph = restrictToOwnMail(raw, view.ownerId, excluded);
   const owner = { userId: view.ownerId, email: view.ownerEmail };
 
@@ -349,10 +383,10 @@ export async function openGrantForSync(input: { tenantId?: string; ownerId: stri
     grantId: view.grantId,
     ownerId: view.ownerId,
     optInNumber: view.optInNumber,
-    async listFolders(limit: number) {
+    async listFolders(limit: number, beforePage?: () => Promise<void>) {
       if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('limit must be a non-negative whole number');
       const bounds = await before('index.grant_folders', 'all');
-      return limited((g) => listMailSources(g, { tenantId, ownerId: view.ownerId, bounds, limit }));
+      return limited((g) => listMailSources(g, { tenantId, ownerId: view.ownerId, bounds, limit, beforePage }));
     },
     async readChanges(folder: GrantFolder, cursor?: string, pageSize?: number) {
       const folderId = validFolder(folder, excluded);

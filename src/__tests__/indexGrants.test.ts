@@ -56,6 +56,8 @@ import {
 import { confirmStop, readStops, resetStopRecordForTests, writeStop } from '../services/indexGrants/stopRecord.js';
 import { grantOperationsToday, reserveGrantOperation, resetUsageForTests } from '../services/indexGrants/usage.js';
 import { openGrantForSync, restrictToOwnMail, setGrantGraphFactoryForTests } from '../services/indexGrants/grantUse.js';
+import { GRANT_LEASE_TTL_MS, heldGrantLeases, setGrantLeaseAttemptsForTests } from '../services/changeFeed/grantLease.js';
+import { getTableClient } from '../services/storageClient.js';
 import { setEnabledServices } from '../services/serviceSettings.js';
 import { SYNC_READ_TABLES, SYNC_READ_WRITE_TABLES } from '../services/syncTables.js';
 
@@ -687,17 +689,77 @@ describe('every read fails closed', () => {
   });
 
   it('past the day\'s cap, and the person can see their count', async () => {
-    process.env[DAILY_OPERATIONS_ENV] = '2';
+    process.env[DAILY_OPERATIONS_ENV] = '3';
     await optInGrant();
+    // Opening is one operation: its excluded-folder lookups count like any other read.
     const session = await open();
     await session.batchCheck(INBOX, ['m-new']);
     await session.batchCheck(INBOX, ['m-new']);
     calls = [];
     expect(await refusal(session.batchCheck(INBOX, ['m-new']))).toBe('cap-reached');
     expect(calls).toHaveLength(0);
-    expect(await grantOperationsToday(TENANT, OWNER, clockMs)).toBe(2);
+    expect(await grantOperationsToday(TENANT, OWNER, clockMs)).toBe(3);
     clockMs = T0 + DAY;
     await session.batchCheck(INBOX, ['m-new']);
+  });
+
+  it('opening past the day\'s cap, before any Graph request', async () => {
+    process.env[DAILY_OPERATIONS_ENV] = '1';
+    await optInGrant();
+    await open();
+    calls = [];
+    expect(await refusal(open())).toBe('cap-reached');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('opening while another replica holds the grant: refused before any Graph request', async () => {
+    const view = await optInGrant();
+    setGrantLeaseAttemptsForTests(1);
+    try {
+      await getTableClient('IndexGrantLeases').upsertEntity({ partitionKey: 'lease', rowKey: view.grantId, holder: 'replica-b', expiresAt: new Date(Date.now() + GRANT_LEASE_TTL_MS).toISOString() }, 'Replace');
+      calls = [];
+      expect(await refusal(open())).toBe('try-again');
+      expect(calls).toHaveLength(0);
+      expect(memoryTables.rows('IndexGrantLeases')).toEqual([expect.objectContaining({ holder: 'replica-b' })]);
+    } finally {
+      setGrantLeaseAttemptsForTests();
+    }
+  });
+
+  it('opening sends its lookups through the grant\'s two slots, and gives the lease back', async () => {
+    await optInGrant();
+    let inFlight = 0;
+    let peak = 0;
+    setGrantGraphFactoryForTests(() => {
+      const inner = fakeGraph() as unknown as { api(path: string): Record<string, unknown> };
+      return {
+        api(path: string) {
+          const chain = inner.api(path);
+          const get = chain.get as () => Promise<unknown>;
+          const wrapped: Record<string, unknown> = { ...chain, select: () => wrapped, top: () => wrapped, header: () => wrapped };
+          wrapped.get = async () => {
+            inFlight++;
+            peak = Math.max(peak, inFlight);
+            try {
+              await new Promise((r) => setTimeout(r, 5));
+              return await get();
+            } finally {
+              inFlight--;
+            }
+          };
+          return wrapped;
+        },
+      } as never;
+    });
+    // An earlier session still reading while the grant is opened again, as when a work is reissued.
+    const earlier = await open();
+    calls = [];
+    await Promise.all([open(), earlier.batchCheck(INBOX, ['m-new', 'm-old']), earlier.batchCheck(INBOX, ['m-new', 'm-old'])]);
+    expect(calls.filter((c) => /^\/me\/mailFolders\/(junkemail|deleteditems|drafts)$/.test(c.path))).toHaveLength(3);
+    expect(calls.filter((c) => c.path.startsWith('/me/messages/'))).toHaveLength(4);
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(memoryTables.rows('IndexGrantLeases')).toHaveLength(0);
+    expect(heldGrantLeases()).toBe(0);
   });
 
   it('when the day\'s count can\'t be written', async () => {

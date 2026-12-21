@@ -45,7 +45,12 @@ its newest for the partition, or whose hold has ended. In order, the loop:
    excluded or denied folder is listed, not even its children. A rule that
    can't be read refuses the list rather than send one short by a folder, and
    so does a Graph answer that can't be read whole: a page with no list of
-   folders, or a folder with no id, no name or no child count. A
+   folders, a folder with no id, no name or no child count, a next link
+   that is there but unusable or one the list already followed, or more
+   pages than the list can need. Every page is requested only after the same
+   check as any other step (the loop stopping, the switch, the setting and
+   the hold), so a hold or stop that lands part way through a long list ends
+   it before its next page. A
    mailbox with more than 50,000 folders sends only the marker that says so.
 4. **Runs the check pass.** For each item the index asked about, the batch
    check answers allowed, removed or try again, as the grant's owner. An item

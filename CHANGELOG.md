@@ -46,8 +46,11 @@ forward on its image alone.
   large for one hold carries on in the next work from the cursors the index
   stored during the pass, so each folder is walked from the start once a
   pass. At most two Graph requests per
-  mailbox are in flight across replicas, now including the folder list, batch
-  read and batch check. A firm-wide switch in the new `IndexSyncControl` table
+  mailbox are in flight across replicas, now including the lookups that open
+  a grant, the folder list, batch read and batch check, and opening a grant
+  counts as one operation against the day's cap. A folder list whose next
+  link is unusable or repeats is refused whole, and each of its pages is
+  requested only after the loop checks its hold and stop. A firm-wide switch in the new `IndexSyncControl` table
   stops it at its next step. The sync copy can only read that table, so it
   can't clear its own stop; the full-resync counts it writes are in a
   separate `IndexSyncResyncCap` table. The templates create both with

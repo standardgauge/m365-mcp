@@ -267,6 +267,68 @@ describe('a folder page Graph answered with but this server can\'t read whole', 
     });
     await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
   });
+
+  /** A graph whose answers come from `answer`, recording every path it was asked for. */
+  function recording(answer: (path: string, n: number) => unknown): { graph: { api(path: string): unknown }; paths: string[] } {
+    const paths: string[] = [];
+    const graph = {
+      api(path: string) {
+        const chain: Record<string, unknown> = {};
+        chain.select = () => chain;
+        chain.top = () => chain;
+        chain.get = async () => {
+          paths.push(path);
+          return answer(path, paths.length);
+        };
+        return chain;
+      },
+    };
+    return { graph, paths };
+  }
+  const NEXT = 'https://graph.microsoft.com/v1.0/me/mailFolders?skip=1';
+
+  it.each<[string, unknown]>([
+    ['a number', 42],
+    ['an empty string', ''],
+    ['an object', { href: NEXT }],
+    ['false', false],
+  ])('refuses the whole list on a next link that is %s, rather than ending it short', async (_what, link) => {
+    const { graph, paths } = recording(() => ({ value: [good], '@odata.nextLink': link }));
+    await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
+    expect(paths).toEqual(['/me/mailFolders']);
+  });
+
+  it('refuses a next link it was already given, rather than follow it for ever', async () => {
+    const { graph, paths } = recording(() => ({ value: [good], '@odata.nextLink': NEXT }));
+    await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
+    expect(paths).toEqual(['/me/mailFolders', NEXT]);
+  });
+
+  it('refuses links that go round in a loop', async () => {
+    const other = 'https://graph.microsoft.com/v1.0/me/mailFolders?skip=2';
+    const { graph, paths } = recording((path) => ({ value: [], '@odata.nextLink': path === NEXT ? other : NEXT }));
+    await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
+    expect(paths).toEqual(['/me/mailFolders', NEXT, other]);
+  });
+
+  it('refuses a walk past its page bound, even when every link is new', async () => {
+    const { graph, paths } = recording((_path, n) => ({ value: [], '@odata.nextLink': `https://graph.microsoft.com/v1.0/me/mailFolders?skip=${n}` }));
+    await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 1 })).rejects.toMatchObject({ reason: 'graph-malformed' });
+    expect(paths).toHaveLength(4);
+  });
+
+  it('runs the caller\'s check before every page, and requests no page after the check refuses', async () => {
+    const { graph, paths } = recording((_path, n) => ({ value: [{ ...good, id: `f${n}` }], '@odata.nextLink': `https://graph.microsoft.com/v1.0/me/mailFolders?skip=${n}` }));
+    let checks = 0;
+    const stop = new Error('hold over');
+    const beforePage = async () => {
+      checks++;
+      if (checks === 3) throw stop;
+    };
+    await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000, beforePage })).rejects.toBe(stop);
+    expect(checks).toBe(3);
+    expect(paths).toHaveLength(2);
+  });
 });
 
 describe('the grant\'s Graph client', () => {

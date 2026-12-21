@@ -74,7 +74,7 @@ export interface MailboxSession {
   readonly grantId: string;
   readonly ownerId: string;
   readonly optInNumber: number;
-  listFolders(limit: number): Promise<MailSourceList>;
+  listFolders(limit: number, beforePage?: () => Promise<void>): Promise<MailSourceList>;
   readChanges(folder: { folderId: string }, cursor?: string, pageSize?: number): Promise<ChangePage>;
   batchRead(folder: { folderId: string }, itemIds: readonly string[]): Promise<ReadOutcome[]>;
   batchCheck(folder: { folderId: string }, itemIds: readonly string[]): Promise<CheckOutcome[]>;
@@ -246,8 +246,10 @@ class WorkRun {
     await this.step(this.sourcesDeadline);
     let list: MailSourceList;
     try {
-      list = await this.session.listFolders(WRITER_LIMITS.sourcesPerList);
+      // Every page of the list passes the same step, so a hold or stop ends it before its next read.
+      list = await this.session.listFolders(WRITER_LIMITS.sourcesPerList, () => this.step(this.sourcesDeadline));
     } catch (err) {
+      if (err instanceof Halt) throw err;
       if (err instanceof GrantRefused) throw new Halt({ outcome: 'dropped', why: `grant:${err.reason}` });
       // Mail off for the person, or for everyone: the mailbox has nothing to walk.
       if (err instanceof ChangeFeedRefused && err.reason === 'source-refused') list = { overLimit: false, folderIds: [] };
