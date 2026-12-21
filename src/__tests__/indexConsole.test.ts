@@ -78,7 +78,7 @@ import {
 } from '../services/indexConsole/indexCalls.js';
 import { resetChosenSitesForTests, listChosenSites } from '../services/indexConsole/chosenSites.js';
 import { resetOptInScreensForTests, agreeToOptIn, showOptInScreen } from '../services/indexConsole/optIn.js';
-import { ALERT_MARKER, ORPHAN_HOLD_MS, isHeld, resetRequestsForTests, retryWaiting, RETRY_INTERVAL_MS, clearView, listRequests } from '../services/indexConsole/requests.js';
+import { ALERT_MARKER, ORPHAN_HOLD_MS, REFRESH_PER_LIST, isHeld, resetRequestsForTests, retryWaiting, RETRY_INTERVAL_MS, clearView, clearViews, listRequests, requestClear } from '../services/indexConsole/requests.js';
 import { OFF_ALERT_MARKER, stopIndexConsoleForTests, tick } from '../services/indexConsole/retryLoop.js';
 import { consoleEnrolment } from '../services/indexConsole/enrolment.js';
 import { grantReminderLeadDays } from '../services/indexConsole/reminders.js';
@@ -692,6 +692,95 @@ describe('a clear and stop', () => {
     }
   });
 
+  it('whose note of the stop can\'t be written after the stop is: the next try finds the same stop, confirms it, and the person can opt in again', async () => {
+    await optInAsPerson();
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      // The note under the request and the stop are written, and then the
+      // grant's delete fails: the stop is on record, unconfirmed, and the try
+      // fails part way.
+      let failNext = true;
+      memoryTables.beforeWrite = (table, op) => {
+        if (failNext && table === 'IndexGrants' && op === 'delete') {
+          failNext = false;
+          throw new Error('storage down');
+        }
+      };
+      const view = await personClear(PERSON, 'stop');
+      memoryTables.beforeWrite = null;
+      expect(view).toEqual(expect.objectContaining({ state: 'not_cleared_yet', lastCode: 'stop_not_kept' }));
+      const first = await readStops(TENANT, OWNER);
+      expect(first).toEqual([expect.objectContaining({ kind: 'stop', confirmed: false })]);
+
+      const now = Date.parse((await listRequests(TENANT))[0].lastTryAt ?? '');
+      await retryWaiting(TENANT, now + RETRY_INTERVAL_MS);
+      // One stop, the same one, now confirmed: no second stop was written.
+      const after = await readStops(TENANT, OWNER);
+      expect(after).toEqual([expect.objectContaining({ stopId: first[0].stopId, confirmed: true })]);
+      expect(await describeGrant(TENANT, OWNER)).toBeNull();
+      expect((await optInAsPerson()).result.outcome).toBe('accepted');
+    } finally {
+      errors.mockRestore();
+      memoryTables.beforeWrite = null;
+    }
+  });
+
+  it('whose note under the request can\'t be written ends nothing on that try, and the next try finishes it', async () => {
+    await optInAsPerson();
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      let failNext = true;
+      memoryTables.beforeWrite = (table, _op, entity) => {
+        if (failNext && table === 'IndexRequests' && entity.partitionKey.startsWith('stops:')) {
+          failNext = false;
+          throw new Error('storage down');
+        }
+      };
+      const view = await personClear(PERSON, 'stop');
+      memoryTables.beforeWrite = null;
+      expect(view).toEqual(expect.objectContaining({ state: 'not_cleared_yet', lastCode: 'stop_not_kept' }));
+      expect(await readStops(TENANT, OWNER)).toEqual([]);
+      expect(await isHeld(TENANT, MAILBOX)).toBe(true);
+
+      const now = Date.parse((await listRequests(TENANT))[0].lastTryAt ?? '');
+      await retryWaiting(TENANT, now + RETRY_INTERVAL_MS);
+      expect(await readStops(TENANT, OWNER)).toEqual([expect.objectContaining({ kind: 'stop', confirmed: true })]);
+      expect(await describeGrant(TENANT, OWNER)).toBeNull();
+      expect((await optInAsPerson()).result.outcome).toBe('accepted');
+    } finally {
+      errors.mockRestore();
+      memoryTables.beforeWrite = null;
+    }
+  });
+
+  it('whose tracking write fails just after the grant is ended leaves no stop pending for good once the index accepts', async () => {
+    await optInAsPerson();
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      // The first stop is written and the grant deleted; the write after it in
+      // IndexRequests (marking the stop finished here) fails.
+      memoryTables.beforeWrite = (table, _op, entity) => {
+        if (table === 'IndexRequests' && !entity.partitionKey.startsWith('stops:') && entity.rowKey.startsWith('clr_') && memoryTables.rows('IndexGrants').length === 0) {
+          throw new Error('storage down');
+        }
+      };
+      await expect(personClear(PERSON, 'stop')).resolves.toEqual(expect.objectContaining({ state: 'not_cleared_yet' }));
+      memoryTables.beforeWrite = null;
+      expect(await describeGrant(TENANT, OWNER)).toBeNull();
+      expect(index.sent('stop')).toHaveLength(0);
+
+      const now = Date.now() + RETRY_INTERVAL_MS;
+      await retryWaiting(TENANT, now);
+      const stops = await readStops(TENANT, OWNER);
+      expect(stops).toHaveLength(1);
+      expect(stops[0].confirmed).toBe(true);
+      expect((await optInAsPerson()).result.outcome).toBe('accepted');
+    } finally {
+      errors.mockRestore();
+      memoryTables.beforeWrite = null;
+    }
+  });
+
   it('leaves no hold behind when neither the request nor the release could be written: the retry round lets it go', async () => {
     memoryTables.beforeWrite = (table, _op, entity) => {
       if (table === 'IndexRequests' || entity.rowKey.startsWith('release_')) throw new Error('storage down');
@@ -778,6 +867,34 @@ describe('an accepted clear', () => {
     expect((await adminView(ADMIN_SESSION)).clears.map((c) => c.state)).toEqual(['done']);
   });
 
+  it('reaches every clear under way in turn, however many there are: an older one is not starved by newer ones', async () => {
+    const count = REFRESH_PER_LIST + 3;
+    const owners = Array.from({ length: count }, (_, i) => `00000000-0000-0000-0000-${String(i).padStart(12, '0')}`);
+    const ids: string[] = [];
+    for (const [i, owner] of owners.entries()) {
+      const v = await requestClear({ tenantId: TENANT, kind: 'rebuild', target: { kind: 'mailbox', owner }, requestedBy: { kind: 'administrator', id: ADMIN }, now: T0 + i * 1000 });
+      expect(v.state).toBe('under_way');
+      ids.push(v.requestId);
+    }
+    // The index has finished only the oldest one; the newer ones stay under way.
+    const oldest = `c-${ids[0]}`;
+    const asked: string[] = [];
+    const realStatus = index.clearStatus.bind(index);
+    index.clearStatus = async (input) => {
+      asked.push(input.clearId);
+      if (input.clearId === oldest) return realStatus(input);
+      const c = index.clears.get(input.clearId);
+      return c ? { ok: true, value: c } : { ok: false, kind: 'refused', code: 'not_found' };
+    };
+    const first = await clearViews(TENANT, null, T0 + 60_000);
+    expect(asked).toHaveLength(REFRESH_PER_LIST);
+    const second = await clearViews(TENANT, null, T0 + 120_000);
+    expect(new Set(asked).size).toBe(count);
+    const done = [...first, ...second].filter((v) => v.requestId === ids[0] && v.state === 'done');
+    expect(done.length).toBeGreaterThan(0);
+    expect((await clearViews(TENANT, null, T0 + 180_000)).find((v) => v.requestId === ids[0])).toEqual(expect.objectContaining({ state: 'done', countAfter: 0 }));
+  });
+
   it('ignores a status answer about another clear or request', async () => {
     await optInAsPerson();
     const view = await personClear(PERSON, 'rebuild');
@@ -834,6 +951,32 @@ describe('turning the feature off', () => {
       warn.mockRestore();
       memoryTables.beforeWrite = null;
     }
+  });
+
+  it('keeps sweeping after a sweep that succeeded: a grant or site written afterwards by a copy still on is ended too', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      delete process.env[INDEX_GRANTS_ENV];
+      await tick();
+      // A copy still running with the feature on, during the rollout, writes a grant and a site.
+      process.env[INDEX_GRANTS_ENV] = 'true';
+      await optInAsPerson();
+      await setAllowedSites(TENANT, [{ id: SITE, name: 'Deals' }]);
+      const { screenId } = await adminShowSiteScreen(ADMIN_SESSION, SITE, 'site_added');
+      await adminAgreeSite(ADMIN_SESSION, screenId, '90d', true);
+      delete process.env[INDEX_GRANTS_ENV];
+      expect(memoryTables.rows('IndexGrants')).toHaveLength(1);
+      expect(memoryTables.rows('IndexChosenSites')).toHaveLength(1);
+
+      await tick();
+      expect(memoryTables.rows('IndexGrants')).toHaveLength(0);
+      expect(memoryTables.rows('IndexChosenSites')).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
+    process.env[INDEX_GRANTS_ENV] = 'true';
+    expect(await describeGrant(TENANT, OWNER)).toBeNull();
+    expect(await readStops(TENANT, OWNER)).toEqual([expect.objectContaining({ kind: 'ended', reason: 'feature-off' })]);
   });
 
   it('writes nothing, and creates no table, in a deployment that never turned it on', async () => {

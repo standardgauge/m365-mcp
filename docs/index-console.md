@@ -199,9 +199,11 @@ response](incident-response.md#the-search-index) steps:
 **Turning `MCP_INDEX_GRANTS_ENABLED` off ends every grant.** The sync copy
 won't start with it off. The answering copy, when it starts with the setting
 off, ends every grant it finds, each with an `ended` row (`feature-off`) in the
-stop record, and removes every chosen site. It tries again every minute until
-that has succeeded, and logs `ALERT grants not ended with the feature off`
-each time it can't. Turning the setting back on brings nothing back: each
+stop record, and removes every chosen site. It does that again every minute
+for as long as the setting stays off, so a grant or site written after the
+first sweep by a copy still running with the setting on, during a rollout, is
+ended too. It logs `ALERT grants not ended with the feature off` each time it
+can't. Turning the setting back on brings nothing back: each
 person opts in again and an administrator picks sites again. The index isn't
 told, so use end all first when the index should also empty everything. A
 deployment that never turned the setting on has none of these tables, and

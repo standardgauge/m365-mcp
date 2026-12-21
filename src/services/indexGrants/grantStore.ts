@@ -295,13 +295,15 @@ export async function renewGrant(input: {
  * to read for the person (grantUse.ts); the answering copy never touches them.
  *
  * `coversThrough` lets a stop cover opt-ins newer than the grant this server
- * holds, as one the index reports does.
+ * holds, as one the index reports does. `stopId` names the stop row, for a
+ * caller that must find it again on a later try (a clear and stop); a row
+ * already written under that id stands as written.
  */
 export async function endGrant(
   tenantIdIn: string | undefined,
   ownerId: string,
   reason: EndReason,
-  opts: { coversThrough?: number; source?: 'server' | 'index'; now?: number } = {},
+  opts: { coversThrough?: number; source?: 'server' | 'index'; now?: number; stopId?: string } = {},
 ): Promise<{ ended: boolean; stopId: string }> {
   requireGrantsEnabled();
   const tenantId = grantTenant(tenantIdIn);
@@ -311,7 +313,7 @@ export async function endGrant(
   const coversThrough = Math.max(row ? Number(row.optInNumber) || 0 : 0, opts.coversThrough ?? 0);
   // Nothing to end and nothing the index needs to hear: no row to write.
   if (!row && kind === 'ended' && opts.coversThrough === undefined) return { ended: false, stopId: '' };
-  const stopId = await writeStop(tenantId, ownerId, { kind, reason, source: opts.source ?? 'server', coversThrough, grantId: row?.grantId }, now);
+  const stopId = await writeStop(tenantId, ownerId, { kind, reason, source: opts.source ?? 'server', coversThrough, grantId: row?.grantId, stopId: opts.stopId }, now);
   if (!row || Number(row.optInNumber) > coversThrough) return { ended: false, stopId };
   try {
     await (await table()).deleteEntity(tenantId, ownerId, { etag: row.etag });

@@ -1,4 +1,4 @@
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { getTableClient } from '../storageClient.js';
 import { GrantRefused, indexGrantsEnabled, requireGrantsEnabled } from './config.js';
 
@@ -89,11 +89,27 @@ export function resetStopRecordForTests(): void {
 export async function writeStop(
   tenantId: string,
   ownerId: string,
-  entry: { kind: StopKind; reason: string; source: StopSource; coversThrough: number; grantId?: string },
+  entry: { kind: StopKind; reason: string; source: StopSource; coversThrough: number; grantId?: string; stopId?: string },
   now: number = Date.now(),
 ): Promise<string> {
   requireGrantsEnabled();
   return appendStop(tenantId, ownerId, entry, now);
+}
+
+/** True for a well-formed stop id: the time it was written, then 16 hex digits. */
+export function isStopId(v: string): boolean {
+  return /^\d{15}_[0-9a-f]{16}$/.test(v);
+}
+
+/**
+ * The stop id one request gives one person, the same on every try, so a stop
+ * written by a try that failed after it is found again by the next one
+ * (indexConsole/requests.ts). Built from the request's own time and a hash of
+ * the request id and the person.
+ */
+export function stopIdFor(requestId: string, ownerId: string, requestedAtMs: number): string {
+  const at = Number.isSafeInteger(requestedAtMs) && requestedAtMs >= 0 ? requestedAtMs : 0;
+  return `${String(at).padStart(15, '0')}_${createHash('sha256').update(`${requestId}\n${ownerId}`).digest('hex').slice(0, 16)}`;
 }
 
 /**
@@ -108,11 +124,12 @@ export async function writeEndedWhileOff(tenantId: string, ownerId: string, entr
 async function appendStop(
   tenantId: string,
   ownerId: string,
-  entry: { kind: StopKind; reason: string; source: StopSource; coversThrough: number; grantId?: string },
+  entry: { kind: StopKind; reason: string; source: StopSource; coversThrough: number; grantId?: string; stopId?: string },
   now: number,
 ): Promise<string> {
   if (!Number.isSafeInteger(entry.coversThrough) || entry.coversThrough < 0) throw new Error('coversThrough must be a non-negative integer');
-  const stopId = `${String(now).padStart(15, '0')}_${randomBytes(8).toString('hex')}`;
+  if (entry.stopId !== undefined && !isStopId(entry.stopId)) throw new Error('not a stop id');
+  const stopId = entry.stopId ?? `${String(now).padStart(15, '0')}_${randomBytes(8).toString('hex')}`;
   try {
     await ensureTable();
     await getTableClient(TABLE).createEntity({
@@ -127,6 +144,8 @@ async function appendStop(
       ...(entry.grantId ? { grantId: entry.grantId } : {}),
     });
   } catch (err) {
+    // A stop id the caller chose is the same on every try: already there means an earlier try wrote it, and it stands as written.
+    if (entry.stopId !== undefined && statusOf(err) === 409) return stopId;
     throw new GrantRefused('record-unavailable', `the stop could not be recorded: ${err instanceof Error ? err.message : String(err)}`);
   }
   return stopId;
@@ -135,7 +154,7 @@ async function appendStop(
 /** Note that the index has recorded a pending stop. Adds a row; the stop row itself is never changed. */
 export async function confirmStop(tenantId: string, ownerId: string, stopId: string, now: number = Date.now()): Promise<void> {
   requireGrantsEnabled();
-  if (!/^\d{15}_[0-9a-f]{16}$/.test(stopId)) throw new Error('not a stop id');
+  if (!isStopId(stopId)) throw new Error('not a stop id');
   await ensureTable();
   try {
     await getTableClient(TABLE).createEntity({

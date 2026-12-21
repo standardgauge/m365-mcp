@@ -3,7 +3,7 @@ import { getTableClient } from '../storageClient.js';
 import { logAccess } from '../auditLog.js';
 import { GrantRefused, grantTenant, requireGrantsEnabled } from '../indexGrants/config.js';
 import { endGrant, listGrantOwners, type EndReason } from '../indexGrants/grantStore.js';
-import { confirmStop, readControl, releaseHold, writeHold } from '../indexGrants/stopRecord.js';
+import { confirmStop, readControl, releaseHold, stopIdFor, writeHold } from '../indexGrants/stopRecord.js';
 import { removeChosenSites } from './chosenSites.js';
 import { covers, indexConsoleCalls, type ClearKind, type ClearStatus, type IndexTarget, type Requester } from './indexCalls.js';
 
@@ -71,6 +71,8 @@ export interface WaitingRequest {
   backupExpiresAt: string | null;
   /** The index's own state for an accepted clear. */
   indexState: ClearStatus['state'] | null;
+  /** When the index was last asked for this accepted clear's counts, so the console asks for each in turn. */
+  refreshedAt: string | null;
 }
 
 /** What the console shows for one clear. */
@@ -170,6 +172,7 @@ function viewOf(e: RequestEntity): WaitingRequest | null {
     countAfter: num(e.countAfter),
     backupExpiresAt: str(e.backupExpiresAt),
     indexState,
+    refreshedAt: str(e.refreshedAt),
   };
 }
 
@@ -230,18 +233,29 @@ async function patch(tenantId: string, requestId: string, fields: Record<string,
 /**
  * End what a stop covers on this side, before anything is sent: the grants in
  * this server's stop record, and the chosen sites. Each per-person stop is
- * noted under the request as soon as it is written, to confirm once the index
- * accepts. Safe to run again after a failure part way: what was ended stays
- * ended, and what wasn't is ended now.
+ * noted under the request before it is written, under an id the request fixes,
+ * to confirm once the index accepts. Safe to run again after a failure part
+ * way: what was ended stays ended, what wasn't is ended now, and a stop an
+ * earlier try wrote is found under the same id rather than written again.
  */
 async function stopHere(tenantId: string, req: WaitingRequest): Promise<void> {
   const target = req.target;
   const reason: EndReason = req.requestedBy.kind === 'person' ? 'opted-out' : 'admin';
   const owners = target.kind === 'mailbox' ? [target.owner] : target.kind === 'firm' ? await listGrantOwners(tenantId) : [];
   const client = await table();
+  const requestedAtMs = Date.parse(req.requestedAt);
   for (const owner of owners) {
-    const { stopId } = await endGrant(tenantId, owner, reason);
-    if (stopId) await client.createEntity({ partitionKey: stopsPartition(tenantId, req.requestId), rowKey: `${owner}_${stopId}`, owner, stopId });
+    // The stop's id is fixed by the request and the person, and noted under
+    // the request before the stop is written. A try that fails anywhere after
+    // this leaves a note the next try finds again, so the stop it wrote is
+    // confirmed when the index accepts, rather than left pending for good.
+    const stopId = stopIdFor(req.requestId, owner, requestedAtMs);
+    try {
+      await client.createEntity({ partitionKey: stopsPartition(tenantId, req.requestId), rowKey: `${owner}_${stopId}`, owner, stopId });
+    } catch (err) {
+      if (statusOf(err) !== 409) throw err;
+    }
+    await endGrant(tenantId, owner, reason, { stopId });
   }
   if (target.kind === 'site') await removeChosenSites(tenantId, target.site);
   if (target.kind === 'firm') await removeChosenSites(tenantId, null);
@@ -318,7 +332,7 @@ export async function requestClear(input: {
     return toView({
       requestId, kind: input.kind, target: input.target, requestedBy: input.requestedBy, requestedAt: new Date(now).toISOString(),
       state: 'waiting', stoppedHere: input.kind !== 'stop', tries: 0, lastTryAt: null, lastCode: null, alertedAt: null,
-      clearId: null, record: null, countBefore: null, countAfter: null, backupExpiresAt: null, indexState: null,
+      clearId: null, record: null, countBefore: null, countAfter: null, backupExpiresAt: null, indexState: null, refreshedAt: null,
     });
   }
 }
@@ -489,7 +503,7 @@ function toView(r: WaitingRequest): ClearView {
  * yet, the index is asked for the counts now; if it can't answer, the last
  * counts it gave are shown.
  */
-export async function clearView(tenantIdIn: string | undefined, requestId: string): Promise<ClearView | null> {
+export async function clearView(tenantIdIn: string | undefined, requestId: string, now: number = Date.now()): Promise<ClearView | null> {
   requireGrantsEnabled();
   const tenantId = grantTenant(tenantIdIn);
   let req: WaitingRequest;
@@ -500,6 +514,8 @@ export async function clearView(tenantIdIn: string | undefined, requestId: strin
     throw err;
   }
   if (req.state === 'accepted' && req.clearId && toView(req).state !== 'done') {
+    // Noted before asking, so a clear the index can't answer for still takes its turn and goes to the back of the list.
+    await patch(tenantId, requestId, { refreshedAt: new Date(now).toISOString() }).catch(() => undefined);
     const outcome = await indexConsoleCalls().clearStatus({ clearId: req.clearId, requestId: req.requestId });
     // The answer is bound to this clear and this request (indexCalls.ts); it must also be the same kind of clear of the same target.
     if (outcome.ok && outcome.value.kind === req.kind && covers(outcome.value.target, req.target) && covers(req.target, outcome.value.target)) {
@@ -522,23 +538,26 @@ export const REFRESH_PER_LIST = 10;
 /**
  * The clears the console lists: those covering `target`, or every one when it
  * is null, newest first. Accepted clears that aren't done yet are refreshed
- * from the index (clearView), newest first and at most REFRESH_PER_LIST of
- * them, so the list moves from under way to done with its after-count and
- * backup expiry without opening each clear. One the index can't answer for
- * shows its last counts.
+ * from the index (clearView), at most REFRESH_PER_LIST of them each time, so
+ * the list moves from under way to done with its after-count and backup
+ * expiry without opening each clear. They take turns: the ones asked about
+ * longest ago (never, first) go first, and each is noted when asked, so every
+ * clear under way is reached however many there are. One the index can't
+ * answer for shows its last counts.
  */
-export async function clearViews(tenantIdIn: string | undefined, target: IndexTarget | null): Promise<ClearView[]> {
+export async function clearViews(tenantIdIn: string | undefined, target: IndexTarget | null, now: number = Date.now()): Promise<ClearView[]> {
   const requests = (await listRequests(tenantIdIn)).filter((r) => target === null || covers(r.target, target) || covers(target, r.target));
+  const turn = new Set(
+    requests
+      .filter((r) => toView(r).state === 'under_way' && r.clearId)
+      .sort((a, b) => (a.refreshedAt ?? '').localeCompare(b.refreshedAt ?? '') || a.requestedAt.localeCompare(b.requestedAt))
+      .slice(0, REFRESH_PER_LIST)
+      .map((r) => r.requestId),
+  );
   const views: ClearView[] = [];
-  let refreshed = 0;
   for (const r of requests) {
     const view = toView(r);
-    if (view.state === 'under_way' && r.clearId && refreshed < REFRESH_PER_LIST) {
-      refreshed++;
-      views.push((await clearView(tenantIdIn, r.requestId).catch(() => null)) ?? view);
-    } else {
-      views.push(view);
-    }
+    views.push(turn.has(r.requestId) ? ((await clearView(tenantIdIn, r.requestId, now).catch(() => null)) ?? view) : view);
   }
   return views;
 }

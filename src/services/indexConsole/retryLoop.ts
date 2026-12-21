@@ -14,22 +14,22 @@ import { retryWaiting, RETRY_INTERVAL_MS } from './requests.js';
  *
  * With grants off, enrolment answers nothing, and turning the feature off
  * ends every grant and removes every chosen site (threat review C8; C10, no
- * grants while off): at start, and every minute until it has once succeeded,
- * the tick ends any grant and site it finds. A deployment that never turned
- * the feature on has no tables, so nothing is created or written.
+ * grants while off): at start, and every minute for as long as it stays off,
+ * the tick ends any grant and site it finds. It keeps sweeping after a sweep
+ * that succeeded, because a copy still running with the feature on, during a
+ * rollout, can write a grant or a site after it. A deployment that never
+ * turned the feature on has no tables, so nothing is created or written.
  */
 
 export const OFF_ALERT_MARKER = 'ALERT grants not ended with the feature off';
 
 let timer: ReturnType<typeof setInterval> | null = null;
 let running = false;
-let offSwept = false;
 
 async function sweepWhileOff(): Promise<void> {
   try {
     const grants = await endEveryGrantWhileOff();
     const sites = await removeEveryChosenSiteWhileOff();
-    offSwept = true;
     if (grants || sites) console.warn(`[indexConsole] index grants are off: ended ${grants} grants and removed ${sites} chosen sites`);
   } catch (err) {
     console.error(`[indexConsole] ${OFF_ALERT_MARKER}, trying again in a minute:`, err instanceof Error ? err.message : String(err));
@@ -39,7 +39,6 @@ async function sweepWhileOff(): Promise<void> {
 export async function tick(): Promise<void> {
   if (running) return;
   if (!indexGrantsEnabled()) {
-    if (offSwept) return;
     running = true;
     try {
       await sweepWhileOff();
@@ -48,8 +47,6 @@ export async function tick(): Promise<void> {
     }
     return;
   }
-  // On again: the next time it is turned off, sweep again.
-  offSwept = false;
   running = true;
   try {
     await retryWaiting();
@@ -73,5 +70,4 @@ export function startIndexConsole(): void {
 export function stopIndexConsoleForTests(): void {
   if (timer) clearInterval(timer);
   timer = null;
-  offSwept = false;
 }
