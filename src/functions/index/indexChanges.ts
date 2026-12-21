@@ -2,6 +2,7 @@ import { app, HttpRequest, HttpResponseInit, InvocationContext } from '@azure/fu
 import { withSecurity } from '../../services/securityHeaders.js';
 import { logAccess } from '../../services/auditLog.js';
 import { authenticateSystem } from '../../services/indexChanges/auth.js';
+import type { SystemCredential } from '../../services/indexChanges/systems.js';
 import { parseChangeCall, takeChange, viewChange, type ChangeView } from '../../services/indexChanges/changes.js';
 import { ChangeRefused, indexChangesEnabled, MAX_BODY_BYTES, type ChangeRefusal } from '../../services/indexChanges/config.js';
 
@@ -71,9 +72,23 @@ function pathOf(request: HttpRequest): string {
   return new URL(request.url).pathname;
 }
 
-function auditRefusal(err: ChangeRefused, operation: string): void {
+/**
+ * Records a refused call. Once the request has proved a credential, the row
+ * names that system; before then there is no identity to name, and it reads
+ * `system`.
+ */
+function auditRefusal(err: ChangeRefused, operation: string, system: SystemCredential | null, resource = 'index changes'): void {
   try {
-    logAccess({ tenantId: process.env.AZURE_TENANT_ID ?? '', userId: 'system', userEmail: '', operation, resource: 'index changes', result: 'denied', reason: err.code, source: 'http' });
+    logAccess({
+      tenantId: process.env.AZURE_TENANT_ID ?? '',
+      userId: system?.systemId ?? 'system',
+      userEmail: '',
+      operation,
+      resource,
+      result: 'denied',
+      reason: system ? `${err.code}, system ${system.name}` : err.code,
+      source: 'http',
+    });
   } catch {
     // The refusal still goes back to the caller.
   }
@@ -81,10 +96,11 @@ function auditRefusal(err: ChangeRefused, operation: string): void {
 
 async function post(request: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> {
   if (!indexChangesEnabled()) return NOT_FOUND;
+  let system: SystemCredential | null = null;
   try {
     const body = await readBody(request);
     if (body === null) return { status: 413, jsonBody: { error: 'invalid_request', message: 'the body is too large' }, headers: NO_STORE };
-    const { system } = await authenticateSystem({ method: 'POST', path: pathOf(request), headers: request.headers, body });
+    ({ system } = await authenticateSystem({ method: 'POST', path: pathOf(request), headers: request.headers, body }));
     let parsed: unknown;
     try {
       parsed = JSON.parse(body.toString('utf8')) as unknown;
@@ -94,7 +110,7 @@ async function post(request: HttpRequest, context: InvocationContext): Promise<H
     return answer(await takeChange(system, parseChangeCall(parsed)));
   } catch (err) {
     if (err instanceof ChangeRefused) {
-      if (err.code !== 'unavailable') auditRefusal(err, 'index.change');
+      if (err.code !== 'unavailable') auditRefusal(err, 'index.change', system);
       return refused(err);
     }
     context.error('index changes error:', err instanceof Error ? err.message : String(err));
@@ -104,11 +120,27 @@ async function post(request: HttpRequest, context: InvocationContext): Promise<H
 
 async function get(request: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> {
   if (!indexChangesEnabled()) return NOT_FOUND;
+  const changeId = request.params.changeId ?? '';
+  let system: SystemCredential | null = null;
   try {
-    const { system } = await authenticateSystem({ method: 'GET', path: pathOf(request), headers: request.headers, body: Buffer.alloc(0) });
-    return { status: 200, jsonBody: await viewChange(system, request.params.changeId ?? ''), headers: NO_STORE };
+    ({ system } = await authenticateSystem({ method: 'GET', path: pathOf(request), headers: request.headers, body: Buffer.alloc(0) }));
+    const view = await viewChange(system, changeId);
+    logAccess({
+      tenantId: process.env.AZURE_TENANT_ID ?? '',
+      userId: system.systemId,
+      userEmail: '',
+      operation: 'index.change_status',
+      resource: `change ${changeId}`,
+      result: 'allowed',
+      reason: `request ${view.requestId}, system ${system.name}`,
+      source: 'http',
+    });
+    return { status: 200, jsonBody: view, headers: NO_STORE };
   } catch (err) {
-    if (err instanceof ChangeRefused) return refused(err);
+    if (err instanceof ChangeRefused) {
+      if (err.code !== 'unavailable') auditRefusal(err, 'index.change_status', system, `change ${changeId}`.slice(0, 200));
+      return refused(err);
+    }
     context.error('index changes error:', err instanceof Error ? err.message : String(err));
     return { status: 503, jsonBody: { error: 'unavailable', message: 'the call could not be read; try again' }, headers: NO_STORE };
   }

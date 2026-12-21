@@ -22,6 +22,8 @@
  *    aren't sent;
  *  - unusual volume alerts, once, and a concurrent burst over the threshold
  *    is counted in full and alerts once;
+ *  - every status lookup, accepted or refused, is in the audit log, and a
+ *    refused call names its system once the credential is proved;
  *  - with the feature off, both routes answer 404 and nothing is written;
  *    and the sync copy, which reads the setting itself, neither reads nor
  *    settles an ask already waiting and sends the index nothing.
@@ -338,6 +340,39 @@ describe('a credential\'s limits', () => {
     const res = await post(a, { requestId: 'leaver-0015', action: 'stop', targets: [MAILBOX] });
     expect((await look(a, res.body.changeId as string)).status).toBe(200);
     expect((await look(b, res.body.changeId as string)).status).toBe(404);
+  });
+});
+
+describe('the audit log', () => {
+  const settle = () => new Promise((r) => setImmediate(r));
+  const rows = (operation: string) => memoryTables.rows('auditLog').filter((r) => r.operation === operation).map((r) => [r.userId, r.result, r.resource, r.reason]);
+
+  it('records every status lookup, accepted or refused, with the system that made it', async () => {
+    const a = await issue(ALL);
+    const b = await issue(ALL);
+    const res = await post(a, { requestId: 'leaver-0016', action: 'stop', targets: [MAILBOX] });
+    const changeId = res.body.changeId as string;
+    expect((await look(a, changeId)).status).toBe(200);
+    expect((await look(b, changeId)).status).toBe(404);
+    expect((await look(a, 'not-a-change')).status).toBe(404);
+    const path = `/api/index/changes/${changeId}`;
+    const unsigned = await invoke('indexChangesStatus', request('GET', path, { ...signedHeaders(a, 'GET', path, ''), 'x-index-signature': `v1=${'A'.repeat(43)}` }, ''));
+    expect(unsigned.status).toBe(401);
+    await settle();
+    expect(rows('index.change_status')).toEqual(expect.arrayContaining([
+      [a.id, 'allowed', `change ${changeId}`, 'request leaver-0016, system offboarding'],
+      [b.id, 'denied', `change ${changeId}`, 'not_found, system offboarding'],
+      [a.id, 'denied', 'change not-a-change', 'not_found, system offboarding'],
+      ['system', 'denied', `change ${changeId}`, 'unauthenticated'],
+    ]));
+    expect(rows('index.change_status')).toHaveLength(4);
+  });
+
+  it('names the system on a call it refuses once the credential is proved', async () => {
+    const s = await issue({ actions: ['check'], mailboxes: 'any', sites: [] });
+    expect((await post(s, { requestId: 'reorg-0017', action: 'rebuild', targets: [MAILBOX] })).status).toBe(403);
+    await settle();
+    expect(rows('index.change')).toEqual([[s.id, 'denied', 'index changes', 'action_not_allowed, system offboarding']]);
   });
 });
 
