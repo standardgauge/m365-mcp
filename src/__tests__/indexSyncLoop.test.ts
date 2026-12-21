@@ -389,6 +389,23 @@ describe('one work', () => {
     expect(sources.map((s) => s.body)).toEqual([expect.objectContaining({ part: 0, last: true, overLimit: true, sources: [] })]);
     expect(r.index.callsFor(o, 'write')).toEqual([]);
   });
+
+  it('a folder list Graph answered malformed sends no source list and writes nothing', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o);
+    const real = r.deps.openGrant;
+    r.deps.openGrant = async (x, n) => ({
+      ...(await real(x, n)),
+      listFolders: async () => {
+        throw new ChangeFeedRefused('graph-malformed', 'Graph returned a folder with no id');
+      },
+    });
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'dropped', why: 'sources:graph-malformed' });
+    expect(r.index.callsFor(o)).toEqual([]);
+    expect(r.index.partitions.get(o)!.whole).toBeNull();
+  });
 });
 
 describe('a target stopped on this server is never read', () => {
@@ -814,6 +831,42 @@ describe('two copies running together', () => {
     expect(await first).toEqual({ outcome: 'halted', why: 'hold' });
     expect(box.reads.length).toBe(before.reads);
     expect(r.index.calls.length).toBe(before.calls);
+  });
+
+  it('a hold the index ends early ends the source list too: a slow folder list sends nothing after it', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { a: ['m1'], b: ['m2'] });
+    const work = await dueWork(r);
+    // Held for two minutes rather than ten (an early handoff, or the two clocks apart), so the
+    // loop's own end is a minute in: well before the source list's usual limit.
+    const short: Work = { ...work, heldUntil: new Date(r.clock.now + 120_000).toISOString() };
+    box.onRead = (op) => {
+      if (op === 'folders') r.clock.now += 90_000;
+    };
+    expect(await processWork(short, r.deps, newTagState())).toEqual({ outcome: 'halted', why: 'hold' });
+    expect(box.reads).toEqual(['folders']);
+    expect(r.index.callsFor(o)).toEqual([]);
+  });
+
+  it('no folder is listed once the hold the index named is within the margin', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o);
+    const work = await dueWork(r);
+    let listed = false;
+    const openGrant = r.deps.openGrant;
+    r.deps.openGrant = async (who, optIn) => {
+      const session = await openGrant(who, optIn);
+      // The grant took long enough to open that the hold is now inside its last minute.
+      r.clock.now += 70_000;
+      return { ...session, listFolders: async (limit) => ((listed = true), session.listFolders(limit)) };
+    };
+    const short: Work = { ...work, heldUntil: new Date(r.clock.now + 120_000).toISOString() };
+    expect(await processWork(short, r.deps, newTagState())).toEqual({ outcome: 'halted', why: 'hold' });
+    expect(listed).toBe(false);
+    expect(box.reads).toEqual([]);
+    expect(r.index.callsFor(o)).toEqual([]);
   });
 
   it('a write under a lease the index handed out again is refused, and the work stops', async () => {

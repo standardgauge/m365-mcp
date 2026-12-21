@@ -32,7 +32,8 @@ forward on its image alone.
   `MCP_INDEX_SYNC_LOOP_ENABLED=true`, and only ever in the sync-only copy. It
   asks an outside index's writer what is due, opens the person's index grant
   only when it carries the opt-in number the index named, sends the whole list
-  of folders it walks after policy, answers the index's check pass, and sends
+  of folders it walks after policy (a folder page Graph answers malformed
+  refuses the whole list, rather than leave a folder off it), answers the index's check pass, and sends
   each changed folder as clean chunks with its cursor and the tag list
   version. It calls the writer with the sync copy's own managed identity at a
   private address only: the image refuses to start when the writer's address

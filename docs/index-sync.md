@@ -43,7 +43,9 @@ its newest for the partition, or whose hold has ended. In order, the loop:
    the person's mail indexing switch, Junk Email, Deleted Items and Drafts left
    out, and the folder's name not on the mail deny list. Nothing inside an
    excluded or denied folder is listed, not even its children. A rule that
-   can't be read refuses the list rather than send one short by a folder. A
+   can't be read refuses the list rather than send one short by a folder, and
+   so does a Graph answer that can't be read whole: a page with no list of
+   folders, or a folder with no id, no name or no child count. A
    mailbox with more than 50,000 folders sends only the marker that says so.
 4. **Runs the check pass.** For each item the index asked about, the batch
    check answers allowed, removed or try again, as the grant's owner. An item
@@ -113,7 +115,9 @@ Four things keep two copies, or two workers in one copy, apart:
   or whose hold has ended, is refused and stores nothing.
 - **The loop's own deadline.** It stops starting reads and writes a minute
   before the hold ends, by its own clock, so it never reads a partition the
-  index may already have handed to someone else.
+  index may already have handed to someone else. The hold's end is the earlier
+  of ten minutes from the handing out and the `heldUntil` the index named, and
+  the source list's own shorter limit never runs past it.
 - **The grant's lease.** Only the process holding a grant's lease reads that
   mailbox ([index change feed](index-change-feed.md#rate)). The folder list,
   the batch read and the batch check now take it too, as the change feed

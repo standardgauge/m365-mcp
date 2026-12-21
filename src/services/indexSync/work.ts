@@ -157,7 +157,11 @@ class WorkRun {
     this.receivedAt = deps.now();
     const holdEnd = Math.min(this.receivedAt + WRITER_LIMITS.holdSeconds * 1000, Date.parse(work.heldUntil));
     this.deadline = holdEnd - HOLD_MARGIN_MS;
-    this.sourcesDeadline = this.receivedAt + (WRITER_LIMITS.sourceListSeconds - WRITER_LIMITS.sourcePartSeconds) * 1000 - SOURCES_MARGIN_MS;
+    // The list has its own, shorter limit, but never outlives the hold: a heldUntil earlier than usual ends both.
+    this.sourcesDeadline = Math.min(
+      this.deadline,
+      this.receivedAt + (WRITER_LIMITS.sourceListSeconds - WRITER_LIMITS.sourcePartSeconds) * 1000 - SOURCES_MARGIN_MS,
+    );
   }
 
   /** Before every read and every call: the loop stopping, the switch, the setting and the hold. */

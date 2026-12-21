@@ -19,7 +19,10 @@
  *
  * Every rule is read strictly: one that can't be read refuses the whole list
  * (`policy-unavailable`) rather than send a list judged without it, because a
- * list that is short by a folder reads to the index as that folder gone.
+ * list that is short by a folder reads to the index as that folder gone. Graph's
+ * answer is read the same way: a page with no `value` array, or a folder with
+ * no id, no name or an unreadable child count, refuses the whole list
+ * (`graph-malformed`) rather than leave that folder off it.
  */
 
 import { GraphError } from '@microsoft/microsoft-graph-client';
@@ -41,9 +44,28 @@ export type MailSourceList =
   | { overLimit: true };
 
 interface FolderRow {
-  id?: unknown;
-  displayName?: unknown;
-  childFolderCount?: unknown;
+  id: string;
+  displayName: string;
+  childFolderCount: number;
+}
+
+function malformed(detail: string): ChangeFeedRefused {
+  return new ChangeFeedRefused('graph-malformed', detail);
+}
+
+/** A page's rows, every one whole, or a refusal. Never a shorter list. */
+function rowsOf(page: unknown): FolderRow[] {
+  const value = (page as { value?: unknown } | null)?.value;
+  if (!Array.isArray(value)) throw malformed('Graph returned a folder page with no value list');
+  return value.map((row: unknown) => {
+    const r = (row ?? {}) as { id?: unknown; displayName?: unknown; childFolderCount?: unknown };
+    if (typeof r.id !== 'string' || r.id === '') throw malformed('Graph returned a folder with no id');
+    if (typeof r.displayName !== 'string' || r.displayName === '') throw malformed('Graph returned a folder with no name');
+    // The count is selected, so a folder without one would hide its children from the list.
+    const count = r.childFolderCount;
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) throw malformed('Graph returned a folder with an unreadable child count');
+    return { id: r.id, displayName: r.displayName, childFolderCount: count };
+  });
 }
 
 async function strictly<T>(what: string, read: () => Promise<T>): Promise<T> {
@@ -64,7 +86,7 @@ async function* pages(graph: GraphLike, path: string): AsyncGenerator<FolderRow[
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let page: any = await graph.api(path).select('id,displayName,childFolderCount').top(PAGE_SIZE).get();
   for (;;) {
-    yield Array.isArray(page?.value) ? (page.value as FolderRow[]) : [];
+    yield rowsOf(page);
     const next = page?.['@odata.nextLink'];
     if (typeof next !== 'string' || next === '') return;
     if (!next.startsWith('https://graph.microsoft.com/v1.0/')) throw new ChangeFeedRefused('link-refused', 'Graph returned a folder link off its own host');
@@ -97,14 +119,13 @@ export async function listMailSources(
     try {
       for await (const rows of pages(graph, path)) {
         for (const row of rows) {
-          if (typeof row.id !== 'string' || row.id === '' || seen.has(row.id)) continue;
+          if (seen.has(row.id)) continue;
           seen.add(row.id);
           if (isExcludedFolder(bounds, row.id)) continue;
-          const name = typeof row.displayName === 'string' ? row.displayName : '';
-          if (!name || matchesDenyList(name, denied)) continue;
+          if (matchesDenyList(row.displayName, denied)) continue;
           kept.push(row.id);
           if (kept.length > limit) return { overLimit: true };
-          if (typeof row.childFolderCount === 'number' && row.childFolderCount > 0) {
+          if (row.childFolderCount > 0) {
             queue.push(`/me/mailFolders/${encodeGraphId(row.id, 'folderId')}/childFolders`);
           }
         }

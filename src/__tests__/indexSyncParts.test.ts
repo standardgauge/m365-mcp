@@ -168,7 +168,8 @@ describe('the folder list', () => {
           const all = tree[key];
           if (!all) throw Object.assign(new Error('not found'), { statusCode: 404 });
           const start = Number(skip ?? 0);
-          const page: Record<string, unknown> = { value: all.slice(start, start + pageSize) };
+          // Graph returns every selected field; a folder with no children says 0.
+          const page: Record<string, unknown> = { value: all.slice(start, start + pageSize).map((f) => ({ childFolderCount: 0, ...f })) };
           if (start + pageSize < all.length) page['@odata.nextLink'] = `https://graph.microsoft.com/v1.0${key}?skip=${start + pageSize}`;
           return page;
         };
@@ -221,6 +222,50 @@ describe('the folder list', () => {
     const err = await listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 10 }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ChangeFeedRefused);
     expect((err as ChangeFeedRefused).reason).toBe('policy-unavailable');
+  });
+});
+
+describe('a folder page Graph answered with but this server can\'t read whole', () => {
+  // The list is authoritative: one short by a folder tells the index that folder is gone.
+  const bounds = { excludedFolderIds: new Set<string>(), receivedOnOrAfter: '2026-01-01T00:00:00Z' };
+  function graphAnswering(pagesByPath: Record<string, unknown>): { api(path: string): unknown } {
+    return {
+      api(path: string) {
+        const chain: Record<string, unknown> = {};
+        chain.select = () => chain;
+        chain.top = () => chain;
+        chain.get = async () => pagesByPath[path];
+        return chain;
+      },
+    };
+  }
+  const good = { id: 'inbox', displayName: 'Inbox', childFolderCount: 0 };
+  const shapes: Array<[string, unknown]> = [
+    ['no value list', {}],
+    ['a value that is not a list', { value: { id: 'inbox' } }],
+    ['an empty body', null],
+    ['a row that is not an object', { value: [good, 'archive'] }],
+    ['a folder with no id', { value: [good, { displayName: 'Archive', childFolderCount: 0 }] }],
+    ['a folder with an empty id', { value: [good, { id: '', displayName: 'Archive', childFolderCount: 0 }] }],
+    ['a folder with no name', { value: [good, { id: 'archive', childFolderCount: 0 }] }],
+    ['a folder whose name is not text', { value: [good, { id: 'archive', displayName: 7, childFolderCount: 0 }] }],
+    ['a folder with no child count', { value: [good, { id: 'archive', displayName: 'Archive' }] }],
+    ['a folder with a negative child count', { value: [good, { id: 'archive', displayName: 'Archive', childFolderCount: -1 }] }],
+    ['a folder with a child count that is not a whole number', { value: [good, { id: 'archive', displayName: 'Archive', childFolderCount: '2' }] }],
+  ];
+
+  it.each(shapes)('refuses the whole list on %s', async (_what, page) => {
+    const err = await listMailSources(graphAnswering({ '/me/mailFolders': page }) as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ChangeFeedRefused);
+    expect((err as ChangeFeedRefused).reason).toBe('graph-malformed');
+  });
+
+  it('refuses it on a malformed child page too, rather than leaving that folder\'s children off', async () => {
+    const graph = graphAnswering({
+      '/me/mailFolders': { value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 1 }] },
+      '/me/mailFolders/inbox/childFolders': { value: 'nope' },
+    });
+    await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
   });
 });
 
