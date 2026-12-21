@@ -128,6 +128,26 @@ the deploy doesn't touch it.
 
 It costs one always-on replica at 0.5 vCPU and 1 GiB.
 
+### Default deny entries
+
+The sync copy carries the answering app's default deny settings
+(`DEFAULT_MAIL_DENY_FOLDERS`, `DEFAULT_SHAREPOINT_DENY_PATHS`,
+`DEFAULT_BLOCKED_SENSITIVITY_LABELS`, read by `src/services/denyList.ts`).
+Each template declares them once, as `defaultDenyEnv`, and passes that one
+value to both apps: `infra/main.bicep` denies the `Finance`, `HR`, `Legal`,
+`IR` and `Management` mail folders, `infra/container-app.bicep` sets none.
+
+They have to match. The [change feed](index-change-feed.md) reads through
+grants in the sync copy and applies the sync copy's own defaults, so a folder
+the answering app denied by default and the sync copy didn't would be readable
+through a grant. The defaults also feed the policy revision's digest; two
+copies with different defaults would each raise the revision after the other's
+restart.
+
+A deployment that changes the defaults by hand (`az containerapp update
+--set-env-vars`, [go-live step 8.6](customer-go-live.md)) sets the same values
+on both apps, `<containerAppName>` and `<containerAppName>-sync`.
+
 ## What keeps the two apart
 
 | Holds | Where |
@@ -144,6 +164,7 @@ It costs one always-on replica at 0.5 vCPU and 1 GiB.
 | The storage identity is declared only in `infra/sync-copy.bicep`, named exactly `'${appName}-sync-storage'`, and every Azure role the module assigns goes to it, never to the Graph identity. | the same check |
 | In the evaluated templates, the storage identity holds exactly one role per table in the list above, scoped to that table, the right role for each, plus Key Vault Secrets User on the grant key secret alone. A role on the account, the vault, any other table, or on `mcpSessions`, `mcpMsalCache` or `mcpInstallNonces` fails, and so does a missing one. Its id appears in no resource but the sync app and those roles, and the Graph identity holds no Azure role. `infra/sync-tables.json` must name exactly the tables the check holds. | the same check, on `infra/snapshots/` and `infra/sync-tables.json` |
 | The code, the template and the check have the same list, and the grant module touches exactly the listed tables (with the site module's), writing only the read-write ones. | `src/__tests__/syncTables.test.ts`; `src/__tests__/indexGrants.test.ts`, "the tables the sync copy uses", which runs a grant's whole life in sync mode and records every table read and written |
+| The sync app carries exactly the answering app's default deny entries, in `main` and `container-app`, and no template names a default setting outside its one `defaultDenyEnv` value. | `src/__tests__/syncCopyDefaultsInvariant.test.ts`, on `infra/snapshots/` and the template source |
 | The same holds in what the templates evaluate to, not only in how they're written. `infra/snapshots/` has `main` and `container-app` evaluated offline by `bicep snapshot` with every option at its default and with `syncCopy` on. Turning `syncCopy` on must add exactly the sync app, its two identities, the grant key secret, the sync tables and the storage identity's roles, and leave every other resource unchanged, and the Graph identity's resource id must appear in no other resource: nothing else carries it, grants to it or reads it. No snapshot may hold a Graph or `Microsoft.Resources` resource or an app role assignment. Bicep has already resolved every symbol, condition, module and `resourceId()` there, and types, keys and ids are compared without regard to case, so this half doesn't depend on reading Bicep source correctly. | the same check, on `infra/snapshots/*.snapshot.json`; CI's *Template Snapshots* job fails when a template no longer evaluates to its committed snapshot |
 
 `src/__tests__/syncIdentityCheck.test.ts` runs the check against copies of the

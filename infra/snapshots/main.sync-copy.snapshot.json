@@ -1165,6 +1165,10 @@
                 {
                   "name": "WEBSITE_NODE_DEFAULT_VERSION",
                   "value": "~22"
+                },
+                {
+                  "name": "DEFAULT_MAIL_DENY_FOLDERS",
+                  "value": "Finance,HR,Legal,IR,Management"
                 }
               ],
               "image": "[format('{0}/{1}:{2}', reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ContainerRegistry/registries/m365mcpacr', '2023-07-01').loginServer, 'm365-mcp', 'latest')]",

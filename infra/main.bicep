@@ -134,6 +134,20 @@ var companionNsgName = '${appName}-companion-nsg'
 // src/__tests__/containerPortInvariant.test.ts holds its port to the image's.
 var probes = loadJsonContent('probes.json')
 
+// Server-side default deny entries (src/services/denyList.ts), enforced on top
+// of the admin-managed tables: unreachable before an admin seeds them, and
+// clearing a table can't un-deny them. This template denies sensitive Outlook
+// mail folders, matched case-insensitively by folder display name.
+// The answering app and the sync copy both take this one value. The change
+// feed reads through grants in the sync copy and applies the sync copy's own
+// defaults, so a default the answering app enforced and the sync copy lacked
+// would be readable through a grant, and the two copies' policy revision
+// digests would differ (docs/sync-copy.md). syncCopyDefaultsInvariant.test.ts
+// holds the two equal in the snapshots.
+var defaultDenyEnv = [
+  { name: 'DEFAULT_MAIL_DENY_FOLDERS', value: 'Finance,HR,Legal,IR,Management' }
+]
+
 // Storage Table Data Contributor: read and write entities and create tables.
 // The runtime identity's only role on the storage account.
 var storageTableDataContributorRoleId = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
@@ -552,7 +566,7 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
             memory: '1Gi'
           }
           probes: probes
-          env: [
+          env: concat([
             { name: 'AZURE_CLIENT_ID',                 secretRef: 'azure-client-id' }
             { name: 'AZURE_CLIENT_SECRET',              secretRef: 'azure-client-secret' }
             { name: 'AZURE_TENANT_ID',                  secretRef: 'azure-tenant-id' }
@@ -578,13 +592,7 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
             { name: 'SETTINGS_BACKUP_RETENTION_DAYS',   value: string(settingsBackup.outputs.retentionDays) }
             { name: 'FUNCTIONS_EXTENSION_VERSION',      value: '~4' }
             { name: 'WEBSITE_NODE_DEFAULT_VERSION',     value: '~22' }
-            //: server-side default deny list for sensitive Outlook
-            // mail folders. Enforced on top of the admin-managed table so these
-            // folders are unreachable even before an admin seeds it and can't be
-            // un-denied by clearing the table. Matched case-insensitively by
-            // folder display name (see src/services/denyList.ts).
-            { name: 'DEFAULT_MAIL_DENY_FOLDERS',        value: 'Finance,HR,Legal,IR,Management' }
-          ]
+          ], defaultDenyEnv)
         }
       ]
       scale: {
@@ -629,6 +637,7 @@ module syncCopyApp 'sync-copy.bicep' = if (syncCopy) {
     storageAccountName: storageAccount.name
     tablesCreatedByCaller: ['GlobalDenyList', 'UserDenyList', 'serviceSettings']
     keyVaultName: keyVault.outputs.vaultName
+    defaultDenyEnv: defaultDenyEnv
     // The sync copy holds neither session store key, so it can't check this
     // itself; refuse the deployment instead. sameKey compares the keys as the
     // code decodes them, so `AA…` and `aa…` count as the same key.
