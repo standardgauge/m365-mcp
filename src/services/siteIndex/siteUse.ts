@@ -91,21 +91,59 @@ async function audit(tenantId: string, operation: string, resource: string): Pro
   }
 }
 
-/** The site's own drive ids, as Graph lists them to the identity. */
-async function siteDrives(raw: GraphLike, siteId: string): Promise<Set<string>> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let res: any;
+/** Most pages of the site's drive list one cycle follows before it refuses the site. */
+const MAX_DRIVE_PAGES = 50;
+
+function drivePath(url: string): string | null {
   try {
-    res = await restrictToSite(raw, siteId, null).api(`/sites/${encodeGraphId(siteId, 'siteId')}/drives`).select('id').get();
-  } catch (err) {
-    if (err instanceof SiteRefused) throw err;
-    const status = (err as { statusCode?: number } | null)?.statusCode;
-    if (status === 403 || status === 404) throw new SiteRefused('site-not-granted', 'Graph refuses the site to the identity; grant it first');
-    throw new SiteRefused('record-unavailable', `the site's drives could not be listed (${status ?? 'error'})`);
+    return decodeURIComponent(new URL(url, 'https://graph.microsoft.com').pathname).replace(/^\/v1\.0(?=\/)/, '');
+  } catch {
+    return null;
   }
+}
+
+/**
+ * The site's own drive ids, as Graph lists them to the identity. The list is a
+ * Graph collection and may come in pages (https://learn.microsoft.com/en-us/graph/paging):
+ * every `@odata.nextLink` is followed until a page arrives without one. A list
+ * that can't be proved complete refuses the site, since the administrator
+ * confirmed that everything in it is indexed: a page without a `value` list, a
+ * drive without an id, a next link that leaves the list or repeats a page, and
+ * a walk that runs out of pages.
+ */
+async function siteDrives(raw: GraphLike, siteId: string): Promise<Set<string>> {
+  const client = restrictToSite(raw, siteId, null);
+  const first = `/sites/${encodeGraphId(siteId, 'siteId')}/drives`;
+  const collection = drivePath(first);
+  const incomplete = (why: string) => new SiteRefused('record-unavailable', `the site's drives could not be listed in full: ${why}`);
   const ids = new Set<string>();
-  for (const d of Array.isArray(res?.value) ? res.value : []) if (typeof d?.id === 'string' && d.id) ids.add(d.id);
-  return ids;
+  const seen = new Set<string>();
+  let next: string = first;
+  for (let page = 0; page < MAX_DRIVE_PAGES; page++) {
+    seen.add(next);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let res: any;
+    try {
+      res = page === 0 ? await client.api(first).select('id').get() : await client.api(next).get();
+    } catch (err) {
+      if (err instanceof SiteRefused) throw err;
+      const status = (err as { statusCode?: number } | null)?.statusCode;
+      if (status === 403 || status === 404) throw new SiteRefused('site-not-granted', 'Graph refuses the site to the identity; grant it first');
+      throw new SiteRefused('record-unavailable', `the site's drives could not be listed (${status ?? 'error'})`);
+    }
+    if (!Array.isArray(res?.value)) throw incomplete(`page ${page + 1} has no value list`);
+    for (const d of res.value) {
+      if (typeof d?.id !== 'string' || !d.id) throw incomplete(`page ${page + 1} has a drive without an id`);
+      ids.add(d.id);
+    }
+    const link: unknown = res['@odata.nextLink'];
+    if (link === undefined || link === null) return ids;
+    if (typeof link !== 'string' || !link.startsWith('https://graph.microsoft.com/v1.0/')) throw incomplete(`page ${page + 1} has a next link that isn't Graph v1.0`);
+    if (drivePath(link) !== collection) throw incomplete(`page ${page + 1}'s next link leaves the drive list`);
+    if (seen.has(link)) throw incomplete(`page ${page + 1}'s next link repeats a page already read`);
+    next = link;
+  }
+  throw incomplete(`still paging after ${MAX_DRIVE_PAGES} pages`);
 }
 
 async function requireChosenAndAllowed(tenantId: string, siteId: string, now: number): Promise<void> {

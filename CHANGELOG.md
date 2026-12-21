@@ -139,10 +139,13 @@ forward on its image alone.
   refuses every shared site. An audit row naming the site is written before
   every Graph read of a chosen site or the proof site, the drive list and each
   proof file included, and a row that can't be written refuses the read.
+  A picked site's drive list is followed through every Graph page, and a list
+  that can't be proved complete refuses the site.
   `scripts/site-identity.js` grants and removes one
   site with an administrator's own sign-in and audits every Graph permission,
   site grant and Exchange assignment the identity holds against the picked
-  sites ([docs/site-identity-script.md](docs/site-identity-script.md)). With
+  sites ([docs/site-identity-script.md](docs/site-identity-script.md)), failing
+  rather than passing on a Graph list it couldn't read through to its last page. With
   it off the routes, the tool list and the templates' output are unchanged.
   The README and [what an agent can never do](docs/what-an-agent-can-never-do.md)
   now state the application permission a deployment has when it is on.

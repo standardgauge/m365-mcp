@@ -55,6 +55,22 @@ const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 class ScriptError extends Error {}
 
+/** Most pages one collection read follows before it gives up and fails. */
+const MAX_PAGES = 1000;
+
+function isRecord(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+/** A Graph URL's decoded path, which a collection's next links keep. */
+function pathOf(url) {
+  try {
+    return decodeURIComponent(new URL(url).pathname);
+  } catch {
+    return null;
+  }
+}
+
 /** A small Graph client over `fetchImpl`, with the token held in the closure. */
 function createGraph(token, fetchImpl = fetch) {
   async function call(method, path, body) {
@@ -80,15 +96,34 @@ function createGraph(token, fetchImpl = fetch) {
     get: (path) => call('GET', path),
     post: (path, body) => call('POST', path, body),
     del: (path) => call('DELETE', path),
+    /**
+     * Every row of a Graph collection. A collection is complete only when a
+     * page arrives without `@odata.nextLink` (https://learn.microsoft.com/en-us/graph/paging),
+     * so anything that can't prove that throws instead of returning what it
+     * has: a page without a `value` list or with a row that isn't a record, a
+     * next link that isn't a string, leaves the collection or repeats one
+     * already read, and a walk that runs out of pages.
+     */
     async getAll(path) {
       const out = [];
+      const collection = pathOf(`${GRAPH}${path}`);
+      const seen = new Set();
       let next = path;
-      for (let page = 0; next && page < 1000; page++) {
+      for (let page = 0; page < MAX_PAGES; page++) {
+        seen.add(next);
         const json = await call('GET', next);
-        if (Array.isArray(json?.value)) out.push(...json.value);
-        next = json?.['@odata.nextLink'] ?? null;
+        const what = `GET ${path.split('?')[0]}`;
+        if (!Array.isArray(json?.value)) throw new ScriptError(`${what}: page ${page + 1} has no value list; the collection can't be read in full`);
+        if (!json.value.every(isRecord)) throw new ScriptError(`${what}: page ${page + 1} has a row that isn't a record`);
+        out.push(...json.value);
+        const link = json['@odata.nextLink'];
+        if (link === undefined || link === null) return out;
+        if (typeof link !== 'string' || !link.startsWith(`${GRAPH}/`)) throw new ScriptError(`${what}: page ${page + 1} has a next link that isn't Graph v1.0`);
+        if (pathOf(link) !== collection) throw new ScriptError(`${what}: page ${page + 1}'s next link leaves the collection`);
+        if (seen.has(link)) throw new ScriptError(`${what}: page ${page + 1}'s next link repeats a page already read`);
+        next = link;
       }
-      return out;
+      throw new ScriptError(`GET ${path.split('?')[0]}: still paging after ${MAX_PAGES} pages; the collection can't be read in full`);
     },
   };
 }
@@ -252,7 +287,6 @@ function parseExchange(text, appIds, now) {
   }
   // A collection that is missing or isn't a list of records means the
   // inventory didn't look, not that it found nothing: it fails the audit.
-  const isRecord = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
   const list = (name, ok) => {
     const value = json?.[name];
     if (!Array.isArray(value)) {
