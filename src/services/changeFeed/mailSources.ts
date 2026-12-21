@@ -23,10 +23,13 @@
  * answer is read the same way: a page with no `value` array, or a folder with
  * no id, no name or an unreadable child count, refuses the whole list
  * (`graph-malformed`) rather than leave that folder off it. So does a
- * continuation that is there but unusable (not a string, empty, or one the
- * walk was already given), or a walk that runs past its page bound: a list
- * cut short by a bad link is as wrong as one with a bad row, and a link that
- * repeats would otherwise be followed for ever.
+ * continuation that is there but is not proved to be the next page of the
+ * listing being paged (null, not a string, empty, another listing, no paging
+ * position, or a position that repeats, goes back or skips ahead), or a walk
+ * that runs past its page bound: a list cut short by a bad link is as wrong as
+ * one with a bad row, a link that repeats would otherwise be followed for ever,
+ * and a link into another listing, or back to this one's start, would read
+ * other folders as the rest of this one.
  *
  * `beforePage`, when given, runs before every page is requested, the first
  * and each continuation alike, so a caller's deadline or stop ends the walk
@@ -46,6 +49,9 @@ import type { GraphLike } from './immutableIds.js';
 /** Folders per Graph page. */
 const PAGE_SIZE = 100;
 
+const GRAPH_ORIGIN = 'https://graph.microsoft.com';
+const GRAPH_BASE = `${GRAPH_ORIGIN}/v1.0`;
+
 export type MailSourceList =
   | { overLimit: false; folderIds: string[] }
   /** More folders than `limit` pass policy. No ids: the index is told the list is over its limit and nothing else. */
@@ -55,6 +61,10 @@ interface FolderRow {
   id: string;
   displayName: string;
   childFolderCount: number;
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 function malformed(detail: string): ChangeFeedRefused {
@@ -89,9 +99,9 @@ function statusOf(err: unknown): number | undefined {
   return (err as { statusCode?: number } | null)?.statusCode;
 }
 
-/** What one walk shares across its listings: the links followed, the pages read, and the caller's check. */
+/** What one walk shares across its listings: the listings read, the pages read, and the caller's check. */
 interface Walk {
-  readonly links: Set<string>;
+  readonly listings: Set<string>;
   pagesLeft: number;
   readonly beforePage: () => Promise<void>;
 }
@@ -103,19 +113,105 @@ async function readPage(walk: Walk, read: () => Promise<unknown>): Promise<unkno
   return read();
 }
 
-/** Every page of a folder listing. Only Graph's own continuation is followed, and each one once. */
-async function* pages(graph: GraphLike, path: string, walk: Walk): AsyncGenerator<FolderRow[]> {
+/** Which listing a folder path names: the top-level list, or one folder's children. */
+type Listing = { folder: null } | { folder: string };
+
+function keyOf(listing: Listing): string {
+  return listing.folder === null ? 'root' : `children:${listing.folder}`;
+}
+
+/** A Graph URL split into the listing its path names (null for anything else) and its query. */
+function parseLink(link: string, ownerId: string): { listing: Listing; query: URLSearchParams } | null {
+  let segments: string[];
+  let query: URLSearchParams;
+  try {
+    const u = new URL(link);
+    if (u.origin !== GRAPH_ORIGIN || u.username || u.password || u.port || u.hash) return null;
+    if (!u.pathname.startsWith('/v1.0/')) return null;
+    segments = u.pathname.slice('/v1.0/'.length).split('/').map((x) => decodeURIComponent(x));
+    query = u.searchParams;
+  } catch {
+    return null;
+  }
+  let rest: string[];
+  if (segments[0] === 'me') rest = segments.slice(1);
+  else if (segments[0] === 'users' && segments[1] === ownerId) rest = segments.slice(2);
+  else return null;
+  const keyed = /^mailFolders\('(.+)'\)$/.exec(rest[0] ?? '');
+  const parts = keyed ? ['mailFolders', keyed[1].replace(/''/g, "'"), ...rest.slice(1)] : rest;
+  if (parts.length === 1 && parts[0] === 'mailFolders') return { listing: { folder: null }, query };
+  if (parts.length === 3 && parts[0] === 'mailFolders' && parts[1] !== '' && parts[2] === 'childFolders') return { listing: { folder: parts[1] }, query };
+  return null;
+}
+
+/** How far one listing has been paged: the rows read, the last offset followed, the tokens followed. */
+interface Paging {
+  rows: number;
+  skip: number;
+  readonly tokens: Set<string>;
+}
+
+/**
+ * The one judge of a continuation, so a link is either proved to be the next
+ * page of the listing being paged or refused. It must name that same listing,
+ * and carry Graph's paging state, exactly one `$skip` or `$skiptoken`
+ * (https://learn.microsoft.com/en-us/graph/paging): a link without one is not a
+ * next page, whatever listing it names. A `$skip` must equal the rows read so
+ * far in this listing, whatever positions came before it, and move past the
+ * last one followed, so the walk neither rereads a folder, loops, nor jumps
+ * over one; a `$skiptoken` must be one this listing has not followed. `paging`
+ * is advanced only when the link passes.
+ */
+function judgeContinuation(next: unknown, listing: Listing, ownerId: string, paging: Paging): string | null {
+  // Graph leaves the link out once paging is done. Anything else present, null included,
+  // is not that, so it can't be read as the last page.
+  if (next === undefined) return null;
+  if (typeof next !== 'string' || next === '') throw malformed('Graph returned a folder page with a next link that is not a link');
+  if (!next.startsWith(`${GRAPH_BASE}/`)) throw new ChangeFeedRefused('link-refused', 'Graph returned a folder link off its own host');
+  const parsed = parseLink(next, ownerId);
+  if (!parsed || keyOf(parsed.listing) !== keyOf(listing)) throw malformed('Graph returned a folder link to a different listing');
+  const skips = parsed.query.getAll('$skip');
+  const tokens = parsed.query.getAll('$skiptoken');
+  if (skips.length + tokens.length !== 1) throw malformed('Graph returned a folder link without one paging position');
+  if (tokens.length === 1) {
+    const token = tokens[0];
+    if (token === '' || paging.tokens.has(token)) throw malformed('Graph returned a folder link the list had already followed');
+    paging.tokens.add(token);
+    return next;
+  }
+  if (!/^[0-9]{1,9}$/.test(skips[0])) throw malformed('Graph returned a folder link with an unreadable paging position');
+  const skip = Number(skips[0]);
+  if (skip <= paging.skip) throw malformed('Graph returned a folder link the list had already followed');
+  // `$skip` is the count of rows to pass over, and this listing is unfiltered, so the next page
+  // starts at exactly the rows read so far, across every page, `$skiptoken` ones included.
+  if (skip < paging.rows) throw malformed('Graph returned a folder link that rereads folders it already listed');
+  if (skip > paging.rows) throw malformed('Graph returned a folder link that skips folders it never listed');
+  paging.skip = skip;
+  return next;
+}
+
+/**
+ * Every page of a folder listing. Each listing is read once per walk, and only
+ * a continuation `judgeContinuation` passes is followed, so a link into another
+ * listing, one with no paging position, or one that repeats, goes back, or
+ * skips ahead refuses the list at once. A page is checked whole, its next link
+ * included, before any of its rows is used.
+ */
+async function* pages(graph: GraphLike, path: string, ownerId: string, walk: Walk): AsyncGenerator<FolderRow[]> {
+  const parsed = parseLink(`${GRAPH_BASE}${path}`, ownerId);
+  if (!parsed) throw new Error(`not a folder listing: ${path}`);
+  const { listing } = parsed;
+  if (walk.listings.has(keyOf(listing))) throw malformed('Graph listed a folder the list had already read');
+  walk.listings.add(keyOf(listing));
+  const paging: Paging = { rows: 0, skip: 0, tokens: new Set() };
   let page = await readPage(walk, () => graph.api(path).select('id,displayName,childFolderCount').top(PAGE_SIZE).get());
   for (;;) {
-    yield rowsOf(page);
-    const body = (page ?? {}) as Record<string, unknown>;
-    // Absent is the end of the list. Present but unusable is not: it would end the list short.
-    if (!Object.prototype.hasOwnProperty.call(body, '@odata.nextLink') || body['@odata.nextLink'] === undefined || body['@odata.nextLink'] === null) return;
-    const next = body['@odata.nextLink'];
-    if (typeof next !== 'string' || next === '') throw malformed('Graph returned a folder page with an unusable next link');
-    if (!next.startsWith('https://graph.microsoft.com/v1.0/')) throw new ChangeFeedRefused('link-refused', 'Graph returned a folder link off its own host');
-    if (walk.links.has(next)) throw malformed('Graph returned a folder link the list had already followed');
-    walk.links.add(next);
+    if (!isObject(page)) throw malformed('Graph returned a folder page that is not an object');
+    const rows = rowsOf(page);
+    paging.rows += rows.length;
+    const next = judgeContinuation(page['@odata.nextLink'], listing, ownerId, paging);
+    yield rows;
+    if (next === null) return;
     page = await readPage(walk, () => graph.api(next).get());
   }
 }
@@ -142,11 +238,11 @@ export async function listMailSources(
   const queue: string[] = ['/me/mailFolders'];
   // One listing per kept folder with children plus the root, each needing a second page only
   // past PAGE_SIZE rows: twice that is more than a real mailbox under `limit` can ask for.
-  const walk: Walk = { links: new Set(), pagesLeft: 2 * (limit + 1), beforePage: input.beforePage ?? (async () => {}) };
+  const walk: Walk = { listings: new Set(), pagesLeft: 2 * (limit + 1), beforePage: input.beforePage ?? (async () => {}) };
   while (queue.length > 0) {
     const path = queue.shift() as string;
     try {
-      for await (const rows of pages(graph, path, walk)) {
+      for await (const rows of pages(graph, path, ownerId, walk)) {
         for (const row of rows) {
           if (seen.has(row.id)) continue;
           seen.add(row.id);
