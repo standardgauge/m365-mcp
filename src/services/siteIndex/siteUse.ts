@@ -14,7 +14,10 @@
  * proof site. A cycle lasts CYCLE_MS. After that it refuses every read and the
  * loop starts a new one, which runs the tripwire again. The first two checks
  * run again before every openSite and every operation, so turning chosen sites
- * off stops a running cycle before its next Graph call.
+ * off stops a running cycle before its next Graph call. So does the label
+ * policy, in a cycle that started with no label blocked and so proved nothing:
+ * once a label is blocked, it refuses every read until a new cycle proves
+ * label support.
  *
  * A cycle opens one chosen site at a time. The site must be on the chosen
  * list within its lifetime and on the allow-list, and Graph must let the
@@ -179,13 +182,18 @@ export async function startSiteCycle(input: { tenantId?: string; now?: () => num
   const raw = identityGraph(identity.clientId);
   await runTripwire(raw, targets, clock(), tenantId);
 
-  let blocked: ReadonlySet<string>;
-  try {
-    blocked = await loadBlockedLabelIds(tenantId, SITE_DENY_SUBJECT);
-  } catch {
-    throw new SiteRefused('record-unavailable', 'the blocked-label policy could not be read');
-  }
-  if (blocked.size > 0) {
+  const loadBlocked = async (): Promise<ReadonlySet<string>> => {
+    try {
+      return await loadBlockedLabelIds(tenantId, SITE_DENY_SUBJECT);
+    } catch {
+      throw new SiteRefused('record-unavailable', 'the blocked-label policy could not be read');
+    }
+  };
+  // Whether this cycle proved label support. A cycle that started with no
+  // label blocked didn't, so it reads the policy again before every operation
+  // and stops once a label is blocked; only a new cycle can prove support.
+  const labelsProved = (await loadBlocked()).size > 0;
+  if (labelsProved) {
     if (!proof) throw new SiteRefused('label-proof-missing', 'a label is blocked and no label proof is configured');
     await requireChosenAndAllowed(tenantId, proof.siteId, clock()).catch((err: unknown) => {
       throw new SiteRefused('label-proof-missing', `the proof files' site can't be read: ${err instanceof Error ? err.message : String(err)}`);
@@ -204,13 +212,17 @@ export async function startSiteCycle(input: { tenantId?: string; now?: () => num
   const endsAt = startedAt + CYCLE_MS;
   // Every operation rechecks the switch and the copy, so turning chosen sites
   // off, or a session store key appearing, stops a running cycle at its next
-  // operation rather than when the cycle ends.
+  // operation rather than when the cycle ends. A cycle without a label proof
+  // rechecks the label policy the same way.
   const live = async (): Promise<number> => {
     requireSiteIndexEnabled();
     assertSiteSyncCopy();
     const now = clock();
     if (now >= endsAt) throw new SiteRefused('cycle-ended', 'the cycle\'s tripwire is too old; start a new cycle');
     await assertNotTripped(tenantId);
+    if (!labelsProved && (await loadBlocked()).size > 0) {
+      throw new SiteRefused('label-proof-missing', 'a label was blocked after this cycle started without a label proof; start a new cycle');
+    }
     return now;
   };
 
