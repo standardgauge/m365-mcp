@@ -245,7 +245,8 @@ reads must be the site's own. An audit row naming the site is written before
 its drives are listed, and the site isn't opened if it can't be. The drive
 list is read in full: every page Graph returns is followed, and a list that
 can't be proved complete (a page with no list, a drive with no id, a next link
-that leaves the list or repeats a page, more than 50 pages) refuses the site,
+that is null, isn't Graph v1.0, leaves the list or repeats a page, more than 50
+pages) refuses the site,
 because the pick said everything in it would be indexed. Before every change feed page, batch read and
 batch check, the cycle, the tripwire record and the chosen list are checked
 again, and an audit row naming the site and drive is written. If the row can't

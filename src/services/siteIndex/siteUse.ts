@@ -18,8 +18,8 @@
  *
  * A cycle opens one chosen site at a time. The site must be on the chosen
  * list within its lifetime and on the allow-list, and Graph must let the
- * identity list its drives; the audit row naming the site is written before
- * that list is asked for. Its session offers three operations, each on one
+ * identity list its drives, every page of them; the audit row naming the
+ * site is written before that list is asked for. Its session offers three operations, each on one
  * of the site's own drives: the change feed, the batch read and the batch
  * check. Before each one it checks that chosen sites are still on and this is
  * still the sync copy, then the cycle, the tripwire record and the chosen list
@@ -92,7 +92,7 @@ async function audit(tenantId: string, operation: string, resource: string): Pro
 }
 
 /** Most pages of the site's drive list one cycle follows before it refuses the site. */
-const MAX_DRIVE_PAGES = 50;
+export const MAX_DRIVE_PAGES = 50;
 
 function drivePath(url: string): string | null {
   try {
@@ -109,7 +109,8 @@ function drivePath(url: string): string | null {
  * that can't be proved complete refuses the site, since the administrator
  * confirmed that everything in it is indexed: a page without a `value` list, a
  * drive without an id, a next link that leaves the list or repeats a page, and
- * a walk that runs out of pages.
+ * a walk that runs out of pages. A next link that is present but null, empty or
+ * not Graph v1.0 refuses too.
  */
 async function siteDrives(raw: GraphLike, siteId: string): Promise<Set<string>> {
   const client = restrictToSite(raw, siteId, null);
@@ -136,8 +137,9 @@ async function siteDrives(raw: GraphLike, siteId: string): Promise<Set<string>> 
       if (typeof d?.id !== 'string' || !d.id) throw incomplete(`page ${page + 1} has a drive without an id`);
       ids.add(d.id);
     }
+    // Absent ends the list; a next link present but null isn't Graph's shape and refuses below.
+    if (!Object.prototype.hasOwnProperty.call(res, '@odata.nextLink')) return ids;
     const link: unknown = res['@odata.nextLink'];
-    if (link === undefined || link === null) return ids;
     if (typeof link !== 'string' || !link.startsWith('https://graph.microsoft.com/v1.0/')) throw incomplete(`page ${page + 1} has a next link that isn't Graph v1.0`);
     if (drivePath(link) !== collection) throw incomplete(`page ${page + 1}'s next link leaves the drive list`);
     if (seen.has(link)) throw incomplete(`page ${page + 1}'s next link repeats a page already read`);
