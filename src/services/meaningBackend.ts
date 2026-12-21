@@ -25,7 +25,7 @@
 import { CachedTokenCredential, ContainerAppManagedIdentityCredential } from './managedIdentity.js';
 
 /** The protocol version this server speaks. An answer with another major version is refused. */
-export const INDEX_PROTOCOL_VERSION = '4.0.0';
+export const INDEX_PROTOCOL_VERSION = '5.0.0';
 
 /** Longest question, in characters. */
 export const QUESTION_MAX_CHARS = 1500;
@@ -121,8 +121,14 @@ export function configuredBackendName(): BackendName | null {
 
 // ── The index ──
 
+/**
+ * The calls the copy that answers people makes: the two a question uses, and
+ * the console's (services/indexConsole/indexCalls.ts).
+ */
+export type IndexCall = 'find' | 'forget' | 'opt_in' | 'stop' | 'clear' | 'clear_status' | 'status';
+
 /** What carries one call to the index and returns its parsed JSON answer. Throws on any transport failure. */
-export type IndexTransport = (call: 'find' | 'forget', body: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>;
+export type IndexTransport = (call: IndexCall, body: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>;
 
 let credential: CachedTokenCredential | undefined;
 
@@ -259,7 +265,7 @@ function parsePlacement(v: unknown, partition: Partition): Placement | null {
   return null;
 }
 
-function majorOf(version: unknown): number | null {
+export function majorOf(version: unknown): number | null {
   if (typeof version !== 'string' || version.length > 20) return null;
   const parts = version.split('.');
   if (parts.length !== 3 || !parts.every((p) => /^\d{1,6}$/.test(p))) return null;

@@ -72,7 +72,7 @@ jest.mock('../services/userServiceOverrides.js', () => ({ getUserServiceOverride
 jest.mock('../services/userMailConfig.js', () => ({ isMailIndexingDisabled: () => Promise.resolve(false) }));
 jest.mock('../services/meaningBackend.js', () => {
   const actual = jest.requireActual<typeof import('../services/meaningBackend.js')>('../services/meaningBackend.js');
-  return { ...actual, configuredBackend: () => new actual.IndexBackend((call, body, signal) => world.index.call(call, body, signal)) };
+  return { ...actual, configuredBackend: () => new actual.IndexBackend((call, body, signal) => world.index.call(call as 'find' | 'forget', body, signal)) };
 });
 jest.mock('@azure/functions', () => ({ app: { http: jest.fn() } }));
 
@@ -313,7 +313,7 @@ describe.each(sides)('the wall, asked by $me', ({ me, own, other, mine }) => {
     const reply = await ask(me, 'pricing update', { tags: [own.name.toLowerCase()] });
     expect(reply.find?.filterTags).toEqual([own.number]);
     // The find carries the current protocol major and only the fields that version's find takes.
-    expect(reply.find?.contract).toBe('4.0.0');
+    expect(reply.find?.contract).toBe('5.0.0');
     expect(Object.keys(reply.find ?? {}).sort()).toEqual(['contract', 'filterTags', 'partitions', 'person', 'question']);
     expect(reply.answer.tags?.filteredBy).toEqual([own.name]);
     expect(reply.answer.results[0]).toEqual(expect.objectContaining({ messageId: mine, tagMatch: true }));

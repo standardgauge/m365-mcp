@@ -1,17 +1,21 @@
 import { getTableClient } from '../storageClient.js';
 import { dailyOperationCap, GrantRefused, requireGrantsEnabled } from './config.js';
+import { USAGE_TABLE, usageCountOf, usageDay, usagePartition } from './usageCount.js';
+
+export { grantOperationsToday } from './usageCount.js';
 
 /**
  * How many sync operations each person's grant has run today (UTC): change
  * feed pages, batch reads and batch checks. Each one is reserved here before
  * it runs and refused past the cap, so a sync copy driven by a compromised
  * index can't read one person's mail faster than a full resync needs. The
- * console shows each person their own count (grantOperationsToday).
+ * console shows each person their own count (grantOperationsToday, in
+ * usageCount.ts).
  *
  * A reservation that can't be written refuses the operation.
  */
 
-const TABLE = 'IndexGrantUsage';
+const TABLE = USAGE_TABLE;
 const ATTEMPTS = 5;
 
 interface UsageEntity { partitionKey: string; rowKey: string; count?: unknown; etag?: string }
@@ -20,13 +24,8 @@ function statusOf(err: unknown): number | undefined {
   return (err as { statusCode?: number } | null)?.statusCode;
 }
 
-function dayOf(now: number): string {
-  return new Date(now).toISOString().slice(0, 10);
-}
-
-function pk(tenantId: string, ownerId: string): string {
-  return `${tenantId}:${ownerId}`;
-}
+const dayOf = usageDay;
+const pk = usagePartition;
 
 let tableReady = false;
 
@@ -48,11 +47,7 @@ export function resetUsageForTests(): void {
   tableReady = false;
 }
 
-function countOf(row: UsageEntity | null): number {
-  const n = Number(row?.count ?? 0);
-  // An unreadable count is treated as spent: fail closed.
-  return Number.isSafeInteger(n) && n >= 0 ? n : Number.MAX_SAFE_INTEGER;
-}
+const countOf = usageCountOf;
 
 async function read(client: Awaited<ReturnType<typeof table>>, partition: string, day: string): Promise<UsageEntity | null> {
   try {
@@ -89,11 +84,4 @@ export async function reserveGrantOperation(tenantId: string, ownerId: string, n
     if (err instanceof GrantRefused) throw err;
     throw new GrantRefused('record-unavailable', `the operation count could not be written: ${err instanceof Error ? err.message : String(err)}`);
   }
-}
-
-/** Operations the person's grant has run today, for their console page. */
-export async function grantOperationsToday(tenantId: string, ownerId: string, now: number = Date.now()): Promise<number> {
-  requireGrantsEnabled();
-  const row = await read(await table(), pk(tenantId, ownerId), dayOf(now));
-  return row ? countOf(row) : 0;
 }

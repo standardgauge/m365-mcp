@@ -945,7 +945,8 @@ describe('the index wire format', () => {
   it.each([
     ['the obsolete major version 2', { contract: '2.0.0', ok: true, candidates: [], partitions: [] }],
     ['the obsolete major version 3', { contract: '3.0.0', ok: true, candidates: [], partitions: [] }],
-    ['a newer major version', { contract: '5.0.0', ok: true, candidates: [], partitions: [] }],
+    ['the obsolete major version 4', { contract: '4.0.0', ok: true, candidates: [], partitions: [] }],
+    ['a newer major version', { contract: '6.0.0', ok: true, candidates: [], partitions: [] }],
     ['no version', { ok: true, candidates: [], partitions: [] }],
     ['a candidate missing its source', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [{ partition: MAILBOX, itemId: 'm1', chunk: 0, rank: 1 }], partitions: [] }],
     ['a site partition holding a mail folder', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [{ partition: siteP(SITE_A), source: { kind: 'mail_folder', folderId: 'x' }, itemId: 'm1', chunk: 0, rank: 1 }], partitions: [] }],
@@ -956,10 +957,10 @@ describe('the index wire format', () => {
     expect(readFindAnswer(answer, [MAILBOX, siteP(SITE_A)])).toEqual({ ok: false, fallback: 'unavailable' });
   });
 
-  it('speaks the index protocol\'s current major, 4, and reads any minor of it', () => {
-    expect(INDEX_PROTOCOL_VERSION).toBe('4.0.0');
+  it('speaks the index protocol\'s current major, 5, and reads any minor of it', () => {
+    expect(INDEX_PROTOCOL_VERSION).toBe('5.0.0');
     const hit = mailHit('m1', 1);
-    for (const contract of ['4.0.0', '4.3.1']) {
+    for (const contract of ['5.0.0', '5.3.1']) {
       const read = readFindAnswer({ contract, ok: true, candidates: [hit], partitions: [] }, [MAILBOX]);
       expect(read).toEqual(expect.objectContaining({ ok: true, candidates: [expect.objectContaining({ itemId: 'm1' })] }));
     }
@@ -973,7 +974,7 @@ describe('the index wire format', () => {
     ['unavailable', { ok: false, fallback: 'unavailable' }],
     ['too_many_partitions', { ok: false, refusal: 'too_many_sites' }],
   ])('maps the index refusal %s', (code, outcome) => {
-    expect(readFindAnswer({ contract: '4.1.0', ok: false, refusal: { code, kind: 'try_again' } }, [MAILBOX])).toEqual(outcome);
+    expect(readFindAnswer({ contract: '5.1.0', ok: false, refusal: { code, kind: 'try_again' } }, [MAILBOX])).toEqual(outcome);
   });
 });
 
