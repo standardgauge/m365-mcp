@@ -1112,9 +1112,13 @@ const SITE_TABLES = ['IndexChosenSites', 'IndexSiteTripwire'];
 function siteModuleTables(): string[] {
   const dir = join(__dirname, '..', 'services', 'siteIndex');
   if (!existsSync(dir)) return SITE_TABLES;
-  const names = readdirSync(dir)
-    .filter((f) => f.endsWith('.ts'))
-    .flatMap((f) => [...readFileSync(join(dir, f), 'utf8').matchAll(/\b\w*TABLE\w*\s*=\s*'(\w+)'|getTableClient\(\s*'(\w+)'/g)].map((m) => m[1] ?? m[2]));
+  const files = readdirSync(dir).filter((f) => f.endsWith('.ts')).map((f) => join(dir, f));
+  // The chosen list is the search index console's, and the site module reads
+  // it through the console's reader, so the console modules it imports count.
+  const consoleDir = join(__dirname, '..', 'services', 'indexConsole');
+  const imported = files.flatMap((f) => [...readFileSync(f, 'utf8').matchAll(/from '\.\.\/indexConsole\/(\w+)\.js'/g)].map((m) => join(consoleDir, `${m[1]}.ts`)));
+  const names = [...files, ...new Set(imported)]
+    .flatMap((f) => [...readFileSync(f, 'utf8').matchAll(/\b\w*TABLE\w*\s*=\s*'(\w+)'|getTableClient\(\s*'(\w+)'/g)].map((m) => m[1] ?? m[2]));
   return [...new Set(names)];
 }
 

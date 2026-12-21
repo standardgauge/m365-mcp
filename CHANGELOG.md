@@ -129,6 +129,35 @@ forward on its image alone.
   turning it back on brings none back. With the setting off, the routes
   answer 404 and the tool list is unchanged; a deployment that never turned
   it on has nothing written.
+- Chosen sites for an outside retrieval index
+  ([docs/index-sites.md](docs/index-sites.md)), off unless
+  `MCP_SITE_INDEX_ENABLED=true`. An administrator picks shared sites from the
+  allow-list in the search index console, confirming that everything in each
+  will be indexed, and the sync-only copy reads the console's own chosen list
+  and nothing else to decide which sites it may read, so a site cleared and
+  stopped there, alone or with the firm, is not read again. It reads their files, change feed and labels
+  with its own managed identity under Graph's `Sites.Selected`, through a
+  client that reads only the picked site's own drives and never writes. Before
+  every sync cycle it checks that both permission alert rules exist, are two
+  different rules each reading its own audit log, are on, name the identity
+  and have fired in the last 30 days, then tries a set-aside
+  site, mailbox and OneDrive; if any opens it stops every read and records the
+  trip until an administrator clears it. While any label is blocked, it reads
+  a known label back from a Word file and a PDF first, and an empty answer
+  refuses every shared site; a cycle that started with no label blocked
+  refuses every read once one is, until a new cycle proves support. An audit
+  row naming the site is written before every Graph read of a chosen site or the proof site, the drive list and each
+  proof file included, and a row that can't be written refuses the read.
+  A picked site's drive list is followed through every Graph page, and a list
+  that can't be proved complete refuses the site.
+  `scripts/site-identity.js` grants and removes one
+  site with an administrator's own sign-in and audits every Graph permission,
+  site grant and Exchange assignment the identity holds against the picked
+  sites ([docs/site-identity-script.md](docs/site-identity-script.md)), failing
+  rather than passing on a Graph list it couldn't read through to its last page. With
+  it off the routes, the tool list and the templates' output are unchanged.
+  The README and [what an agent can never do](docs/what-an-agent-can-never-do.md)
+  now state the application permission a deployment has when it is on.
 - An internal change feed for the server's own index sync
   ([docs/index-change-feed.md](docs/index-change-feed.md)), off unless
   `MCP_CHANGE_FEED_ENABLED=true`. It reports what changed in one mail folder

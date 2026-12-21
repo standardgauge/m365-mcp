@@ -31,6 +31,11 @@ be minted, held or used by an agent or a key, and is used only by the sync
 copy that fills an index. A key can't renew or create one: renewing takes the
 person's own console session and refuses a key.
 
+Nor is a key the sync copy's [site identity](index-sites.md). That managed
+identity holds the one application permission a deployment with chosen sites
+has, sits only on the copy that answers nobody, and no key, agent or request
+can use it.
+
 On top of the user's and the tenant's policy, a key carries its own:
 
 | Field | Meaning | Can only |

@@ -119,6 +119,13 @@ export interface IndexBatchContext {
    * Set by the grant (indexGrants/grantUse.ts), never by what the index sent.
    */
   bounds?: MailBounds;
+  /**
+   * Reads the blocked-label policy for this batch, once, before any Graph
+   * call, and may refuse the batch by throwing. The batch's label gate then
+   * judges every item by what it returned. The site identity's cycle sets it
+   * (siteIndex/siteUse.ts); without it the gate reads the policy itself.
+   */
+  labelPolicy?: () => Promise<ReadonlySet<string>>;
 }
 
 /** Why an item has no verdict yet. A code, never content. */
@@ -469,12 +476,14 @@ async function runBatch<R extends { itemId: string }>(
     assertOpaqueId(source.driveId, 'driveId');
   }
 
+  const blocked = ctx.labelPolicy ? await ctx.labelPolicy() : undefined;
   const gate = new LabelGate({
     tenantId: ctx.tenantId,
     session: { tenantId: ctx.tenantId, userId: ctx.owner.userId, email: ctx.owner.email },
     subject: ctx.owner.userId,
     operation: mode === 'read' ? 'index.batch_read' : 'index.batch_check',
     source: 'sync',
+    blocked,
   });
   const run = source.kind === 'mail_folder'
     ? await mailRun(ctx, source.folderId, mode, gate)

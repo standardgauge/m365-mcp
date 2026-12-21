@@ -290,6 +290,28 @@ everything. After restoring this server's storage from a backup, look for the
 `ALERT clear not recorded by the index` lines from before the restore and ask
 an administrator to repeat each clear they name.
 
+## Chosen sites
+
+Where [chosen sites](index-sites.md) are on, the sync copy's managed identity
+reads the picked sites with an application permission. Its tokens can't be
+revoked and last up to 24 hours, so containment happens at the sites and on
+the identity, not in Entra's sign-in controls:
+
+1. **Stop the reads.** Set `MCP_SITE_INDEX_ENABLED` to `false` on the sync app.
+   Every chosen-site read stops at its next operation. This stops this server
+   and nothing holding a stolen token.
+2. **Remove every site grant**, with your own sign-in:
+   `node scripts/site-identity.js remove-all --identity <client id>`
+   ([the script](site-identity-script.md)). A stolen token then opens nothing
+   it opened before. Remove by hand any site the script says it couldn't check.
+3. **Take `Sites.Selected` off the identity**, or delete the identity, if the
+   identity itself is suspect.
+4. **Audit** before turning it back on, and treat the picked sites as read for
+   the 24 hours before step 2.
+
+If the tripwire tripped, see [When the tripwire
+trips](index-sites.md#when-the-tripwire-trips).
+
 ## Evidence to preserve
 
 Record every action you take with a UTC timestamp as you go. Keep exports out of

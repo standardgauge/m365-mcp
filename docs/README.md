@@ -20,6 +20,13 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
 - [Search index console](index-console.md) — off by default: opting a mailbox
   in and out, picking shared sites, clearing a person, a site or the firm, and
   what counts as cleared; the suspend and end-all switches
+- [Chosen sites](index-sites.md) — off by default: shared sites an
+  administrator picks, read by the sync-only copy with its own managed
+  identity and `Sites.Selected`; label support and its proof, the tripwire,
+  the permission alerts it checks are live, and turning it on in order
+- [The site identity script](site-identity-script.md) — granting and removing
+  the identity's access to one site, and auditing every permission and site
+  grant it holds against the picked sites, with an administrator's own sign-in
 - [Entra setup](entra-setup.md) — the app registration, redirect URIs, client
   secret, and the delegated permissions to consent, in order
 - [Operations runbook](operations-runbook.md) — day-two operations: rotating

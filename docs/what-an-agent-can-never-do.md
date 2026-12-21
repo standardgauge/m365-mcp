@@ -21,7 +21,12 @@ An agent connected through this server can never:
 
 1. **Reach anything its user can't.** Every Microsoft Graph call uses the
    signed-in user's own delegated token. The app registration has no
-   application permissions and there is no service account.
+   application permissions and there is no service account. A deployment that
+   turns on [chosen sites](index-sites.md) does have one application
+   permission, on a different identity: the sync-only copy's managed identity
+   holds Graph's `Sites.Selected` and the read role on the shared sites an
+   administrator picked, and nothing else. No agent can use it, and it can't
+   write.
    A deployment can run a second, sync-only copy with a managed identity of
    its own ([sync-only copy](sync-copy.md)). No agent can reach it: it has no
    tool, route or address, and CI fails if the app agents use is given that
@@ -68,6 +73,15 @@ An agent connected through this server can never:
    switches are in the console only, behind its browser session. No tool
    offers them and an agent key can't reach them. See [search index
    console](index-console.md).
+12. **Reach a shared site through the index that an administrator didn't
+   pick.** Where chosen sites are on, the copy that fills the index reads only
+   sites an administrator chose from the allow-list and granted with their own
+   sign-in. Before every sync cycle it tries a site, a mailbox and a OneDrive
+   it was never given, and stops every read if any opens. It doesn't run
+   unless alerts on new permissions are in place and have been seen to fire.
+   Everything it reads in a site is indexed, including folders most people
+   there can't open, but a result is only ever returned after a live read as
+   the person asking. See [chosen sites](index-sites.md).
 
 ## What gets recorded
 
@@ -102,6 +116,13 @@ These are gaps, stated so nobody reads them as covered.
   And code running in that copy, from a compromised dependency or image, could
   read every opted-in person's mail in full, past the window, the excluded
   folders and the deny lists, though not send, write or delete.
+- **Chosen sites, where they are on.** Conditional Access doesn't apply to the
+  sync copy's managed identity at all. A token taken from it can't be revoked:
+  it reads the chosen sites for up to 24 hours from anywhere, unless the
+  sites' grants are removed first. Code running in that copy reads every
+  chosen site in full, past the deny lists and blocked labels, though not any
+  other site and not write. The site's grants are kept on the sites, where the
+  server can't see them, so an administrator's audit is what confirms them.
 - **No DLP.** Nothing inspects content for regulated data before it reaches
   the model. Sensitivity label blocking (item 9) checks labels, not content, so
   unlabelled content is returned as Graph gives it to the user.
@@ -145,14 +166,14 @@ point to. It never means the requirement is met.
 
 | Requirement | What the server does | Gap, or left to you |
 |---|---|---|
-| (a)(1) Access control | Delegated tokens only, so Graph applies each user's own permissions. Deny lists, per-service read-only, the SharePoint allow-list and agent keys narrow what an agent reaches below that. Blocked sensitivity labels keep labelled content from agents altogether. | Who has access to what in Microsoft 365 itself is the tenant's configuration, and labelling the content is the tenant's Purview programme. |
+| (a)(1) Access control | Delegated tokens only, so Graph applies each user's own permissions. Where chosen sites are on, the sync copy's identity reaches only the picked sites, checked by an administrator's audit and a tripwire before every sync cycle. Deny lists, per-service read-only, the SharePoint allow-list and agent keys narrow what an agent reaches below that. Blocked sensitivity labels keep labelled content from agents altogether. | Who has access to what in Microsoft 365 itself is the tenant's configuration, and labelling the content is the tenant's Purview programme. |
 | (a)(2)(i) Unique user identification | Every user signs in individually through Entra. Each device gets its own session, and each agent key is named on its audit rows. | None in the server. |
 | (a)(2)(ii) Emergency access procedure | Nothing specific. | Gap. Yours to define. |
-| (a)(2)(iii) Automatic logoff | 30-day absolute session cap; keys expire on their chosen lifetime; logout and key revocation end a session on every replica within 30 seconds while storage is reachable. An index grant ends on the lifetime the person chose, and signing out ends it too. | Gap: no idle timeout. An index grant set to "always" has no end date. |
+| (a)(2)(iii) Automatic logoff | 30-day absolute session cap; keys expire on their chosen lifetime; logout and key revocation end a session on every replica within 30 seconds while storage is reachable. An index grant ends on the lifetime the person chose, and signing out ends it too. A chosen site's reading ends on the lifetime the administrator chose. | Gap: no idle timeout. An index grant set to "always" has no end date. |
 | (a)(2)(iv) Encryption and decryption | Access tokens and the token cache are AES-256-GCM encrypted at rest under a key held in Key Vault; session tokens are stored only as a keyed hash. The server stores no mail or file content. | Encryption of the content itself is Microsoft 365's. |
 | (b) Audit controls | Allowed and denied calls, authentication events and admin policy changes, to Log Analytics and Table Storage in your subscription. A read through an index grant is refused when its audit row can't be written. | Gap: writes for people's own calls fail open, and the table copy is not tamper-evident. |
 | (c)(1) Integrity | Draft mode, read-only services and the outbound policy limit what an agent can change or send. Credential records are authenticated, so one moved or edited in storage fails to decrypt. | Gap: no integrity mechanism for content. Microsoft 365 is the system of record. |
-| (d) Person or entity authentication | Entra sign-in, with the tenant's own MFA and Conditional Access. An agent key acts only as its owner. | Gap: Conditional Access is not re-checked when a key is used. |
+| (d) Person or entity authentication | Entra sign-in, with the tenant's own MFA and Conditional Access. An agent key acts only as its owner. Where chosen sites are on, the sync copy authenticates to Graph as its own managed identity. | Gap: Conditional Access is not re-checked when a key is used, and doesn't apply to the managed identity. |
 | (e)(1) Transmission security | HTTPS only at the ingress; the storage account the full-stack template creates requires TLS 1.2 or later; Graph is called over HTTPS. | The leg from the MCP client to the model provider is outside the server. |
 
 ### SEC and FINRA themes
