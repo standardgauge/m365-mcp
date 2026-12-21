@@ -29,6 +29,8 @@ class MemoryTables {
   beforeGet: ((table: string, entity: { partitionKey: string; rowKey: string }) => void | Promise<void>) | null = null;
   /** Awaited before every list of a table; use it to land a write in the middle of a multi-table read. */
   beforeList: ((table: string, filter: string | undefined) => void | Promise<void>) | null = null;
+  /** Awaited before every create, before it checks the row is free; use it to land a competing write between a caller's read and its create. */
+  beforeCreate: ((table: string, entity: { partitionKey: string; rowKey: string }) => void | Promise<void>) | null = null;
   /** Awaited before every delete; use it to hold one of several parallel deletes in flight. */
   beforeDelete: ((table: string, entity: { partitionKey: string; rowKey: string }) => void | Promise<void>) | null = null;
   private clock = 0;
@@ -106,6 +108,7 @@ class FakeTableClient {
   }
 
   async createEntity(entity: Entity): Promise<void> {
+    await memoryTables.beforeCreate?.(this.name, entity);
     if (memoryTables.table(this.name).has(key(entity.partitionKey, entity.rowKey))) {
       throw Object.assign(new Error('EntityAlreadyExists'), { statusCode: 409 });
     }

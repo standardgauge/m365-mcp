@@ -3,7 +3,7 @@ import { getTableClient } from '../storageClient.js';
 import { logAccess } from '../auditLog.js';
 import { GrantRefused, grantTenant, requireGrantsEnabled } from '../indexGrants/config.js';
 import { endGrant, listGrantOwners, type EndReason } from '../indexGrants/grantStore.js';
-import { confirmStop, holdReleased, readControl, releaseHold, stopIdFor, writeHold } from '../indexGrants/stopRecord.js';
+import { confirmStop, readControl, releaseHold, stopIdFor, writeHold } from '../indexGrants/stopRecord.js';
 import { removeChosenSites } from './chosenSites.js';
 import { covers, indexConsoleCalls, type ClearKind, type ClearStatus, type IndexTarget, type Requester } from './indexCalls.js';
 
@@ -189,6 +189,34 @@ function viewOf(e: RequestEntity): WaitingRequest | null {
   };
 }
 
+/** A row that voids its request id (letGo): no request is or can be kept under it. */
+function isVoid(e: RequestEntity): boolean {
+  return e.state === 'void' && e.kind === undefined;
+}
+
+/**
+ * Void request id \`requestId\`, then let go of its hold. The void is a row
+ * under the request's own key, created only where no row is, so it and the
+ * request exclude each other: once it is written no try can keep a request
+ * under the id, and while a request is kept under it it can't be written.
+ * That is what lets a hold be released while a retry of the same id may be
+ * keeping its request: of the two writes, one lands. Returns true when the id
+ * is void (now or before) and its hold has been let go, false when a request
+ * is kept under it, which then holds the target. Throws when that can't be
+ * told or the release can't be written; the hold then stays, which is safe.
+ */
+async function letGo(tenantId: string, requestId: string, now: number): Promise<boolean> {
+  const client = await table();
+  try {
+    await client.createEntity({ partitionKey: tenantId, rowKey: requestId, requestId, state: 'void', voidedAt: new Date(now).toISOString() });
+  } catch (err) {
+    if (statusOf(err) !== 409) throw err;
+    if (!isVoid((await client.getEntity<RequestEntity>(tenantId, requestId)) as RequestEntity)) return false;
+  }
+  await releaseHold(tenantId, requestId, now);
+  return true;
+}
+
 /**
  * Every request for the tenant, newest first. A row this build can't read is
  * kept out of the list and treated by `isHeld` as covering everything.
@@ -198,6 +226,7 @@ async function readAll(tenantId: string): Promise<{ requests: WaitingRequest[]; 
   const requests: WaitingRequest[] = [];
   let unreadable = false;
   for await (const e of client.listEntities<RequestEntity>({ queryOptions: { filter: `PartitionKey eq ${quote(tenantId)}` } })) {
+    if (isVoid(e as RequestEntity)) continue;
     const view = viewOf(e as RequestEntity);
     if (view) requests.push(view);
     else unreadable = true;
@@ -283,12 +312,15 @@ async function stopHere(tenantId: string, req: WaitingRequest): Promise<void> {
  * With `notBefore` later than now, it is kept and held but not sent until
  * then: a webhook rebuild joined to a later slot. `requestId` fixes the
  * request's id, which the webhook noted before the request was kept, so a
- * call that loses its answer and tries again finds the same request. Throws
- * GrantRefused(`try-again`) when that can't be told, before anything is
- * written; the id is still good. After `record-unavailable` its hold has been
- * released, and the id must not be used again. Two calls joined to one slot
- * share the id; the one whose request lands second answers what the first
- * kept, and leaves its hold in place.
+ * call that loses its answer and tries again finds the same request. Calls
+ * joined to one slot share the id; when two of them both find no request and
+ * race to keep it, the one that loses finds the other's and answers it as its
+ * own, releasing nothing. Throws GrantRefused(`try-again`) when whether it is
+ * kept can't be told; nothing is released, and the id is still good. After
+ * `record-unavailable` its hold may have been released, and the id must not
+ * be used again: a hold is let go only once its id is voided, and a voided id
+ * is refused `released`. When the id is kept for another clear, that one is
+ * left as it is.
  *
  * Throws GrantRefused(`record-unavailable`) when the hold or the request
  * can't be kept here: then nothing was ended or asked, and the caller says
@@ -310,23 +342,12 @@ export async function requestClear(input: {
   const requestId = input.requestId ?? newClearRequestId();
   const notBefore = input.notBefore !== undefined && input.notBefore > now ? new Date(input.notBefore).toISOString() : '';
   if (input.requestId !== undefined) {
-    // Kept by an earlier try of the same call: answer what it is now. Anything
-    // but "no such request" stops here, before anything is written, so the id
-    // stays good for the next try.
-    try {
-      return toView(await getRequest(tenantId, requestId));
-    } catch (err) {
-      if (statusOf(err) !== 404) throw new GrantRefused('try-again', 'the clear could not be read');
-    }
-    // Never kept. If its hold was let go the id is spent: holds are appended and never
-    // re-armed, so a clear kept under it now would go unheld.
-    let released: boolean;
-    try {
-      released = await holdReleased(tenantId, requestId);
-    } catch {
-      throw new GrantRefused('try-again', 'the hold could not be read');
-    }
-    if (released) throw new GrantRefused('released', 'this request id was never kept and its hold was let go');
+    // Kept by an earlier try of the same call, or by another call joined to
+    // the same slot: answer what it is now. Anything but "no such request"
+    // stops here, before anything is written, so the id stays good for the
+    // next try. An id voided when its hold was let go is refused \`released\`.
+    const kept = await keptAlready(tenantId, requestId, input);
+    if (kept) return toView(kept);
   }
 
   // The hold first: from here the sync copy reads nothing the clear covers.
@@ -350,31 +371,26 @@ export async function requestClear(input: {
       notBefore,
     });
   } catch (err) {
-    if (statusOf(err) === 409) {
-      // Kept between the read above and this write, by another call with the same id: a rebuild joined
-      // to the same slot. The hold is that request's too, so it stays. The clear is kept: answer what it is now.
-      let kept: WaitingRequest;
-      try {
-        kept = await getRequest(tenantId, requestId);
-      } catch {
-        throw new GrantRefused('try-again', 'the clear could not be read');
+    // A fixed id is shared by every call joined to one rebuild slot, so the row
+    // may have been kept by another of them between the read above and this
+    // write: that is the clear this call asked for, kept, and its hold is the
+    // other call's too. Only when the row is known not to be there was nothing
+    // asked under the id. A 409 says it is there whatever the id, and any other
+    // failed write may still have been stored, so it is read either way. Not
+    // known, the hold stays, and the retry loop deals with it (releaseOrphanHolds).
+    const kept = await keptAlready(tenantId, requestId, input, statusOf(err) === 409);
+    if (kept && statusOf(err) === 409) return toView(kept);
+    if (!kept) {
+      // Proven not stored: nothing was asked. The id is voided before its hold is let go, so no try can keep a
+      // request under it afterwards. If a request turns up under it first, that request holds the target.
+      const voided = await letGo(tenantId, requestId, now).catch(() => null);
+      if (voided === false) {
+        const late = await keptAlready(tenantId, requestId, input, true);
+        if (late) return toView(late);
       }
-      if (kept.kind !== input.kind || !sameTarget(kept.target, input.target)) {
-        throw new GrantRefused('try-again', 'the request id is kept for another clear');
-      }
-      return toView(kept);
-    }
-    // A write that failed may still have been stored, so only a read says whether it landed. Stored, it
-    // goes on as kept. Proven not stored, nothing was asked: let go of the hold. Not known, the hold
-    // stays; the retry loop releases it once no request turns up for it (releaseOrphanHolds).
-    const stored = await getRequest(tenantId, requestId).then(
-      (kept) => (kept.kind === input.kind && sameTarget(kept.target, input.target) ? true : null),
-      (readErr: unknown) => (statusOf(readErr) === 404 ? false : null),
-    );
-    if (stored !== true) {
-      if (stored === false) await releaseHold(tenantId, requestId, now).catch(() => undefined);
       throw new GrantRefused('record-unavailable', `the clear could not be kept: ${err instanceof Error ? err.message : String(err)}`);
     }
+    // Stored, its answer lost: it goes on as kept.
   }
   logAccess({
     tenantId,
@@ -408,14 +424,36 @@ export async function requestClear(input: {
   }
 }
 
+/**
+ * The request already kept under `requestId`, or null when there is none.
+ * One kept for another kind of clear or another target is not this call's:
+ * GrantRefused(`record-unavailable`), and nothing of it is touched. When the
+ * row can't be read, or is known to exist (`exists`) and doesn't read back,
+ * GrantRefused(`try-again`): nothing is released, and the id stays good.
+ */
+async function keptAlready(
+  tenantId: string,
+  requestId: string,
+  input: { kind: ClearKind; target: IndexTarget },
+  exists = false,
+): Promise<WaitingRequest | null> {
+  let kept: WaitingRequest;
+  try {
+    kept = await getRequest(tenantId, requestId);
+  } catch (err) {
+    if (statusOf(err) === 404 && !exists) return null;
+    if (err instanceof GrantRefused && err.reason === 'released') throw err;
+    throw new GrantRefused('try-again', 'the clear could not be read');
+  }
+  if (kept.kind !== input.kind || !covers(kept.target, input.target) || !covers(input.target, kept.target)) {
+    throw new GrantRefused('record-unavailable', `request ${requestId} is kept for a different clear`);
+  }
+  return kept;
+}
+
 /** A new clear request id. */
 export function newClearRequestId(): string {
   return `clr_${randomBytes(18).toString('base64url')}`;
-}
-
-function sameTarget(a: IndexTarget, b: IndexTarget): boolean {
-  if (a.kind === 'mailbox' && b.kind === 'mailbox') return a.owner.toLowerCase() === b.owner.toLowerCase();
-  return targetLabel(a) === targetLabel(b);
 }
 
 function targetLabel(t: IndexTarget): string {
@@ -424,7 +462,9 @@ function targetLabel(t: IndexTarget): string {
 
 export async function getRequest(tenantId: string, requestId: string): Promise<WaitingRequest> {
   const client = await table();
-  const view = viewOf((await client.getEntity<RequestEntity>(tenantId, requestId)) as RequestEntity);
+  const row = (await client.getEntity<RequestEntity>(tenantId, requestId)) as RequestEntity;
+  if (isVoid(row)) throw new GrantRefused('released', 'this request id was let go without a clear kept under it');
+  const view = viewOf(row);
   if (!view) throw new GrantRefused('record-unavailable', 'the request row could not be read');
   return view;
 }
@@ -514,17 +554,23 @@ async function noteFailedTry(tenantId: string, req: WaitingRequest, code: string
 /**
  * Release holds that no waiting request stands behind: one whose request the
  * index has recorded but whose release couldn't be written, and one whose
- * request couldn't be kept at all (older than ORPHAN_HOLD_MS, so a request
- * being written right now isn't caught). Nothing is released while any
- * request row can't be read.
+ * request couldn't be kept at all (older than ORPHAN_HOLD_MS, and only once
+ * its id is voided, so a request being kept under it now either lands first
+ * and keeps the hold or is refused). Nothing is released while any request
+ * row can't be read.
  */
 async function releaseOrphanHolds(tenantId: string, requests: readonly WaitingRequest[], unreadable: boolean, now: number): Promise<void> {
   if (unreadable) return;
   const byId = new Map(requests.map((r) => [r.requestId, r]));
   for (const hold of (await readControl(tenantId)).holds) {
     const req = byId.get(hold.requestId);
-    const orphan = req ? req.state === 'accepted' : now - (Date.parse(hold.at) || now) >= ORPHAN_HOLD_MS;
-    if (orphan) await releaseHold(tenantId, hold.requestId, now);
+    if (req) {
+      if (req.state === 'accepted') await releaseHold(tenantId, hold.requestId, now);
+    } else if (now - (Date.parse(hold.at) || now) >= ORPHAN_HOLD_MS) {
+      // No request in the list read above, but one may be being kept under the id right now: only
+      // voiding the id first makes letting its hold go safe (letGo). A request kept first keeps its hold.
+      await letGo(tenantId, hold.requestId, now);
+    }
   }
 }
 
@@ -595,7 +641,7 @@ export async function clearView(tenantIdIn: string | undefined, requestId: strin
   try {
     req = await getRequest(tenantId, requestId);
   } catch (err) {
-    if (statusOf(err) === 404) return null;
+    if (statusOf(err) === 404 || (err instanceof GrantRefused && err.reason === 'released')) return null;
     throw err;
   }
   if (req.state === 'accepted' && req.clearId && toView(req).state !== 'done') {

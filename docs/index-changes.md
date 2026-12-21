@@ -65,7 +65,10 @@ back, a clear's request id forgotten or its hold let go. The request reads
 again first and undoes only what that read proves didn't land. Anything it
 can't tell stays as it is: the slot counted, the id noted on the call, the
 target held. The retry reads the clear again under that id and either finds
-it kept or, once its hold has been let go, starts again with a new one. A call is answered only once it is kept: if reading it
+it kept or, once its hold has been let go, starts again with a new one. A
+hold is let go only after its request id has been voided, on the same row the
+request would be kept on (`docs/index-console.md`, "Clearing"), so a retry
+keeping the request and the retry loop letting its hold go can't both happen. A call is answered only once it is kept: if reading it
 back for the answer fails, the request answers `503 unavailable`, the call
 stays kept, and a retry answers it without doing anything again.
 
@@ -123,6 +126,30 @@ There are two kinds:
 
 Revoking a credential refuses its next call. To rotate a secret, issue a new
 credential and revoke the old one once the system uses the new one.
+
+### Who can reach it
+
+Both routes answer anyone, so a request costs the caller something before it
+costs the server anything:
+
+- **A per-address limit.** Both routes share one window per client address,
+  60 requests a minute by default (`RATE_LIMIT_INDEX_CHANGES_PER_MINUTE`, the
+  same limiter as sign-in, [runbook](operations-runbook.md#rate-limiting-and-ingress-restriction)).
+  Over it, the route answers `429` with `Retry-After` and reads nothing, a
+  signed call included. While the webhook is off the limiter doesn't count, so
+  the routes answer `404` and never `429`. A system that makes a call and
+  polls it stays well inside the limit; several systems behind one address
+  share it.
+- **Nothing recorded before a credential is proved.** A request refused as
+  `unauthenticated` writes no audit row and no nonce, like any anonymous
+  request ([threat model row 8.2](threat-model.md#8-audit-log)).
+  Every refusal after the signature or token matched is the system's, and is
+  audited with it.
+- **One key-set fetch at a time.** Entra's published keys are fetched once an
+  hour, and again when a token names a key the set lacks, at most every five
+  minutes. Calls that find the keys stale while a fetch is under way wait for
+  it, so a burst of bearer tokens on a cold cache sends Entra one request. A
+  failed fetch is not kept; the next call tries again.
 
 ### Signing a request
 
@@ -183,7 +210,10 @@ index a clear; the index counts nothing.
   search leaves it out and the sync copy reads nothing for it. Every call
   before that slot joins the same rebuild, and at the slot this server sends
   the index one clear for all of them. The call's id shows it as joined until
-  the index has written that entry, and under way after.
+  the index has written that entry, and under way after. Calls that join at
+  the same moment all keep the one clear under the slot's id: whichever keeps
+  it first, the others find it kept and answer it as theirs, and none of them
+  lets go of its hold or gives back its slot.
 - A call that would make a fourth rebuild in 24 hours answers `429
   rebuild_cap`, and so does every later call for that partition, however long
   after, until an administrator releases it. The log carries `ALERT index
@@ -237,7 +267,8 @@ copy isn't sending them, or the index keeps answering try again.
 Each system's accepted calls are counted by the hour. When a system goes past
 `MCP_INDEX_CHANGES_ALERT_PER_HOUR` (60 by default), `ALERT index changes
 unusual volume` is logged with the credential's id and name, once that hour.
-Every accepted and refused call is in the audit log.
+Every accepted call, and every refused call that proved its credential, is in
+the audit log ([who can reach it](#who-can-reach-it)).
 
 The count holds up under the burst it is there to catch. Each accepted call
 writes its own row, keyed by its change id, into a partition for its system
@@ -256,6 +287,7 @@ counted`.
 | `MCP_INDEX_CHANGES_ENABLED` | Both | off | Turns the webhook on, together with `MCP_INDEX_GRANTS_ENABLED`. In the sync copy, turns on sending `check` asks. |
 | `MCP_INDEX_CHANGES_ALERT_PER_HOUR` | Answering | 60 | Calls from one system in an hour above which the operator is alerted. |
 | `MCP_INDEX_CHANGES_AUDIENCES` | Answering | none | Extra audiences an Entra token may carry, comma separated. |
+| `RATE_LIMIT_INDEX_CHANGES_PER_MINUTE` | Answering | 60 | Requests per client address per minute, both routes together. `0` turns the limit off. |
 
 Set `MCP_INDEX_CHANGES_ENABLED` on the sync copy as well as the answering
 copy; the template sets it on neither. The sync copy reads it before it reads

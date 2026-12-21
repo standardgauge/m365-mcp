@@ -22,12 +22,15 @@
  *    aren't sent;
  *  - unusual volume alerts, once, and a concurrent burst over the threshold
  *    is counted in full and alerts once;
+ *  - a request that proves no credential is refused without an audit row,
+ *    both routes share one per-address limiter, and a concurrent burst of
+ *    bearer tokens on a cold key cache fetches Entra's key set once;
  *  - with the feature off, both routes answer 404 and nothing is written;
  *    and the sync copy, which reads the setting itself, neither reads nor
  *    settles an ask already waiting and sends the index nothing.
  */
 import { jest } from '@jest/globals';
-import { generateKeyPairSync, randomBytes, sign as signData, type KeyObject } from 'crypto';
+import { createPublicKey, generateKeyPairSync, randomBytes, sign as signData, type JsonWebKey, type KeyObject } from 'crypto';
 import type { HttpRequest, HttpResponseInit, InvocationContext } from '@azure/functions';
 
 jest.mock('@azure/data-tables', () => jest.requireActual<{ dataTablesModule: unknown }>('./fixtures/memoryTables').dataTablesModule);
@@ -44,7 +47,7 @@ process.env.AZURE_TENANT_ID = '99999999-9999-4999-8999-999999999999';
 import { memoryTables } from './fixtures/memoryTables';
 import { GRANT_KEY_ENV, INDEX_GRANTS_ENV } from '../services/indexGrants/config.js';
 import { resetGrantStoreForTests } from '../services/indexGrants/grantStore.js';
-import { readControl, releaseHold, resetStopRecordForTests } from '../services/indexGrants/stopRecord.js';
+import { readControl, resetStopRecordForTests } from '../services/indexGrants/stopRecord.js';
 import { setIndexConsoleCallsForTests, type CallOutcome, type ClearStatus, type IndexConsoleCalls, type IndexStatus, type IndexTarget } from '../services/indexConsole/indexCalls.js';
 import { isHeld, resetRequestsForTests, retryWaiting, RETRY_INTERVAL_MS } from '../services/indexConsole/requests.js';
 import { stopIndexConsoleForTests, tick } from '../services/indexConsole/retryLoop.js';
@@ -62,6 +65,8 @@ import { productionDeps } from '../services/indexSync/loop.js';
 import { WriterClient } from '../services/indexSync/writer.js';
 import { INDEX_PROTOCOL_VERSION } from '../services/meaningBackend.js';
 import type { UserSession } from '../services/tokenCache.js';
+import * as auditLog from '../services/auditLog.js';
+import { DEFAULT_LIMITS, resetRateLimits } from '../services/rateLimit.js';
 
 const TENANT = '99999999-9999-4999-8999-999999999999';
 const OWNER = '11111111-1111-4111-8111-111111111111';
@@ -134,6 +139,7 @@ require('../functions/index/indexChanges');
 interface Call {
   status: number;
   body: Record<string, unknown>;
+  headers: Record<string, string>;
 }
 
 function request(method: 'POST' | 'GET', path: string, headers: Record<string, string>, body: string): HttpRequest {
@@ -148,8 +154,8 @@ function request(method: 'POST' | 'GET', path: string, headers: Record<string, s
 }
 
 async function invoke(name: string, req: HttpRequest): Promise<Call> {
-  const res = await handlers.get(name)!(req, { error: () => undefined } as unknown as InvocationContext);
-  return { status: res.status ?? 200, body: (res.jsonBody ?? {}) as Record<string, unknown> };
+  const res = await handlers.get(name)!(req, { error: () => undefined, warn: () => undefined } as unknown as InvocationContext);
+  return { status: res.status ?? 200, body: (res.jsonBody ?? {}) as Record<string, unknown>, headers: (res.headers ?? {}) as Record<string, string> };
 }
 
 interface Signer {
@@ -198,6 +204,7 @@ function errorsLogged(spy: jest.SpiedFunction<typeof console.error>, marker: str
 beforeEach(() => {
   memoryTables.clear();
   memoryTables.beforeWrite = null;
+  memoryTables.beforeCreate = null;
   resetGrantStoreForTests();
   resetStopRecordForTests();
   resetChosenSitesForTests();
@@ -208,6 +215,8 @@ beforeEach(() => {
   resetChangesForTests();
   resetCheckAsksForTests();
   stopIndexConsoleForTests();
+  resetRateLimits();
+  delete process.env.RATE_LIMIT_INDEX_CHANGES_PER_MINUTE;
   delete process.env.MCP_RUN_MODE;
   delete process.env[VOLUME_ALERT_ENV];
   process.env[INDEX_GRANTS_ENV] = 'true';
@@ -393,6 +402,132 @@ describe('an Entra app-only token', () => {
 
   it('can\'t be issued twice for one identity', async () => {
     expect(await issueSystem({ name: 'again', limits: ALL, auth: { kind: 'entra', objectId: WORKLOAD }, createdBy: 'a' })).toBeNull();
+  });
+
+  /** A key-set fetch that waits until released, counting the times it is called. */
+  function gatedKeySet(answer: () => Promise<JsonWebKey[]>): { fetches: () => number; release: () => void } {
+    let fetches = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    setKeySetFetchForTests(async () => {
+      fetches++;
+      await gate;
+      return answer();
+    });
+    return { fetches: () => fetches, release };
+  }
+
+  it('in a concurrent burst on a cold key cache, fetches the key set once for all of them', async () => {
+    const jwk = { ...createPublicKey(key).export({ format: 'jwk' }), kid: 'k1' } as JsonWebKey;
+    const keySet = gatedKeySet(async () => [jwk]);
+    const burst = Array.from({ length: 25 }, (_, i) => bearer(token({}), { requestId: `relabel-03${String(i).padStart(2, '0')}`, action: 'check', targets: [MAILBOX] }));
+    // Let every call reach the key cache before the one fetch answers.
+    await new Promise((r) => setImmediate(r));
+    keySet.release();
+    const answers = await Promise.all(burst);
+    expect(answers.map((a) => a.status)).toEqual(Array(25).fill(202));
+    expect(keySet.fetches()).toBe(1);
+  });
+
+  it('in a burst naming a key the set lacks, refetches once, and a failed fetch is not kept', async () => {
+    const jwk = { ...createPublicKey(key).export({ format: 'jwk' }), kid: 'k1' } as JsonWebKey;
+    let down = true;
+    const keySet = gatedKeySet(async () => {
+      if (down) throw new Error('key set answered HTTP 503');
+      return [jwk];
+    });
+    const payload = { requestId: 'relabel-0330', action: 'check', targets: [MAILBOX] };
+    const failing = Array.from({ length: 10 }, () => bearer(token({}), payload));
+    await new Promise((r) => setImmediate(r));
+    keySet.release();
+    expect((await Promise.all(failing)).map((a) => a.status)).toEqual(Array(10).fill(401));
+    expect(keySet.fetches()).toBe(1);
+
+    down = false;
+    const unknownKid = Array.from({ length: 10 }, () => bearer(token({}, 'k9'), payload));
+    expect((await Promise.all(unknownKid)).map((a) => a.status)).toEqual(Array(10).fill(401));
+    // One fetch after the failure, and the unknown key's refetch finds that set fresh.
+    expect(keySet.fetches()).toBe(2);
+    expect((await bearer(token({}), payload)).status).toBe(202);
+    expect(keySet.fetches()).toBe(2);
+  });
+});
+
+// ── Before a credential is proved ──
+
+describe('a request that proves no credential', () => {
+  const PATH = '/api/index/changes';
+
+  function from(address: string, headers: Record<string, string>): Record<string, string> {
+    return { ...headers, 'x-forwarded-for': address };
+  }
+
+  it('is refused on both routes without writing an audit row, while a proved refusal writes one', async () => {
+    const audit = jest.spyOn(auditLog, 'logAccess');
+    const s = await issue({ actions: ['stop'], mailboxes: [OWNER], sites: [] });
+    const body = JSON.stringify({ requestId: 'leaver-0070', action: 'stop', targets: [MAILBOX] });
+    const status = `${PATH}/${changeIdFor(s.id, 'leaver-0070')}`;
+    const anonymous: Array<[string, HttpRequest]> = [
+      ['indexChanges', request('POST', PATH, { 'content-type': 'application/json' }, body)],
+      ['indexChanges', request('POST', PATH, signedHeaders({ id: s.id, secret: 'not-the-secret' }, 'POST', PATH, body), body)],
+      ['indexChanges', request('POST', PATH, signedHeaders({ id: `sys_${'x'.repeat(24)}`, secret: s.secret }, 'POST', PATH, body), body)],
+      ['indexChanges', request('POST', PATH, signedHeaders(s, 'POST', PATH, body, { at: Date.now() - 6 * 60_000 }), body)],
+      ['indexChanges', request('POST', PATH, { authorization: 'Bearer a.b.c', 'content-type': 'application/json' }, body)],
+      ['indexChangesStatus', request('GET', status, {}, '')],
+      ['indexChangesStatus', request('GET', status, signedHeaders({ id: s.id, secret: 'not-the-secret' }, 'GET', status, ''), '')],
+      ['indexChangesStatus', request('GET', status, { authorization: 'Bearer a.b.c' }, '')],
+    ];
+    for (const [name, req] of anonymous) expect([(await invoke(name, req)).body.error]).toEqual(['unauthenticated']);
+    expect(audit).not.toHaveBeenCalled();
+    expect(memoryTables.rows('IndexChangeNonces')).toHaveLength(0);
+
+    // A refusal after the signature matched is the system's, and is audited.
+    const outside = await post(s, { requestId: 'leaver-0071', action: 'stop', targets: [{ kind: 'mailbox', owner: OTHER }] });
+    expect([outside.status, outside.body.error]).toEqual([403, 'outside_limits']);
+    expect(audit).toHaveBeenCalledTimes(1);
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ operation: 'index.change', result: 'denied', reason: 'outside_limits' }));
+  });
+
+  it('counts against one per-address limit shared by both routes, and the limit answers 429 before any work', async () => {
+    expect(DEFAULT_LIMITS['index-changes']).toBe(60);
+    process.env.RATE_LIMIT_INDEX_CHANGES_PER_MINUTE = '3';
+    const audit = jest.spyOn(auditLog, 'logAccess');
+    const s = await issue(ALL);
+    const body = JSON.stringify({ requestId: 'leaver-0072', action: 'stop', targets: [MAILBOX] });
+    const status = `${PATH}/${changeIdFor(s.id, 'leaver-0072')}`;
+    const anon = (address: string) => invoke('indexChanges', request('POST', PATH, from(address, { 'content-type': 'application/json' }), body));
+
+    expect((await anon('203.0.113.7')).status).toBe(401);
+    expect((await anon('203.0.113.7')).status).toBe(401);
+    expect((await invoke('indexChangesStatus', request('GET', status, from('203.0.113.7', {}), ''))).status).toBe(401);
+    // The fourth from that address, on either route, is refused before it is read.
+    const over = await anon('203.0.113.7');
+    expect(over.status).toBe(429);
+    expect(Number(over.headers['Retry-After'])).toBeGreaterThan(0);
+    expect((await invoke('indexChangesStatus', request('GET', status, from('203.0.113.7', {}), ''))).status).toBe(429);
+    // Even a properly signed call from that address waits out the window.
+    const signed = await invoke('indexChanges', request('POST', PATH, from('203.0.113.7', signedHeaders(s, 'POST', PATH, body)), body));
+    expect(signed.status).toBe(429);
+    expect(memoryTables.rows('IndexChangeNonces')).toHaveLength(0);
+    expect(index.calls).toEqual([]);
+    expect(audit).not.toHaveBeenCalled();
+
+    // Another address has its own window.
+    const other = await invoke('indexChanges', request('POST', PATH, from('198.51.100.4', signedHeaders(s, 'POST', PATH, body)), body));
+    expect(other.status).toBe(200);
+    expect(index.sent('stop')).toHaveLength(1);
+  });
+
+  it('with the feature off, is never counted, so the route answers 404 and never 429', async () => {
+    process.env.RATE_LIMIT_INDEX_CHANGES_PER_MINUTE = '2';
+    delete process.env[INDEX_CHANGES_ENV];
+    for (let i = 0; i < 10; i++) {
+      expect((await invoke('indexChanges', request('POST', PATH, from('203.0.113.8', {}), '{}'))).status).toBe(404);
+      expect((await invoke('indexChangesStatus', request('GET', `${PATH}/x`, from('203.0.113.8', {}), ''))).status).toBe(404);
+    }
+    // Turned on, the same address starts with a fresh window.
+    process.env[INDEX_CHANGES_ENV] = 'true';
+    expect((await invoke('indexChanges', request('POST', PATH, from('203.0.113.8', {}), '{}'))).status).toBe(401);
   });
 });
 
@@ -824,28 +959,134 @@ describe('a retried call', () => {
     memoryTables.beforeGet = null;
     const spent = noted()!;
 
-    // No request turned up for it, and the retry loop let its hold go.
+    // No request turned up for it, and the retry loop voided the id and let its hold go.
     expect((await readControl(TENANT)).holds.map((h) => h.requestId)).toEqual([spent]);
-    await releaseHold(TENANT, spent, t0 + 60_000);
+    jest.setSystemTime(t0 + 2 * 60_000);
+    await retryWaiting(TENANT);
     expect((await readControl(TENANT)).holds).toEqual([]);
 
     // The retry is refused that id, which can't hold its target again: it forgets it and gives back its slot.
-    jest.setSystemTime(t0 + 2 * 60_000);
     const refused = await post(s, payload);
     expect([refused.status, refused.body.error]).toEqual([503, 'unavailable']);
-    expect(memoryTables.rows('IndexRequests')).toHaveLength(0);
+    expect(memoryTables.rows('IndexRequests').map((r) => [r.rowKey, r.state])).toEqual([[spent, 'void']]);
     expect(noted()).toBeUndefined();
     expect(JSON.parse(String(memoryTables.rows('IndexRebuildCap')[0].slots))).toEqual([]);
 
     // The next starts afresh: one clear under a new id, one slot.
     const again = await post(s, payload);
     expect([again.status, again.body.state]).toEqual([200, 'under_way']);
-    const requests = memoryTables.rows('IndexRequests');
+    const requests = memoryTables.rows('IndexRequests').filter((r) => r.state !== 'void');
     expect(requests).toHaveLength(1);
     expect(requests[0].rowKey).not.toBe(spent);
     expect(noted()).toBe(requests[0].rowKey);
     expect(index.sent('rebuild')).toHaveLength(1);
     expect(JSON.parse(String(memoryTables.rows('IndexRebuildCap')[0].slots))).toEqual([t0 + 2 * 60_000]);
+  });
+
+  // The retry loop lets go of a hold no request stands behind while a retry may be keeping one under
+  // the same id. The two are made to exclude each other on the request's own row: of the void and the
+  // request, one is written, so a request is never kept under a hold that has been let go.
+  async function unkeptAfterLostRead(s: Awaited<ReturnType<typeof issue>>, payload: { requestId: string; action: string; targets: unknown[] }, noted: () => string | undefined) {
+    let unreadable = false;
+    memoryTables.beforeWrite = (table, op, entity) => {
+      if (table === 'IndexRequests' && op === 'create' && entity.rowKey === noted()) {
+        memoryTables.beforeWrite = null;
+        unreadable = true;
+        throw Object.assign(new Error('down'), { statusCode: 503 });
+      }
+    };
+    memoryTables.beforeGet = (table) => {
+      if (unreadable && table === 'IndexRequests') throw Object.assign(new Error('down'), { statusCode: 503 });
+    };
+    expect((await post(s, payload)).status).toBe(503);
+    memoryTables.beforeWrite = null;
+    memoryTables.beforeGet = null;
+    const id = noted()!;
+    expect((await readControl(TENANT)).holds.map((h) => h.requestId)).toEqual([id]);
+    return id;
+  }
+
+  it('is retried while the retry loop lets go of its orphaned hold, the retry reading first: the void lands first, and the retry is refused and starts afresh', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    const t0 = Date.parse('2026-12-01T08:00:00Z');
+    jest.setSystemTime(t0);
+    const s = await issue(ALL);
+    const payload = { requestId: 'reorg-0087', action: 'rebuild', targets: [MAILBOX] };
+    const changeId = changeIdFor(s.id, 'reorg-0087');
+    const row = () => memoryTables.rows('IndexChangeRequests').find((r) => r.rowKey === changeId)!;
+    const noted = () => (JSON.parse(String(row()?.results ?? '[]')) as Array<{ requestId?: string } | null>)[0]?.requestId;
+    const spent = await unkeptAfterLostRead(s, payload, noted);
+
+    // The retry has read that no request is kept under the id, and is about to keep one. The retry
+    // loop runs in between: it finds the hold with no request behind it, voids the id and lets go.
+    jest.setSystemTime(t0 + 2 * 60_000);
+    let swept = false;
+    memoryTables.beforeCreate = async (table, entity) => {
+      if (table === 'IndexRequests' && entity.rowKey === spent && (entity as { state?: unknown }).state === 'waiting') {
+        memoryTables.beforeCreate = null;
+        await retryWaiting(TENANT);
+        swept = true;
+      }
+    };
+    const refused = await post(s, payload);
+    memoryTables.beforeCreate = null;
+    expect(swept).toBe(true);
+    expect([refused.status, refused.body.error]).toEqual([503, 'unavailable']);
+    // No request was kept under the released hold: the row is the void.
+    expect(memoryTables.rows('IndexRequests').map((r) => [r.rowKey, r.state])).toEqual([[spent, 'void']]);
+    expect((await readControl(TENANT)).holds).toEqual([]);
+    expect(index.sent('rebuild')).toHaveLength(0);
+    expect(noted()).toBeUndefined();
+    expect(JSON.parse(String(memoryTables.rows('IndexRebuildCap')[0].slots))).toEqual([]);
+
+    // The next retry keeps one clear under a new id, held and counted once.
+    const again = await post(s, payload);
+    expect([again.status, again.body.state]).toEqual([200, 'under_way']);
+    const requests = memoryTables.rows('IndexRequests').filter((r) => r.state !== 'void');
+    expect(requests.map((r) => r.rowKey)).toEqual([noted()]);
+    expect(index.sent('rebuild')).toHaveLength(1);
+    expect(JSON.parse(String(memoryTables.rows('IndexRebuildCap')[0].slots))).toEqual([t0 + 2 * 60_000]);
+  });
+
+  it('is retried while the retry loop lets go of its orphaned hold, the retry loop reading first: the request lands first and keeps its hold', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    const t0 = Date.parse('2026-12-01T08:00:00Z');
+    jest.setSystemTime(t0);
+    const s = await issue(ALL);
+    const payload = { requestId: 'reorg-0088', action: 'rebuild', targets: [MAILBOX] };
+    const changeId = changeIdFor(s.id, 'reorg-0088');
+    const row = () => memoryTables.rows('IndexChangeRequests').find((r) => r.rowKey === changeId)!;
+    const noted = () => (JSON.parse(String(row()?.results ?? '[]')) as Array<{ requestId?: string } | null>)[0]?.requestId;
+    const id = await unkeptAfterLostRead(s, payload, noted);
+
+    // The retry loop has listed the requests, with none under the id, and is about to void it. The
+    // retry runs in between and keeps its request; the index can't record it yet, so it stays waiting.
+    jest.setSystemTime(t0 + 2 * 60_000);
+    index.down = true;
+    let retried: Awaited<ReturnType<typeof post>> | null = null;
+    memoryTables.beforeCreate = async (table, entity) => {
+      if (table === 'IndexRequests' && entity.rowKey === id && (entity as { state?: unknown }).state === 'void') {
+        memoryTables.beforeCreate = null;
+        retried = await post(s, payload);
+      }
+    };
+    await retryWaiting(TENANT);
+    memoryTables.beforeCreate = null;
+    expect(retried).not.toBeNull();
+    expect(retried!.body.state).toBe('not_cleared_yet');
+    expect(row().state).toBe('kept');
+    // The void was refused: the request is kept, and its hold stays.
+    expect(memoryTables.rows('IndexRequests').map((r) => [r.rowKey, r.state])).toEqual([[id, 'waiting']]);
+    expect((await readControl(TENANT)).holds.map((h) => h.requestId)).toEqual([id]);
+    expect(await isHeld(TENANT, MAILBOX)).toBe(true);
+
+    // Once the index records it, the hold goes with it: one clear, under that id, counted once.
+    index.down = false;
+    await retryWaiting(TENANT, t0 + 4 * 60_000);
+    expect(memoryTables.rows('IndexRequests').map((r) => [r.rowKey, r.state])).toEqual([[id, 'accepted']]);
+    expect(index.record).toBe(1);
+    expect((await readControl(TENANT)).holds).toEqual([]);
+    expect(JSON.parse(String(memoryTables.rows('IndexRebuildCap')[0].slots))).toEqual([t0]);
   });
 });
 
@@ -955,6 +1196,70 @@ describe('the rebuild cap', () => {
     expect(index.sent('rebuild')).toHaveLength(2);
     expect((await look(s, a.body.changeId as string)).body.state).toBe('under_way');
     expect((await look(s, b.body.changeId as string)).body.state).toBe('under_way');
+  });
+
+  it.each([
+    ['the call that opened the slot keeps the clear first', 0],
+    ['the call that joined the slot keeps the clear first', 1],
+  ])('when two calls joined to one slot race to keep its clear, and %s, both are answered joined with one clear held and one slot counted', async (_case, firstToKeep) => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    const t0 = Date.parse('2026-12-01T08:00:00Z');
+    jest.setSystemTime(t0);
+    const a = await issue(ALL);
+    const b = await issue(ALL);
+    expect((await post(a, { requestId: 'reorg-0050', action: 'rebuild', targets: [MAILBOX] })).status).toBe(200);
+    jest.setSystemTime(t0 + 10 * 60_000);
+
+    // Both calls read the slot's clear and find none before either keeps it; then
+    // they go on in the order the case names, so one keep meets the other's row.
+    const arrived: Array<() => void> = [];
+    let gated = 0;
+    memoryTables.beforeGet = (table) => {
+      if (table !== 'IndexRequests' || gated >= 2) return;
+      gated++;
+      return new Promise<void>((resolve) => {
+        arrived.push(resolve);
+        if (arrived.length === 2) {
+          const order = firstToKeep === 0 ? arrived : [...arrived].reverse();
+          for (const go of order) go();
+        }
+      });
+    };
+    const releases: string[] = [];
+    memoryTables.beforeWrite = (table, op, entity) => {
+      if (table === 'IndexGrantStops' && op === 'create' && entity.rowKey.startsWith('release_')) releases.push(entity.rowKey);
+    };
+    const [opened, joined] = await Promise.all([
+      post(a, { requestId: 'reorg-0051', action: 'rebuild', targets: [MAILBOX] }),
+      post(b, { requestId: 'reorg-0052', action: 'rebuild', targets: [MAILBOX] }),
+    ]);
+    memoryTables.beforeGet = null;
+    memoryTables.beforeWrite = null;
+
+    const slot = new Date(t0 + REBUILD_SPACING_MS).toISOString();
+    expect(gated).toBe(2);
+    expect([opened.status, opened.body.state, joined.status, joined.body.state]).toEqual([202, 'joined', 202, 'joined']);
+    for (const res of [opened, joined]) expect(res.body.clears).toEqual([expect.objectContaining({ state: 'joined', slotAt: slot })]);
+
+    // One clear waiting, its target held, and nobody let go of the hold.
+    const waiting = memoryTables.rows('IndexRequests').filter((r) => r.state === 'waiting');
+    expect(waiting).toHaveLength(1);
+    const held = (await readControl(TENANT)).holds;
+    expect(held.map((h) => [h.requestId, h.target])).toEqual([[waiting[0].requestId, MAILBOX]]);
+    expect(releases).toEqual([]);
+    expect(await isHeld(TENANT, MAILBOX)).toBe(true);
+
+    // One slot counted for both, still pending under that clear.
+    const [cap] = memoryTables.rows('IndexRebuildCap');
+    expect(JSON.parse(String(cap.slots))).toEqual([t0, t0 + REBUILD_SPACING_MS]);
+    expect(cap.pendingRequestId).toBe(waiting[0].requestId);
+
+    // At the slot the one clear goes for both calls.
+    jest.setSystemTime(t0 + REBUILD_SPACING_MS + 1000);
+    await retryWaiting(TENANT);
+    expect(index.sent('rebuild')).toHaveLength(2);
+    expect((await look(a, opened.body.changeId as string)).body.state).toBe('under_way');
+    expect((await look(b, joined.body.changeId as string)).body.state).toBe('under_way');
   });
 
   it('counts only webhook rebuilds: an administrator\'s rebuilds never cap a partition', async () => {

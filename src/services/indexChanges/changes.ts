@@ -358,13 +358,13 @@ class ChangeOwner {
   }
 }
 
-/** Whether clear `requestId` is kept, read now; null when that can't be told. */
+/** Whether clear `requestId` is kept, read now; null when that can't be told. A voided id never can be. */
 async function clearKept(tenantId: string, requestId: string): Promise<boolean | null> {
   try {
     await getRequest(tenantId, requestId);
     return true;
   } catch (err) {
-    return statusOf(err) === 404 ? false : null;
+    return statusOf(err) === 404 || (err instanceof GrantRefused && err.reason === 'released') ? false : null;
   }
 }
 
