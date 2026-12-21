@@ -539,6 +539,65 @@ describe('a retried call', () => {
     expect(cap[0].pendingRequestId).toBeFalsy();
     expect(await isHeld(TENANT, MAILBOX)).toBe(false);
   });
+
+  it('opened a later slot, then failed to note it after another call joined and kept it: the slot stays counted and pending', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    const t0 = Date.parse('2026-12-01T08:00:00Z');
+    jest.setSystemTime(t0);
+    const s = await issue(ALL);
+    const rebuild = (n: number) => post(s, { requestId: `reorg-${String(n).padStart(4, '0')}`, action: 'rebuild', targets: [MAILBOX] });
+    expect((await rebuild(70)).status).toBe(200);
+    jest.setSystemTime(t0 + 10 * 60_000);
+    const opener = changeIdFor(s.id, 'reorg-0071');
+
+    // The opener takes the later slot, then stalls before noting it on its call.
+    let stalled!: () => void;
+    let resume!: () => void;
+    const reached = new Promise<void>((r) => (stalled = r));
+    const unstall = new Promise<void>((r) => (resume = r));
+    let held = false;
+    memoryTables.beforeGet = async (table) => {
+      if (table !== 'IndexChangeRequests' || held || !memoryTables.rows('IndexRebuildCap')[0]?.pendingRequestId) return;
+      held = true;
+      stalled();
+      await unstall;
+    };
+    const slow = rebuild(71);
+    await reached;
+    const pending = memoryTables.rows('IndexRebuildCap')[0].pendingRequestId;
+
+    // Another call joins that slot and keeps its clear.
+    const joiner = await rebuild(72);
+    expect([joiner.status, joiner.body.state]).toEqual([202, 'joined']);
+    expect(memoryTables.rows('IndexRequests').filter((r) => r.state === 'waiting').map((r) => r.rowKey)).toEqual([pending]);
+
+    // The opener's note then fails.
+    memoryTables.beforeWrite = (table, op, entity) => {
+      if (table === 'IndexChangeRequests' && op !== 'create' && entity.rowKey === opener) throw Object.assign(new Error('down'), { statusCode: 503 });
+    };
+    resume();
+    const late = await slow;
+    memoryTables.beforeGet = null;
+    memoryTables.beforeWrite = null;
+    expect([late.status, late.body.error]).toEqual([503, 'unavailable']);
+
+    // The joined clear still has its slot: counted, pending, and the target held.
+    const cap = memoryTables.rows('IndexRebuildCap');
+    expect(JSON.parse(String(cap[0].slots))).toEqual([t0, t0 + REBUILD_SPACING_MS]);
+    expect(cap[0].pendingRequestId).toBe(pending);
+    expect(await isHeld(TENANT, MAILBOX)).toBe(true);
+
+    // A further call inside the hour joins that same slot rather than getting another.
+    jest.setSystemTime(t0 + 20 * 60_000);
+    expect((await rebuild(73)).body.state).toBe('joined');
+    expect(JSON.parse(String(memoryTables.rows('IndexRebuildCap')[0].slots))).toHaveLength(2);
+
+    // At the slot one clear goes, counted once.
+    jest.setSystemTime(t0 + REBUILD_SPACING_MS + 1000);
+    await retryWaiting(TENANT);
+    expect(index.sent('rebuild')).toHaveLength(2);
+    expect((await look(s, joiner.body.changeId as string)).body.state).toBe('under_way');
+  });
 });
 
 describe('the rebuild cap', () => {

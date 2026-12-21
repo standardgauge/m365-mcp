@@ -187,7 +187,10 @@ index a clear; the index counts nothing.
   retry of a capped call with the same request id goes through after the
   release.
 - A row the cap can't read holds the partition. A slot is counted before
-  anything is kept or sent, and given back if the clear can't be kept.
+  anything is kept or sent, and given back if the clear can't be kept. A call
+  joining a later slot counts itself in on the row first, and a later slot
+  another call has joined is never given back, since that call may already
+  have kept the clear; it stays counted.
 
 Someone who steals a credential can't see anything. They can force keyword
 answers for what it names, and rebuild cost up to these caps.
