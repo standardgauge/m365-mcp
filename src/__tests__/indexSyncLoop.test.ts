@@ -1,0 +1,606 @@
+/**
+ * The sync loop (services/indexSync), against a fake index writer that keeps
+ * the protocol's holds, leases, epochs and stops, and fake mailboxes that
+ * count every read.
+ *
+ * What these tests hold:
+ *  - two copies running together never work the same partition, and a copy
+ *    whose hold ran out reads nothing more and writes nothing more;
+ *  - a stopped target is never read: not when this server's stop record
+ *    covers it, not when the opt-in numbers disagree, and not after the index
+ *    says it is stopped part way through, which also ends the grant here;
+ *  - the firm-wide switch stops a work at its next step;
+ *  - the whole source list goes before any write; every message carries the
+ *    work's epoch, opt-in number and lease;
+ *  - a folder walked from the start is counted against the cap, and a held
+ *    one isn't read;
+ *  - the tag list handshake: an update on the first write, a stale refusal
+ *    answered by replacing the index's newest, a pinned walk carrying the
+ *    pinned version, and no writes when the list can't be read;
+ *  - a page with an item that has no verdict yet is never sent, so its
+ *    cursor doesn't move.
+ */
+import { randomBytes } from 'crypto';
+import type { ChangePage } from '../services/changeFeed/changeFeed.js';
+import { ChangeFeedRefused } from '../services/changeFeed/config.js';
+import { GrantRefused } from '../services/indexGrants/config.js';
+import type { CheckOutcome, ReadOutcome } from '../services/indexBatch.js';
+import type { SwitchState, WalkScope, WalkVerdict } from '../services/indexSync/control.js';
+import { SyncLoop, SWITCHED_OFF_WAIT_MS } from '../services/indexSync/loop.js';
+import { describeRead, newTagState, type SyncTagRead } from '../services/indexSync/tags.js';
+import { processWork, type MailboxSession, type SyncDeps, type WorkResult } from '../services/indexSync/work.js';
+import { WriterClient, type PartitionRef, type TagVersion, type Work } from '../services/indexSync/writer.js';
+
+const T0 = Date.parse('2026-12-21T09:00:00Z');
+const owner = (n: number): string => `${String(n).padStart(8, '0')}-0000-0000-0000-000000000000`;
+const KEY = randomBytes(32);
+
+// ── A fake index writer ──
+
+interface FakePartition {
+  owner: string;
+  epoch: number;
+  optIn: number;
+  stopped: boolean;
+  lease: string | null;
+  heldUntil: number;
+  cursors: Map<string, string>;
+  check: Array<{ folderId: string; itemId: string }>;
+  pinned: TagVersion | null;
+  /** The list the current lease sent whole, or null. */
+  whole: string[] | null;
+  parts: string[];
+  stored: Map<string, string>;
+}
+
+type Call = { call: string; body: Record<string, unknown> };
+
+class FakeIndex {
+  readonly partitions = new Map<string, FakePartition>();
+  readonly calls: Call[] = [];
+  newest: TagVersion | null = null;
+  /** Called on every call before it is answered; may return an answer to send instead. */
+  intercept?: (call: string, body: Record<string, unknown>) => unknown;
+
+  constructor(readonly clock: { now: number }) {}
+
+  add(o: string, opts: Partial<FakePartition> = {}): FakePartition {
+    const p: FakePartition = { owner: o, epoch: 1, optIn: 5, stopped: false, lease: null, heldUntil: 0, cursors: new Map(), check: [], pinned: null, whole: null, parts: [], stored: new Map(), ...opts };
+    this.partitions.set(o, p);
+    return p;
+  }
+
+  private answer(result: Record<string, unknown>): unknown {
+    return { contract: '4.0.0', ok: true, ...result };
+  }
+
+  private refuse(code: string, extra: Record<string, unknown> = {}): unknown {
+    return { contract: '4.0.0', ok: false, refusal: { code, kind: code === 'unavailable' ? 'try_again' : 'refused', ...extra } };
+  }
+
+  /** The checks every message after due passes, in the protocol's order. */
+  private gate(body: Record<string, unknown>): FakePartition | unknown {
+    const ref = body.partition as PartitionRef;
+    const p = ref.kind === 'mailbox' ? this.partitions.get(ref.owner) : undefined;
+    if (!p) return this.refuse('invalid_request');
+    if (p.stopped || (body.optInRecord as number) < p.optIn) return this.refuse('target_stopped');
+    if (body.epoch !== p.epoch) return this.refuse('epoch_changed');
+    if (body.lease !== p.lease || this.clock.now >= p.heldUntil) return this.refuse('lease_lost');
+    return p;
+  }
+
+  transport = async (call: string, body: Record<string, unknown>): Promise<unknown> => {
+    this.calls.push({ call, body: JSON.parse(JSON.stringify(body)) as Record<string, unknown> });
+    await new Promise((r) => setImmediate(r));
+    const replaced = this.intercept?.(call, body);
+    if (replaced !== undefined) return replaced;
+    if (call === 'due') {
+      for (const p of this.partitions.values()) {
+        if (p.stopped || this.clock.now < p.heldUntil) continue;
+        p.lease = randomBytes(12).toString('hex');
+        p.heldUntil = this.clock.now + 600_000;
+        p.whole = null;
+        p.parts = [];
+        return this.answer({
+          work: {
+            partition: { kind: 'mailbox', owner: p.owner },
+            epoch: p.epoch,
+            optInRecord: p.optIn,
+            cursors: [...p.cursors].map(([folderId, cursor]) => ({ source: { kind: 'mail_folder', folderId }, cursor })),
+            check: p.check.map((c) => ({ source: { kind: 'mail_folder', folderId: c.folderId }, itemId: c.itemId })),
+            pinned: p.pinned,
+            presenceCheck: false,
+            lease: p.lease,
+            heldUntil: new Date(p.heldUntil).toISOString(),
+          },
+        });
+      }
+      return this.answer({ work: null });
+    }
+    const gated = this.gate(body);
+    if (!(gated && typeof gated === 'object' && 'owner' in gated)) return gated;
+    const p = gated as FakePartition;
+    if (call === 'sources') {
+      if (body.overLimit) return this.refuse('source_list_over_limit');
+      p.parts.push(...(body.sources as Array<{ folderId: string }>).map((s) => s.folderId));
+      if (body.last) p.whole = [...p.parts];
+      return this.answer({ part: body.part, ...(body.last ? { firstPass: 'running' } : {}) });
+    }
+    if (call === 'write') {
+      const folderId = (body.source as { folderId: string }).folderId;
+      if (!p.whole || !p.whole.includes(folderId)) return this.refuse('invalid_request');
+      const update = body.listUpdate as { digest: string; replaces: TagVersion | null } | undefined;
+      const tags = body.tags as { version: TagVersion | null } | null;
+      let tagList: TagVersion | undefined;
+      if (update) {
+        if (this.newest && update.digest === this.newest.digest) tagList = this.newest;
+        else if ((update.replaces === null && this.newest === null) || (update.replaces && this.newest && update.replaces.number === this.newest.number && update.replaces.digest === this.newest.digest)) {
+          this.newest = { number: (this.newest?.number ?? 0) + 1, digest: update.digest };
+          tagList = this.newest;
+        } else return this.refuse('tag_list_stale', { newest: this.newest });
+      } else if (tags === null ? this.newest !== null : !p.pinned && (tags.version?.number !== this.newest?.number || tags.version?.digest !== this.newest?.digest)) {
+        return this.refuse('tag_list_stale', { newest: this.newest });
+      }
+      p.cursors.set(folderId, body.cursor as string);
+      for (const item of body.items as Array<{ itemId: string; change: string }>) p.stored.set(item.itemId, item.change);
+      return this.answer({ written: (body.items as unknown[]).length, removed: 0, ...(tagList ? { tagList } : {}) });
+    }
+    if (call === 'check_results') {
+      const items = body.items as Array<{ outcome: string }>;
+      return this.answer({ confirmed: items.filter((i) => i.outcome === 'allowed').length, removed: items.filter((i) => i.outcome === 'removed').length });
+    }
+    return this.refuse('invalid_request');
+  };
+
+  callsFor(o: string, call?: string): Call[] {
+    return this.calls.filter((c) => (call === undefined || c.call === call) && (c.body.partition as { owner?: string } | undefined)?.owner === o);
+  }
+}
+
+// ── Fake mailboxes ──
+
+interface Mailbox {
+  owner: string;
+  optIn: number;
+  /** This server's stop record covers the grant. */
+  stopped: boolean;
+  folders: Map<string, string[]>;
+  reads: string[];
+  /** Items whose read has no verdict yet. */
+  tryAgain: Set<string>;
+  /** Run inside every read, before it answers. */
+  onRead?: (op: string) => Promise<void> | void;
+}
+
+function mailbox(o: string, folders: Record<string, string[]> = { inbox: ['m1', 'm2'] }): Mailbox {
+  return { owner: o, optIn: 5, stopped: false, folders: new Map(Object.entries(folders)), reads: [], tryAgain: new Set() };
+}
+
+function sessionFor(box: Mailbox): MailboxSession {
+  const read = async (op: string): Promise<void> => {
+    box.reads.push(op);
+    await new Promise((r) => setImmediate(r));
+    await box.onRead?.(op);
+  };
+  return {
+    grantId: `grant-${box.owner}`,
+    ownerId: box.owner,
+    optInNumber: box.optIn,
+    async listFolders() {
+      await read('folders');
+      return { overLimit: false, folderIds: [...box.folders.keys()] };
+    },
+    async readChanges(folder, cursor) {
+      await read(`changes:${folder.folderId}:${cursor ?? 'start'}`);
+      if (cursor && !cursor.startsWith(`h-${folder.folderId}`)) throw new ChangeFeedRefused('cursor-invalid', 'not ours');
+      const ids = cursor ? [] : (box.folders.get(folder.folderId) ?? []);
+      const page: ChangePage = { changes: ids.map((id) => ({ id, change: 'upsert' })), cursor: `h-${folder.folderId}-${cursor ? 2 : 1}`, complete: true, policyRevision: 3 };
+      return page;
+    },
+    async batchRead(folder, ids) {
+      await read(`read:${folder.folderId}`);
+      return ids.map((itemId): ReadOutcome => box.tryAgain.has(itemId)
+        ? { itemId, outcome: 'try_again', reason: 'throttled' }
+        : { itemId, outcome: 'changed', contentVersion: `c2:${itemId}`, itemDate: '2026-12-20T10:00:00Z', names: { subject: `about ${itemId}` }, chunks: [{ number: 0, text: `text of ${itemId}` }] });
+    },
+    async batchCheck(folder, ids) {
+      await read(`check:${folder.folderId}`);
+      return ids.map((itemId): CheckOutcome => ({ itemId, outcome: 'allowed' }));
+    },
+  };
+}
+
+// ── Wiring ──
+
+interface Rig {
+  clock: { now: number };
+  index: FakeIndex;
+  boxes: Map<string, Mailbox>;
+  deps: SyncDeps;
+  switchState: { value: SwitchState };
+  enabled: { value: boolean };
+  walks: WalkScope[];
+  walkVerdict: { value: WalkVerdict };
+  tags: { value: SyncTagRead };
+  stopsRecorded: Array<{ owner: string; record: number }>;
+  succeeded: string[];
+}
+
+function rig(): Rig {
+  const clock = { now: T0 };
+  const index = new FakeIndex(clock);
+  const boxes = new Map<string, Mailbox>();
+  const switchState = { value: 'running' as SwitchState };
+  const enabled = { value: true };
+  const walks: WalkScope[] = [];
+  const walkVerdict = { value: 'allowed' as WalkVerdict };
+  const tags = { value: { kind: 'off' } as SyncTagRead };
+  const stopsRecorded: Rig['stopsRecorded'] = [];
+  const succeeded: string[] = [];
+  const deps: SyncDeps = {
+    writer: new WriterClient((call, body) => index.transport(call, body)),
+    async openGrant(o, optIn) {
+      const box = boxes.get(o);
+      if (!box) throw new GrantRefused('not-found', 'no grant');
+      // As openGrantForSync does: the stop record and the number, before anything is read.
+      if (box.stopped) throw new GrantRefused('stopped', 'stopped');
+      if (box.optIn !== optIn) throw new GrantRefused('opt-in-mismatch', 'numbers differ');
+      return sessionFor(box);
+    },
+    async noteSucceeded(o) {
+      succeeded.push(o);
+    },
+    async recordIndexStop(o, record) {
+      stopsRecorded.push({ owner: o, record });
+      const box = boxes.get(o);
+      if (box && box.optIn < record) box.stopped = true;
+    },
+    policyRevision: async () => 3,
+    endedOwners: async () => [],
+    readSwitch: async () => switchState.value,
+    async claimFullWalk(scope) {
+      walks.push(scope);
+      return walkVerdict.value;
+    },
+    readTags: async () => tags.value,
+    enabled: () => enabled.value,
+    now: () => clock.now,
+  };
+  return { clock, index, boxes, deps, switchState, enabled, walks, walkVerdict, tags, stopsRecorded, succeeded };
+}
+
+async function dueWork(r: Rig): Promise<Work> {
+  const due = await r.deps.writer.due(3, []);
+  if (!due.ok || !due.result.work) throw new Error('nothing due');
+  return due.result.work;
+}
+
+function add(r: Rig, o: string, folders?: Record<string, string[]>, partition: Partial<FakePartition> = {}): Mailbox {
+  const box = mailbox(o, folders);
+  r.boxes.set(o, box);
+  r.index.add(o, partition);
+  return box;
+}
+
+// ── Tests ──
+
+describe('one work', () => {
+  it('sends the whole source list before any write, and every message carries the work', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o, { inbox: ['m1', 'm2'], archive: ['m3'] }, { check: [{ folderId: 'inbox', itemId: 'm9' }] });
+    const work = await dueWork(r);
+    const result = await processWork(work, r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'done', written: 3, checked: 1 });
+
+    const calls = r.index.callsFor(o).map((c) => c.call);
+    expect(calls[0]).toBe('sources');
+    expect(calls.filter((c) => c === 'write')).toHaveLength(2);
+    expect(calls).toContain('check_results');
+    for (const c of r.index.callsFor(o)) {
+      expect(c.body).toMatchObject({ epoch: work.epoch, optInRecord: work.optInRecord, lease: work.lease, policyRevision: 3 });
+    }
+    expect(r.index.partitions.get(o)!.whole!.sort()).toEqual(['archive', 'inbox']);
+    // Both folders had no cursor: each walk from the start was counted.
+    expect(r.walks.map((w) => w.source).sort()).toEqual(['mail_folder:archive', 'mail_folder:inbox']);
+    expect(r.succeeded).toEqual([o]);
+
+    // The next work follows the stored cursors and walks nothing from the start.
+    r.clock.now += 700_000;
+    r.walks.length = 0;
+    await processWork(await dueWork(r), r.deps, newTagState());
+    expect(r.walks).toEqual([]);
+    const writes = r.index.callsFor(o, 'write').slice(2);
+    expect(writes.map((w) => w.body.fromCursor).sort()).toEqual(['h-archive-1', 'h-inbox-1']);
+    expect(writes.every((w) => w.body.more === false)).toBe(true);
+  });
+
+  it('a site\'s work is not read', async () => {
+    const r = rig();
+    const site: Work = { partition: { kind: 'site', site: 'contoso.sharepoint.com,1,2' }, epoch: 1, optInRecord: 1, cursors: [], check: [], pinned: null, presenceCheck: false, lease: 'l', heldUntil: new Date(T0 + 600_000).toISOString() };
+    let opened = false;
+    r.deps.openGrant = async () => {
+      opened = true;
+      throw new Error('opened');
+    };
+    expect(await processWork(site, r.deps, newTagState())).toEqual({ outcome: 'not_read', why: 'site' });
+    expect(opened).toBe(false);
+    expect(r.index.calls).toEqual([]);
+  });
+
+  it('a page with an item that has no verdict yet is never sent', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { inbox: ['m1', 'm2'] });
+    box.tryAgain.add('m2');
+    await processWork(await dueWork(r), r.deps, newTagState());
+    expect(r.index.callsFor(o, 'write')).toEqual([]);
+    expect(r.index.partitions.get(o)!.cursors.size).toBe(0);
+  });
+
+  it('a page larger than one write goes as a chain on one cursor', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o, { inbox: Array.from({ length: 45 }, (_, i) => `m${i}`) });
+    await processWork(await dueWork(r), r.deps, newTagState());
+    const writes = r.index.callsFor(o, 'write').map((w) => w.body);
+    expect(writes.map((w) => (w.items as unknown[]).length)).toEqual([20, 20, 5]);
+    expect(writes.map((w) => w.fromCursor)).toEqual([null, 'h-inbox-1', 'h-inbox-1']);
+    expect(writes.map((w) => w.cursor)).toEqual(['h-inbox-1', 'h-inbox-1', 'h-inbox-1']);
+    expect(writes.map((w) => w.more)).toEqual([true, true, false]);
+  });
+
+  it('a list over the limit sends only the marker and writes nothing', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o);
+    const real = r.deps.openGrant;
+    r.deps.openGrant = async (x, n) => ({ ...(await real(x, n)), listFolders: async () => ({ overLimit: true }) });
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'dropped', why: 'sources:source_list_over_limit' });
+    const sources = r.index.callsFor(o, 'sources');
+    expect(sources.map((s) => s.body)).toEqual([expect.objectContaining({ part: 0, last: true, overLimit: true, sources: [] })]);
+    expect(r.index.callsFor(o, 'write')).toEqual([]);
+  });
+});
+
+describe('a stopped target is never read', () => {
+  it('not when this server\'s stop record covers the grant', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o);
+    box.stopped = true;
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'not_read', why: 'grant:stopped' });
+    expect(box.reads).toEqual([]);
+    expect(r.index.callsFor(o)).toEqual([]);
+  });
+
+  it('not when the index names another opt-in number', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, undefined, { optIn: 9 });
+    expect(await processWork(await dueWork(r), r.deps, newTagState())).toEqual({ outcome: 'not_read', why: 'grant:opt-in-mismatch' });
+    expect(box.reads).toEqual([]);
+  });
+
+  it('not after the index says it is stopped, which ends the grant here', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { inbox: ['m1'], archive: ['m2'] });
+    const work = await dueWork(r);
+    // Stopped between due and the source list.
+    r.index.partitions.get(o)!.stopped = true;
+    const result = await processWork(work, r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'dropped', why: 'sources:target_stopped' });
+    expect(box.reads).toEqual(['folders']);
+    expect(r.stopsRecorded).toEqual([{ owner: o, record: work.optInRecord + 1 }]);
+    // And the next work is never read: the index hands out nothing, and the grant is ended.
+    r.index.partitions.get(o)!.stopped = false;
+    r.clock.now += 700_000;
+    expect(await processWork(await dueWork(r), r.deps, newTagState())).toEqual({ outcome: 'not_read', why: 'grant:stopped' });
+    expect(box.reads).toEqual(['folders']);
+  });
+
+  it('not part way through a walk', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { a: ['m1'], b: ['m2'], c: ['m3'] });
+    let writes = 0;
+    r.index.intercept = (call) => {
+      if (call === 'write' && ++writes === 1) r.index.partitions.get(o)!.stopped = true;
+      return undefined;
+    };
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'dropped', why: 'write:target_stopped' });
+    const readsAfter = box.reads.slice(box.reads.findIndex((x) => x.startsWith('read:')) + 1);
+    expect(readsAfter).toEqual([]);
+  });
+});
+
+describe('the firm-wide switch', () => {
+  it('stops a work at its next step', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { a: ['m1'], b: ['m2'], c: ['m3'] });
+    box.onRead = (op) => {
+      if (op === 'read:a') r.switchState.value = 'stopped';
+    };
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'halted', why: 'switch' });
+    expect(box.reads.at(-1)).toBe('read:a');
+    expect(r.index.callsFor(o, 'write')).toEqual([]);
+  });
+
+  it('while stopped, the loop doesn\'t even ask what is due', async () => {
+    const r = rig();
+    add(r, owner(1));
+    r.switchState.value = 'stopped';
+    const loop = new SyncLoop(r.deps, 1);
+    expect(await loop.once()).toBe(SWITCHED_OFF_WAIT_MS);
+    r.switchState.value = 'running';
+    r.enabled.value = false;
+    expect(await loop.once()).toBe(SWITCHED_OFF_WAIT_MS);
+    expect(r.index.calls).toEqual([]);
+  });
+});
+
+describe('the full-resync cap', () => {
+  it('a held folder isn\'t walked; one with a cursor is followed without asking', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { inbox: ['m1'], archive: ['m2'] }, { cursors: new Map([['archive', 'h-archive-1']]) });
+    r.walkVerdict.value = 'held';
+    await processWork(await dueWork(r), r.deps, newTagState());
+    expect(r.walks.map((w) => w.source)).toEqual(['mail_folder:inbox']);
+    expect(box.reads.filter((x) => x.startsWith('changes:'))).toEqual(['changes:archive:h-archive-1']);
+  });
+
+  it('a dead cursor walks from the start only if the cap allows it', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { inbox: ['m1'] }, { cursors: new Map([['inbox', 'forged']]) });
+    r.walkVerdict.value = 'wait';
+    await processWork(await dueWork(r), r.deps, newTagState());
+    expect(box.reads.filter((x) => x.startsWith('changes:'))).toEqual(['changes:inbox:forged']);
+    expect(r.walks).toHaveLength(1);
+    r.walkVerdict.value = 'allowed';
+    r.clock.now += 700_000;
+    await processWork(await dueWork(r), r.deps, newTagState());
+    expect(box.reads.filter((x) => x.startsWith('changes:')).slice(1)).toEqual(['changes:inbox:forged', 'changes:inbox:start']);
+  });
+});
+
+describe('the tag list', () => {
+  const entries = [{ number: 1, name: 'Project Larch', otherNames: [], type: 'deal', description: '' }];
+
+  it('the first write carries the update, the next the version the index gave it', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o, { a: ['m1'], b: ['m2'] });
+    r.tags.value = describeRead(entries, KEY);
+    const state = newTagState();
+    await processWork(await dueWork(r), r.deps, state);
+    const writes = r.index.callsFor(o, 'write').map((w) => w.body);
+    expect(writes[0].listUpdate).toMatchObject({ replaces: null });
+    expect(writes[0].tags).toEqual({ version: null, entries: [] });
+    expect(writes[1].listUpdate).toBeUndefined();
+    expect(writes[1].tags).toEqual({ version: { number: 1, digest: expect.any(String) }, entries: [] });
+    expect(state.lastAccepted).toEqual(r.index.newest);
+  });
+
+  it('a stale refusal is answered by replacing the index\'s newest version', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o);
+    r.index.newest = { number: 7, digest: 'older-list-digest-aaaa' };
+    r.tags.value = describeRead(entries, KEY);
+    const state = newTagState();
+    const result = await processWork(await dueWork(r), r.deps, state);
+    expect(result.outcome).toBe('done');
+    const writes = r.index.callsFor(o, 'write').map((w) => w.body);
+    expect(writes[0].listUpdate).toMatchObject({ replaces: null });
+    expect(writes[1].listUpdate).toMatchObject({ replaces: { number: 7, digest: 'older-list-digest-aaaa' } });
+    expect(state.lastAccepted).toMatchObject({ number: 8 });
+  });
+
+  it('a pinned walk carries exactly the pinned version and no update', async () => {
+    const r = rig();
+    const o = owner(1);
+    const pinned = { number: 4, digest: 'pinned-version-digest' };
+    add(r, o, undefined, { pinned });
+    r.index.newest = { number: 6, digest: 'newer-version-digest-x' };
+    r.tags.value = describeRead(entries, KEY);
+    await processWork(await dueWork(r), r.deps, newTagState());
+    const writes = r.index.callsFor(o, 'write').map((w) => w.body);
+    expect(writes).toHaveLength(1);
+    expect(writes[0].tags).toEqual({ version: pinned, entries: [] });
+    expect(writes[0].listUpdate).toBeUndefined();
+  });
+
+  it('a list that can\'t be read whole writes nothing, and the check pass still runs', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o, undefined, { check: [{ folderId: 'inbox', itemId: 'm1' }] });
+    r.tags.value = { kind: 'unavailable', reason: 'read_failed' };
+    await processWork(await dueWork(r), r.deps, newTagState());
+    expect(r.index.callsFor(o, 'write')).toEqual([]);
+    expect(r.index.callsFor(o, 'check_results')).toHaveLength(1);
+  });
+});
+
+describe('two copies running together', () => {
+  it('never work the same partition', async () => {
+    const r = rig();
+    for (let i = 1; i <= 6; i++) add(r, owner(i), { inbox: ['m1', 'm2', 'm3'], archive: ['m4'] });
+    const active = new Map<string, number>();
+    let maxActive = 0;
+    const worked: string[] = [];
+    const realOpen = r.deps.openGrant;
+    r.deps.openGrant = async (o, n) => {
+      const now = (active.get(o) ?? 0) + 1;
+      active.set(o, now);
+      maxActive = Math.max(maxActive, now);
+      worked.push(o);
+      return realOpen(o, n);
+    };
+    const onWork = (_res: WorkResult, p: PartitionRef): void => {
+      if (p.kind === 'mailbox') active.set(p.owner, (active.get(p.owner) ?? 1) - 1);
+    };
+    let loops: SyncLoop[] = [];
+    const hooks = {
+      sleep: async (_ms: number, stopped: () => boolean) => {
+        // Nothing due for this worker: the rest are held by the other workers, or done.
+        if (!stopped()) await new Promise((res) => setImmediate(res));
+      },
+      random: () => 0.5,
+      onWork,
+    };
+    loops = [new SyncLoop(r.deps, 2, hooks), new SyncLoop(r.deps, 2, hooks)];
+    loops.forEach((l) => l.start());
+    const allDone = (): boolean => [...r.index.partitions.values()].every((p) => p.stored.size === 4);
+    for (let i = 0; i < 10_000 && !allDone(); i++) await new Promise((res) => setImmediate(res));
+    await Promise.all(loops.map((l) => l.stop()));
+    expect(maxActive).toBe(1);
+    expect(new Set(worked).size).toBe(6);
+    expect(worked).toHaveLength(6);
+    for (let i = 1; i <= 6; i++) expect(r.index.partitions.get(owner(i))!.stored.size).toBe(4);
+  });
+
+  it('a copy whose hold ran out reads and writes nothing more, while the next holder syncs', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { a: ['m1'], b: ['m2'] });
+    let release!: () => void;
+    const stalled = new Promise<void>((res) => (release = res));
+    box.onRead = async (op) => {
+      if (op === 'read:a' && !box.reads.includes('second')) await stalled;
+    };
+    const first = processWork(await dueWork(r), r.deps, newTagState());
+    while (!box.reads.includes('read:a')) await new Promise((res) => setImmediate(res));
+
+    // The hold runs out; the index hands the partition to the other copy, which syncs it.
+    r.clock.now += 601_000;
+    box.reads.push('second');
+    const second = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(second.outcome).toBe('done');
+    const before = { reads: box.reads.length, calls: r.index.calls.length };
+
+    release();
+    expect(await first).toEqual({ outcome: 'halted', why: 'hold' });
+    expect(box.reads.length).toBe(before.reads);
+    expect(r.index.calls.length).toBe(before.calls);
+  });
+
+  it('a write under a lease the index handed out again is refused, and the work stops', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { a: ['m1'], b: ['m2'] });
+    const work = await dueWork(r);
+    // Another copy is handed the partition (its hold ended early on the index's clock).
+    r.index.partitions.get(o)!.lease = 'someone-else';
+    const result = await processWork(work, r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'dropped', why: 'sources:lease_lost' });
+    expect(box.reads).toEqual(['folders']);
+  });
+});

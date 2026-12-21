@@ -1,9 +1,9 @@
 # Index grants
 
 Status: built, off by default. Turn it on with `MCP_INDEX_GRANTS_ENABLED=true`
-and the settings below. The console page people opt in from and the sync loop
-that opens grants are built separately. Until they are, nothing creates or uses
-a grant.
+and the settings below. The console page people opt in from is built
+separately; until it is, nothing creates a grant. The [sync loop](index-sync.md)
+opens grants in the sync copy, when it is turned on there.
 
 An index grant lets the [sync-only copy](sync-copy.md) of this server read one
 person's mail for a retrieval index while that person isn't present. The
@@ -178,8 +178,9 @@ Then the token is redeemed for `Mail.Read`, the rotated refresh token is
 stored, and the ids of the mailbox's Junk Email, Deleted Items and Drafts are
 looked up.
 
-The session it returns offers three operations, each on one folder:
-`readChanges`, `batchRead` and `batchCheck`. Before each one it reads the
+The session it returns offers four operations: `listFolders`, the list of the
+owner's folders after policy that the sync loop sends the index, and three on
+one folder each, `readChanges`, `batchRead` and `batchCheck`. Before each one it reads the
 grant and the stop record again and repeats checks 4 to 7, reserves the
 operation against the day's cap, and writes an audit row naming the grant and
 the folder. Any of those failing refuses the operation before Graph is called.
@@ -196,8 +197,12 @@ index sent:
 - the batch read and check report it `removed` before reading its label or
   body;
 - every request goes through a Graph client that refuses any method but GET,
-  and any path outside the owner's own mail folders and messages, before it is
-  sent.
+  and any path outside the owner's own folder list, mail folders, their child
+  folders and messages, before it is sent;
+- the folder list, the batch read and the batch check hold the grant's lease
+  and share its two Graph slots with the change feed, so at most two requests
+  are in flight per mailbox across replicas
+  ([index change feed](index-change-feed.md#rate)).
 
 ### Fails closed
 
@@ -262,12 +267,12 @@ No table is created until grants are on and something is done with one.
 - **The console page and the opt-in flow** that call `grantConsentUrl`,
   `redeemGrantConsent`, `createGrant`, `renewGrant` and `endGrant`, and the
   reminders before a grant runs out.
-- **The sync loop** that asks the index what is due and calls
-  `openGrantForSync`, and that confirms pending stops with the index.
+- **Confirming pending stops with the index.** The [sync loop](index-sync.md)
+  only reads; passing a stop on is the answering copy's call.
 - **Turning the feature off ends nothing by itself.** With grants off every
-  grant is refused, but the rows stay. The switch that ends every grant, and
-  the gentler one that suspends the sync copy, are part of the index's
-  controls, built separately.
+  grant is refused, but the rows stay. The switch that ends every grant is
+  part of the index's controls, built separately. The gentler one that stops
+  the sync loop is built ([index sync loop](index-sync.md#the-firm-wide-off-switch)).
 - **The sync copy's access to the grant store** in the templates, and the
   grant key delivered to it from Key Vault. Today's template gives the sync
   copy no storage and no secret.

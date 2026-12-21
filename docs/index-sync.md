@@ -1,0 +1,217 @@
+# The index sync loop
+
+Status: built, off by default. It runs only in the [sync-only copy](sync-copy.md),
+and only with `MCP_INDEX_SYNC_LOOP_ENABLED=true`. With the setting off nothing
+here runs, and the copy that answers people never runs it, whatever its
+settings say.
+
+The loop keeps an outside retrieval index current with opted-in people's mail.
+This server makes every call and the index makes none back. The loop asks the
+index's writer what is due, checks that it holds a live grant for that person
+with the same opt-in number, reads the changes as the grant's owner, cuts them
+into clean chunks and sends them. The index decides what is due and this server
+decides what may be read.
+
+It is not a tool and not a route. The sync copy has no address, no tools and no
+sign-in, so nothing outside the process can reach the loop, and nothing it does
+can slow anyone's own request: the copy that answers people never runs it.
+`src/__tests__/indexSyncSurface.test.ts` follows every import from every
+function and MCP module and fails if one reaches the loop, and checks that the
+function loader starts it in the sync copy only.
+
+Code: [`src/services/indexSync/`](../src/services/indexSync/).
+
+## What one work does
+
+The index hands out one partition at a time and holds it for that caller for
+ten minutes. Each handing out comes with a random lease, and every message the
+loop sends for the work carries the lease, the partition's epoch, the opt-in
+number and the policy revision. The index refuses a message whose lease isn't
+its newest for the partition, or whose hold has ended. In order, the loop:
+
+1. **Reads only a mailbox.** This build has no reader for shared sites, so a
+   site's work is dropped unread.
+2. **Opens the person's grant** with the opt-in number the index named
+   (`openGrantForSync`, [index grants](index-grants.md)). Opening checks this
+   server's own stop record, the number, the lifetime and the 14-day rule
+   before the refresh token is redeemed. Without a live grant carrying the same
+   number, nothing is read and nothing is sent.
+3. **Sends the whole list of folders it walks**, after policy, before anything
+   else, in parts of at most 5,000, within the five minutes the index allows.
+   A folder is on the list only when every rule the change feed applies to a
+   whole folder passes: the `mail` service on for the tenant and the person,
+   the person's mail indexing switch, Junk Email, Deleted Items and Drafts left
+   out, and the folder's name not on the mail deny list. Nothing inside an
+   excluded or denied folder is listed, not even its children. A rule that
+   can't be read refuses the list rather than send one short by a folder. A
+   mailbox with more than 50,000 folders sends only the marker that says so.
+4. **Runs the check pass.** For each item the index asked about, the batch
+   check answers allowed, removed or try again, as the grant's owner. An item
+   in a folder no longer on the list is removed. The answers go back in one
+   call.
+5. **Follows each folder** from the cursor the index holds for it, folders the
+   index already follows first. A folder with no cursor, or whose cursor is
+   dead, is walked from the start, which counts against the cap below. Each
+   change feed page asks Graph for at most 20 items, one write's worth; the
+   changed messages are read through the batch read as clean chunks, and the
+   page goes to the index with its new cursor in one write. A page with a
+   message the batch read couldn't give a verdict on is not sent, so the
+   cursor never moves past a message that was neither sent nor removed; the
+   next work tries the page again.
+
+A work ends early on a refusal that means it is over: `epoch_changed` (the
+partition was cleared), `lease_lost` (the hold ended or the partition went to
+another caller), and `target_stopped`. On `target_stopped` the loop also ends
+the matching grant here (`recordIndexStop`), so a stop holds on both sides.
+
+A work that ran out of hold after the index took its list still counts as a
+successful sync for the 14-day rule: a large mailbox takes many works.
+
+## Two copies never work one partition
+
+Four things keep two copies, or two workers in one copy, apart:
+
+- **The index's hold.** It hands each partition to one caller at a time.
+- **The lease.** A message under a lease the index has since handed out again,
+  or whose hold has ended, is refused and stores nothing.
+- **The loop's own deadline.** It stops starting reads and writes a minute
+  before the hold ends, by its own clock, so it never reads a partition the
+  index may already have handed to someone else.
+- **The grant's lease.** Only the process holding a grant's lease reads that
+  mailbox ([index change feed](index-change-feed.md#rate)). The folder list,
+  the batch read and the batch check now take it too, as the change feed
+  always has, so even an overlapping hold can't put two readers on one
+  mailbox.
+
+## People come first
+
+At most two Graph requests are in flight per mailbox, across every worker and
+every replica: every request the loop sends for a grant takes one of the
+grant's two shared slots, under the grant's lease. A throttled read stops
+that folder for the rest of the work, and its page isn't sent. The loop runs in the
+sync copy alone, a separate app, so its work never queues behind or ahead of
+anyone's own request.
+
+Each replica runs `MCP_INDEX_SYNC_WORKERS` workers, one partition each, 1 by
+default and at most 4. When nothing is due a worker asks again in about a
+minute; when the index can't answer it backs off from 15 seconds to 5 minutes.
+
+## The firm-wide off switch
+
+One row in table `IndexSyncControl` stops the loop for the whole firm. Every
+step reads it first: before each ask, and before every read and every call in
+a work. Setting it stops the loop at its next step, not at its next restart.
+While it says stopped, workers read nothing and call nothing and look again
+every ten seconds. No row means running; a row that can't be read, or says
+anything but `running`, means stopped.
+
+```bash
+# Stop the loop now
+az storage entity insert --auth-mode login --account-name <storage> --table-name IndexSyncControl \
+  --entity PartitionKey=switch RowKey=firm state=stopped by=<you> --if-exists replace
+# Let it run again
+az storage entity merge --auth-mode login --account-name <storage> --table-name IndexSyncControl \
+  --entity PartitionKey=switch RowKey=firm state=running by=<you>
+```
+
+The table is not in the [settings snapshots](settings-backup.md), so restoring
+settings can't turn the loop back on. The switch stops reading; it ends no
+grant. To end every grant at once, disable the grant registration's service
+principal ([index grants](index-grants.md#the-grant-registration)).
+
+`MCP_INDEX_SYNC_LOOP_ENABLED` is read on every step too. Changing it restarts
+the app, so it is the slower of the two.
+
+## The full-resync cap
+
+The index asks for a full read of a folder by handing it out with no cursor.
+One that misbehaves could do that on every handing out and have the loop read
+everything again and again. So each folder may be walked from the start at
+most once an hour and three times in 24 hours, the way a rebuild is capped. A
+fourth inside 24 hours holds the folder and logs
+`ALERT index full resync held`. The folder stays held until an operator
+releases it by deleting its row:
+
+```bash
+az storage entity query --auth-mode login --account-name <storage> --table-name IndexSyncControl --filter "held eq true"
+az storage entity delete --auth-mode login --account-name <storage> --table-name IndexSyncControl \
+  --partition-key <PartitionKey> --row-key <RowKey>
+```
+
+A walk is counted before it starts. When the count can't be read or written,
+the walk waits for the next work: it never starts uncounted. A folder that
+already has a cursor, which is most of them most of the time, is followed
+without asking. The grant's daily operation cap still applies on top
+(`MCP_INDEX_GRANT_DAILY_OPERATIONS`).
+
+## Where the index is
+
+The loop calls the index writer with the sync copy's own managed identity, at a
+private address only:
+
+- **The image refuses to start** when the loop is on and the writer's URL isn't
+  `https`, names a public address, or names a host with any public answer, or
+  one that doesn't resolve (`src/startup/checkKeys.ts`).
+- **Every connection checks again.** The connection's lookup resolves the name
+  and refuses to connect when any answer is public, so a name that changes its
+  answer after startup is refused at the next connection.
+- **Private** means 10/8, 172.16/12, 192.168/16, the shared range 100.64/10
+  and IPv6 unique local fc00::/7. Loopback and link-local, which includes the
+  instance metadata endpoint, are refused.
+- No redirect is followed, and an answer over 1 MiB is not read.
+
+Every answer is checked field by field before the loop acts on it. One that
+doesn't fit, or speaks another major version of the protocol, is the index
+being unavailable: a misbehaving index can only make the loop wait. A cursor
+the index hands back is an opaque handle the change feed issued for that grant
+and that folder; anything else is refused before any Graph request
+([index change feed](index-change-feed.md#cursors)).
+
+## Tags
+
+When the firm keeps a tag list ([search by meaning: tags](search-by-meaning-tags.md)),
+every write carries the version of the list the index holds, and the loop keeps
+the two sides in step. It reads the whole list with the sync copy's Graph
+identity after a work is handed out, never before. When the list differs from
+the last version the index accepted from it, the first write of the work
+carries the list update. A stale refusal names the index's newest version, and
+the loop sends the update again as replacing that one. A walk pinned to a
+version carries exactly that version. A list that can't be read whole writes
+nothing that work; the check pass still runs.
+
+**A mailbox write carries no tag entries.** Each write is meant to carry the
+entries its partition's holder can open, for name matching. A mailbox's holder
+is a person, and the grant reads only their mail: it can't open the list, so
+the sync copy can't tell which entries that person may open. Rather than guess,
+the loop sends none. That never widens what a person's mail is matched
+against. It means mail isn't tagged by name until a way to learn each
+person's entries is decided.
+
+## Settings
+
+| Setting | Meaning |
+|---|---|
+| `MCP_INDEX_SYNC_LOOP_ENABLED` | `true` turns the loop on in the sync copy. Needs `MCP_INDEX_GRANTS_ENABLED`, `MCP_CHANGE_FEED_ENABLED` and `INDEX_SYNC_ENABLED` on as well; the image refuses to start otherwise |
+| `MCP_INDEX_WRITER_URL` | The index writer's base URL: `https`, at a private address |
+| `MCP_INDEX_WRITER_AUDIENCE` | The Entra audience the writer checks tokens against |
+| `MCP_INDEX_WRITER_IDENTITY_CLIENT_ID` | The client id of the user-assigned identity the sync copy calls the writer with |
+| `MCP_INDEX_SYNC_WORKERS` | Partitions one replica works at once, 1 to 4. Default 1 |
+| `MCP_SYNC_GRAPH_IDENTITY_CLIENT_ID` | The client id of the sync copy's Graph identity (`<appName>-sync`), which reads the tag list. Only when tags are on |
+
+The templates don't set these yet, as they don't yet set the grant
+registration's settings ([sync-only copy](sync-copy.md#deploying-it)). The
+templates do create `IndexSyncControl` and give the sync copy's storage
+identity Contributor on it alone; an existing install gets it by applying its
+template again with `syncCopy=true`. Without the table the switch reads as
+stopped, so the loop does nothing.
+
+## What it doesn't do
+
+- **Shared sites.** A site's work is dropped. Reading sites needs the sync
+  copy's own Graph identity and its tripwire, built separately.
+- **The weekly presence check.** A work marked due one is worked as usual and
+  the check isn't answered, so the index's presence signal goes to alert.
+- **Confirming pending stops with the index.** Passing a stop on is the
+  answering copy's call, not the sync copy's.
+
+The threat analysis is [threat model section 19](threat-model.md#19-the-index-sync-loop).

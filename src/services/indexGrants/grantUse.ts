@@ -27,7 +27,10 @@ import { Client } from '@microsoft/microsoft-graph-client';
 import { logAccessStrict } from '../auditLog.js';
 import { readChanges, type ChangePage, type FeedGrant } from '../changeFeed/changeFeed.js';
 import { deleteGrantCursors } from '../changeFeed/cursorStore.js';
-import { batchCheck, batchRead, type CheckOutcome, type IndexBatchContext, type ReadOutcome } from '../indexBatch.js';
+import { holdGrant } from '../changeFeed/grantLease.js';
+import { limitToGrant } from '../changeFeed/grantLimiter.js';
+import { listMailSources, type MailSourceList } from '../changeFeed/mailSources.js';
+import { batchCheck, batchRead, type CheckOutcome, type ReadOutcome } from '../indexBatch.js';
 import { EXCLUDED_WELL_KNOWN_FOLDERS, isExcludedFolder, type MailBounds } from '../mailBounds.js';
 import {
   assertSyncCopy,
@@ -79,8 +82,9 @@ function isDeltaSegment(segment: string): boolean {
 }
 
 /**
- * Whether `path` is the owner's own mail: a mail folder, its messages or its
- * delta feed, or a message, under `/me` or the owner's own `/users/{id}`.
+ * Whether `path` is the owner's own mail: the folder list, a mail folder, its
+ * child folders, its messages or its delta feed, or a message, under `/me` or
+ * the owner's own `/users/{id}`.
  * Absolute URLs (delta links) must be Graph's own v1.0 host. Anything else,
  * `$batch`, another person, files, calendar or the directory, is refused.
  */
@@ -107,9 +111,12 @@ function mailPath(path: string, ownerId: string): { ok: true; folder?: string } 
   const head = rest[0]?.replace(/^mailFolders\('(.+)'\)$/, 'mailFolders/$1') ?? '';
   const parts = head.includes('/') ? [...head.split('/'), ...rest.slice(1)] : rest;
   if (parts[0] === 'messages' && parts.length <= 2 && !parts.some((p) => p.startsWith('$'))) return { ok: true };
+  // The mailbox's top-level folder list, for the list of folders the sync loop walks.
+  if (parts[0] === 'mailFolders' && parts.length === 1) return { ok: true };
   if (parts[0] === 'mailFolders' && parts.length >= 2) {
     const tail = parts.slice(2);
     const allowed = tail.length === 0
+      || (tail.length === 1 && tail[0] === 'childFolders')
       || (tail[0] === 'messages' && (tail.length === 1 || (tail.length === 2 && isDeltaSegment(tail[1]))));
     return allowed ? { ok: true, folder: parts[1] } : { ok: false };
   }
@@ -174,8 +181,10 @@ export interface GrantSession {
   readonly grantId: string;
   readonly ownerId: string;
   readonly optInNumber: number;
-  /** One change feed page for a folder. */
-  readChanges(folder: GrantFolder, cursor?: string): Promise<ChangePage>;
+  /** Every folder the grant walks, after policy, or only that there are more than `limit`. */
+  listFolders(limit: number): Promise<MailSourceList>;
+  /** One change feed page for a folder, of at most `pageSize` items when given. */
+  readChanges(folder: GrantFolder, cursor?: string, pageSize?: number): Promise<ChangePage>;
   /** Clean chunks for up to 20 messages in a folder. */
   batchRead(folder: GrantFolder, itemIds: readonly string[]): Promise<ReadOutcome[]>;
   /** Allowed or removed for up to 20 messages in a folder. */
@@ -317,26 +326,48 @@ export async function openGrantForSync(input: { tenantId?: string; ownerId: stri
   };
 
   const feedGrant = (bounds: MailBounds): FeedGrant => ({ grantId: view.grantId, tenantId, ownerId: view.ownerId, ownerEmail: view.ownerEmail, graph, bounds });
-  const batchCtx = (bounds: MailBounds): IndexBatchContext => ({ graph, tenantId, owner, bounds });
+
+  /**
+   * Run `work` holding the grant's lease, with every Graph request it sends
+   * taking one of the grant's two shared slots, as the change feed does. So
+   * the folder list, the batch read and the batch check count against the
+   * same two requests in flight per mailbox as the feed, across replicas.
+   */
+  const limited = async <T>(work: (g: GraphLike) => Promise<T>): Promise<T> => {
+    const { fence, release } = await holdGrant(view.grantId);
+    try {
+      const out = await work(limitToGrant(graph, view.grantId, fence));
+      // A request the fence held back reads as a failed item; refuse the whole call instead.
+      fence.assertCanSend();
+      return out;
+    } finally {
+      await release();
+    }
+  };
 
   return Object.freeze({
     grantId: view.grantId,
     ownerId: view.ownerId,
     optInNumber: view.optInNumber,
-    async readChanges(folder: GrantFolder, cursor?: string) {
+    async listFolders(limit: number) {
+      if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('limit must be a non-negative whole number');
+      const bounds = await before('index.grant_folders', 'all');
+      return limited((g) => listMailSources(g, { tenantId, ownerId: view.ownerId, bounds, limit }));
+    },
+    async readChanges(folder: GrantFolder, cursor?: string, pageSize?: number) {
       const folderId = validFolder(folder, excluded);
       const bounds = await before('index.grant_changes', folderId);
-      return readChanges(feedGrant(bounds), { kind: 'mailFolder', folderId }, cursor, clock());
+      return readChanges(feedGrant(bounds), { kind: 'mailFolder', folderId }, cursor, clock(), pageSize === undefined ? {} : { pageSize });
     },
     async batchRead(folder: GrantFolder, itemIds: readonly string[]) {
       const folderId = validFolder(folder, excluded);
       const bounds = await before('index.grant_read', folderId);
-      return batchRead(batchCtx(bounds), { kind: 'mail_folder', folderId }, itemIds);
+      return limited((g) => batchRead({ graph: g, tenantId, owner, bounds }, { kind: 'mail_folder', folderId }, itemIds));
     },
     async batchCheck(folder: GrantFolder, itemIds: readonly string[]) {
       const folderId = validFolder(folder, excluded);
       const bounds = await before('index.grant_check', folderId);
-      return batchCheck(batchCtx(bounds), { kind: 'mail_folder', folderId }, itemIds);
+      return limited((g) => batchCheck({ graph: g, tenantId, owner, bounds }, { kind: 'mail_folder', folderId }, itemIds));
     },
   });
 }

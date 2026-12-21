@@ -491,7 +491,8 @@ describe('the grant\'s Graph client', () => {
       'https://graph.microsoft.com/beta/me/messages',
       'https://evil.example/v1.0/me/messages',
       'https://graph.microsoft.com:8443/v1.0/me/messages',
-      '/me/mailFolders/inbox1/childFolders',
+      '/me/mailFolders/inbox1/childFolders/sub1',
+      '/me/mailFolders/inbox1/childFolders/sub1/messages',
       '/me/mailFolders/inbox1/messages/m-new/move',
     ]) {
       expect(() => graph().api(path)).toThrow(expect.objectContaining({ reason: 'service-refused' }));
@@ -502,6 +503,9 @@ describe('the grant\'s Graph client', () => {
   it('allows the owner\'s folders, messages and delta links', async () => {
     const g = graph();
     for (const path of [
+      // The folder list the sync loop sends the index: the top level, and each folder's children.
+      '/me/mailFolders',
+      '/me/mailFolders/inbox1/childFolders',
       '/me/mailFolders/inbox1',
       '/me/messages/m-new',
       `/users/${OWNER}/mailFolders/inbox1/messages/delta`,
@@ -838,8 +842,16 @@ function siteModuleTables(): string[] {
   return [...new Set(names)];
 }
 
+/** The tables the sync loop names (services/indexSync): its switch and full-resync cap. */
+function syncLoopTables(): string[] {
+  const dir = join(__dirname, '..', 'services', 'indexSync');
+  return [...new Set(readdirSync(dir)
+    .filter((f) => f.endsWith('.ts'))
+    .flatMap((f) => [...readFileSync(join(dir, f), 'utf8').matchAll(/\b\w*TABLE\w*\s*=\s*'(\w+)'|getTableClient\(\s*'(\w+)'/g)].map((m) => m[1] ?? m[2])))];
+}
+
 describe('the tables the sync copy uses', () => {
-  it('are the template\'s list: what a grant touches, and the site module\'s tables', async () => {
+  it('are the template\'s list: what a grant touches, the sync loop\'s and the site module\'s tables', async () => {
     const touched = new Set<string>();
     const written = new Set<string>();
     const sync = (): boolean => process.env.MCP_RUN_MODE === 'sync';
@@ -877,6 +889,9 @@ describe('the tables the sync copy uses', () => {
     // Nothing listed that neither module uses: the list is no wider than the code.
     const site = siteModuleTables();
     expect(site.filter((t) => !listed.includes(t))).toEqual([]);
-    expect([...new Set([...touched, ...site])].sort()).toEqual([...listed].sort());
+    const loop = syncLoopTables();
+    expect(loop).toEqual(['IndexSyncControl']);
+    expect(loop.filter((t) => !(SYNC_READ_WRITE_TABLES as readonly string[]).includes(t))).toEqual([]);
+    expect([...new Set([...touched, ...site, ...loop])].sort()).toEqual([...listed].sort());
   });
 });

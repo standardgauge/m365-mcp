@@ -50,6 +50,10 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
 - [Retrieval hooks](retrieval-hooks.md) — proposal: why there is no
   retrieval index in this server, an optional tool on Microsoft's Retrieval
   API, and the change feed and live re-read an outside index would use
+- [Index sync loop](index-sync.md) — off by default, in the sync-only copy
+  only: asks an outside index what is due and sends it opted-in mail through
+  index grants, at a private address only; the full-resync cap, two requests
+  per mailbox, and the firm-wide off switch
 - [Index change feed](index-change-feed.md) — the internal, off-by-default
   feed of changes in one mail folder or drive for the server's own index
   sync: opaque cursors bound to grant and source, a policy revision, and

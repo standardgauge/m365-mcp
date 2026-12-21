@@ -90,8 +90,8 @@ export const INDEX_ITEM_MAX_CHARS = 200_000;
 export const INDEX_BATCH_MAX_CHARS = 2_000_000;
 
 /** True when INDEX_SYNC_ENABLED is `true`. Read on every call, so turning it off takes effect at once. */
-export function indexSyncEnabled(): boolean {
-  return (process.env.INDEX_SYNC_ENABLED ?? '').trim().toLowerCase() === 'true';
+export function indexSyncEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.INDEX_SYNC_ENABLED ?? '').trim().toLowerCase() === 'true';
 }
 
 /** The index sync is off on this server (INDEX_SYNC_ENABLED). */

@@ -40,7 +40,9 @@ A *source* is a mail folder in the grant owner's own mailbox, or a SharePoint
 drive in a site. There is no mailbox parameter. Every mail request is to
 `/me`, so the feed can't be pointed at another person's mail.
 
-Pass no cursor to walk a source from the beginning. Writes are the caller's
+Pass no cursor to walk a source from the beginning. An optional `pageSize`,
+1 to 200, asks Graph for fewer items a page than the default 50; the sync loop
+asks for 20, one index write's worth. Writes are the caller's
 to make idempotent: Graph can repeat a change, and a mail move arrives as a
 removal from one folder and an addition to another, in either order.
 

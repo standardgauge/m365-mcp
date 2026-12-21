@@ -1,0 +1,280 @@
+/**
+ * The sync loop's parts that touch storage, Graph and the index's answers
+ * (services/indexSync, changeFeed/mailSources.ts, indexGrants).
+ *
+ *  - The firm-wide switch: no row is running, `stopped` and anything
+ *    unreadable stop the loop.
+ *  - The full-resync cap: once an hour, three in 24 hours, then held until an
+ *    operator deletes the row. A storage failure never starts an uncounted walk.
+ *  - The folder list: every whole-source rule applied, nothing read inside an
+ *    excluded or denied folder, the limit, and a rule that can't be read
+ *    refusing the whole list.
+ *  - The grant's Graph client lets the folder list through and nothing more.
+ *  - Ended grants, as `due` is told of them.
+ *  - Every answer from the index is checked before anything acts on it.
+ */
+import { jest } from '@jest/globals';
+import { randomBytes } from 'crypto';
+
+jest.mock('@azure/data-tables', () => jest.requireActual<{ dataTablesModule: unknown }>('./fixtures/memoryTables').dataTablesModule);
+jest.mock('../services/telemetry.js', () => ({}));
+
+process.env.AZURE_STORAGE_CONNECTION_STRING = 'UseDevelopmentStorage=true';
+process.env.AZURE_TENANT_ID = 'tenant-a';
+
+import { memoryTables } from './fixtures/memoryTables';
+import { ChangeFeedRefused } from '../services/changeFeed/config.js';
+import { listMailSources } from '../services/changeFeed/mailSources.js';
+import { addGlobalDenyEntry } from '../services/denyList.js';
+import { setMailConfig } from '../services/userMailConfig.js';
+import { endedGrantOwners } from '../services/indexGrants/grantStore.js';
+import { restrictToOwnMail } from '../services/indexGrants/grantUse.js';
+import { writeStop } from '../services/indexGrants/stopRecord.js';
+import { claimFullWalk, CONTROL_TABLE, readSwitch, resetControlForTests, RESYNC_HELD_MARKER, writeSwitch } from '../services/indexSync/control.js';
+import { parseWork, WriterClient } from '../services/indexSync/writer.js';
+
+const TENANT = 'tenant-a';
+const OWNER = '11111111-1111-1111-1111-111111111111';
+const HOUR = 60 * 60 * 1000;
+const T0 = Date.parse('2026-12-21T09:00:00Z');
+
+beforeEach(() => {
+  memoryTables.clear();
+  memoryTables.beforeGet = null;
+  memoryTables.beforeList = null;
+  memoryTables.beforeWrite = null;
+  resetControlForTests();
+  delete process.env.MCP_RUN_MODE;
+});
+
+describe('the firm-wide switch', () => {
+  it('runs with no row, stops when set, runs again when set back', async () => {
+    expect(await readSwitch()).toBe('running');
+    await writeSwitch('stopped', 'operator@contoso.com');
+    expect(await readSwitch()).toBe('stopped');
+    await writeSwitch('running', 'operator@contoso.com');
+    expect(await readSwitch()).toBe('running');
+  });
+
+  it('is stopped when the row can\'t be read or says anything else', async () => {
+    await writeSwitch('running', 'op');
+    memoryTables.beforeGet = (t) => {
+      if (t === CONTROL_TABLE) throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
+    };
+    expect(await readSwitch()).toBe('stopped');
+    memoryTables.beforeGet = null;
+    for (const row of memoryTables.table(CONTROL_TABLE).values()) row.state = 'paused';
+    expect(await readSwitch()).toBe('stopped');
+  });
+});
+
+describe('the full-resync cap', () => {
+  const scope = { partition: `mailbox:${OWNER}`, source: 'mail_folder:AAMk/inbox+id==' };
+
+  it('allows one an hour and three in a day, then holds the folder until its row is deleted', async () => {
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    expect(await claimFullWalk(scope, T0)).toBe('allowed');
+    expect(await claimFullWalk(scope, T0 + 10 * 60_000)).toBe('wait');
+    expect(await claimFullWalk(scope, T0 + HOUR)).toBe('allowed');
+    expect(await claimFullWalk(scope, T0 + 2 * HOUR)).toBe('allowed');
+    expect(await claimFullWalk(scope, T0 + 3 * HOUR)).toBe('held');
+    expect(errors.mock.calls.flat().join(' ')).toContain(RESYNC_HELD_MARKER);
+    // Held stays held, even after the day has passed.
+    expect(await claimFullWalk(scope, T0 + 30 * HOUR)).toBe('held');
+    // Another folder isn't affected.
+    expect(await claimFullWalk({ ...scope, source: 'mail_folder:other' }, T0 + 3 * HOUR)).toBe('allowed');
+    // The operator releases it by deleting its row.
+    const held = memoryTables.rows(CONTROL_TABLE).find((r) => r.held === true)!;
+    memoryTables.table(CONTROL_TABLE).delete(`${held.partitionKey}\u0000${held.rowKey}`);
+    expect(await claimFullWalk(scope, T0 + 30 * HOUR)).toBe('allowed');
+    errors.mockRestore();
+  });
+
+  it('counts the day as a rolling 24 hours', async () => {
+    for (const h of [0, 1, 2]) expect(await claimFullWalk(scope, T0 + h * HOUR)).toBe('allowed');
+    expect(await claimFullWalk(scope, T0 + 24 * HOUR + 1)).toBe('allowed');
+  });
+
+  it('never starts a walk it couldn\'t count', async () => {
+    memoryTables.beforeWrite = (t) => {
+      if (t === CONTROL_TABLE) throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
+    };
+    expect(await claimFullWalk(scope, T0)).toBe('wait');
+    memoryTables.beforeWrite = null;
+    memoryTables.beforeGet = (t) => {
+      if (t === CONTROL_TABLE) throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
+    };
+    expect(await claimFullWalk(scope, T0)).toBe('wait');
+  });
+});
+
+describe('the folder list', () => {
+  type Folder = { id: string; displayName: string; childFolderCount?: number };
+  function graphOf(tree: Record<string, Folder[]>, pageSize = 100): { graph: { api(path: string): unknown }; paths: string[] } {
+    const paths: string[] = [];
+    const graph = {
+      api(path: string) {
+        paths.push(path);
+        const chain: Record<string, unknown> = {};
+        chain.select = () => chain;
+        chain.top = () => chain;
+        chain.get = async () => {
+          const [base, skip] = path.split('?skip=');
+          const key = base.replace('https://graph.microsoft.com/v1.0', '');
+          const all = tree[key];
+          if (!all) throw Object.assign(new Error('not found'), { statusCode: 404 });
+          const start = Number(skip ?? 0);
+          const page: Record<string, unknown> = { value: all.slice(start, start + pageSize) };
+          if (start + pageSize < all.length) page['@odata.nextLink'] = `https://graph.microsoft.com/v1.0${key}?skip=${start + pageSize}`;
+          return page;
+        };
+        return chain;
+      },
+    };
+    return { graph, paths };
+  }
+  const bounds = { excludedFolderIds: new Set(['junk-id']), receivedOnOrAfter: '2026-01-01T00:00:00Z' };
+  const tree: Record<string, Folder[]> = {
+    '/me/mailFolders': [
+      { id: 'inbox', displayName: 'Inbox', childFolderCount: 1 },
+      { id: 'junk-id', displayName: 'Junk Email', childFolderCount: 1 },
+      { id: 'legal', displayName: 'Legal', childFolderCount: 1 },
+      { id: 'archive', displayName: 'Archive' },
+    ],
+    '/me/mailFolders/inbox/childFolders': [{ id: 'inbox-clients', displayName: 'Clients' }],
+    '/me/mailFolders/junk-id/childFolders': [{ id: 'junk-child', displayName: 'Spam' }],
+    '/me/mailFolders/legal/childFolders': [{ id: 'legal-child', displayName: 'Matters' }],
+  };
+
+  it('lists every folder that passes policy, and reads nothing inside an excluded or denied one', async () => {
+    await addGlobalDenyEntry(TENANT, 'mail', 'Legal', 'admin');
+    const { graph, paths } = graphOf(tree);
+    const list = await listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 });
+    expect(list).toEqual({ overLimit: false, folderIds: ['inbox', 'archive', 'inbox-clients'] });
+    expect(paths.some((p) => p.includes('junk-id') || p.includes('legal'))).toBe(false);
+  });
+
+  it('follows Graph\'s pages', async () => {
+    const many: Record<string, Folder[]> = { '/me/mailFolders': Array.from({ length: 7 }, (_, i) => ({ id: `f${i}`, displayName: `F${i}` })) };
+    const { graph } = graphOf(many, 3);
+    const list = await listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 });
+    expect(list).toEqual({ overLimit: false, folderIds: ['f0', 'f1', 'f2', 'f3', 'f4', 'f5', 'f6'] });
+  });
+
+  it('says only that the list is over the limit', async () => {
+    const { graph } = graphOf(tree);
+    expect(await listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 2 })).toEqual({ overLimit: true });
+  });
+
+  it('is refused whole when mail is off for the person, and when a rule can\'t be read', async () => {
+    await setMailConfig(TENANT, OWNER, { disable_mail_indexing: true }, 'admin');
+    const { graph } = graphOf(tree);
+    await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 10 })).rejects.toMatchObject({ reason: 'source-refused' });
+    memoryTables.clear();
+    memoryTables.beforeList = (t) => {
+      if (t === 'GlobalDenyList') throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
+    };
+    const err = await listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 10 }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ChangeFeedRefused);
+    expect((err as ChangeFeedRefused).reason).toBe('policy-unavailable');
+  });
+});
+
+describe('the grant\'s Graph client', () => {
+  const sent: string[] = [];
+  const raw = { api: (p: string) => ({ get: async () => void sent.push(p), select() { return this; }, top() { return this; } }) };
+  const g = restrictToOwnMail(raw as never, OWNER, new Set(['junk-id']));
+
+  it('lets the folder list and a folder\'s children through', () => {
+    expect(() => g.api('/me/mailFolders')).not.toThrow();
+    expect(() => g.api('/me/mailFolders/inbox/childFolders')).not.toThrow();
+    expect(() => g.api('https://graph.microsoft.com/v1.0/me/mailFolders?$skip=100')).not.toThrow();
+  });
+
+  it('and nothing more', () => {
+    for (const path of ['/me/mailFolders/inbox/childFolders/x', '/me/mailFolders/junk-id/childFolders', '/me/mailFolders/drafts/childFolders', '/users/someone-else/mailFolders', '/me/drive/root/children', '/me/mailFolders/inbox/childFolders/x/messages']) {
+      expect(() => g.api(path)).toThrow();
+    }
+  });
+});
+
+describe('ended grants', () => {
+  beforeEach(() => {
+    process.env.MCP_INDEX_GRANTS_ENABLED = 'true';
+    process.env.MCP_INDEX_GRANT_KEY = randomBytes(32).toString('hex');
+    delete process.env.MCP_SESSION_HMAC_KEY;
+    delete process.env.MCP_DATA_ENCRYPTION_KEY;
+  });
+
+  it('are the people with a stop row and no grant newer than it', async () => {
+    const A = '0000000a-0000-0000-0000-000000000000';
+    const B = '0000000b-0000-0000-0000-000000000000';
+    const C = '0000000c-0000-0000-0000-000000000000';
+    await writeStop(TENANT, A, { kind: 'stop', reason: 'opted-out', source: 'server', coversThrough: 5 });
+    await writeStop(TENANT, B, { kind: 'ended', reason: 'expired', source: 'server', coversThrough: 3 });
+    await writeStop('another-tenant', C, { kind: 'stop', reason: 'admin', source: 'server', coversThrough: 9 });
+    // B opted in again since, with a newer number; C has a live grant and no stop.
+    memoryTables.createTables(['IndexGrants']);
+    const grants = memoryTables.table('IndexGrants');
+    grants.set(`${TENANT}\u0000${B}`, { partitionKey: TENANT, rowKey: B, optInNumber: '4' });
+    grants.set(`${TENANT}\u0000${C}`, { partitionKey: TENANT, rowKey: C, optInNumber: '2' });
+    process.env.MCP_RUN_MODE = 'sync';
+    expect(await endedGrantOwners()).toEqual([A]);
+  });
+});
+
+describe('answers from the index', () => {
+  const base = {
+    partition: { kind: 'mailbox', owner: OWNER },
+    epoch: 2,
+    optInRecord: 7,
+    cursors: [{ source: { kind: 'mail_folder', folderId: 'inbox' }, cursor: 'cf1_x' }],
+    check: [],
+    pinned: null,
+    presenceCheck: false,
+    lease: 'lease-1',
+    heldUntil: '2026-12-21T09:10:00Z',
+  };
+
+  it('a well-formed work is read', () => {
+    expect(parseWork(base)).toMatchObject({ epoch: 2, optInRecord: 7, lease: 'lease-1' });
+  });
+
+  it.each([
+    ['a drive under a mailbox', { cursors: [{ source: { kind: 'drive', driveId: 'd' }, cursor: 'c' }] }],
+    ['two cursors for one folder', { cursors: [base.cursors[0], base.cursors[0]] }],
+    ['more than 20 items to check', { check: Array.from({ length: 21 }, (_, i) => ({ source: { kind: 'mail_folder', folderId: 'inbox' }, itemId: `m${i}` })) }],
+    ['an owner that isn\'t an object id', { partition: { kind: 'mailbox', owner: 'someone@contoso.com' } }],
+    ['no lease', { lease: '' }],
+    ['a time without a zone', { heldUntil: '2026-12-21T09:10:00' }],
+    ['epoch 0', { epoch: 0 }],
+    ['a malformed pinned version', { pinned: { number: 1, digest: 'short' } }],
+  ])('a work with %s is refused', (_name, change) => {
+    expect(parseWork({ ...base, ...change })).toBeNull();
+  });
+
+  it('another major version, an unknown refusal or a shape that doesn\'t fit is the index being unavailable', async () => {
+    const answers: unknown[] = [
+      { contract: '3.0.0', ok: true, work: null },
+      { contract: '4.0.0', ok: false, refusal: { code: 'something_new', kind: 'refused' } },
+      { contract: '4.0.0', ok: true, work: { ...base, epoch: 'two' } },
+      'not json at all',
+    ];
+    for (const answer of answers) {
+      const client = new WriterClient(async () => answer);
+      expect(await client.due(1, [])).toEqual({ ok: false, unavailable: true });
+    }
+    const failing = new WriterClient(async () => {
+      throw new Error('ECONNREFUSED');
+    });
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect(await failing.due(1, [])).toEqual({ ok: false, unavailable: true });
+  });
+
+  it('a stale refusal carries the index\'s newest version', async () => {
+    const client = new WriterClient(async () => ({ contract: '4.1.0', ok: false, refusal: { code: 'tag_list_stale', kind: 'refused', newest: { number: 3, digest: 'abcdefghijklmnop' } } }));
+    const fields = { partition: { kind: 'mailbox' as const, owner: OWNER }, epoch: 1, optInRecord: 1, lease: 'l', policyRevision: 0 };
+    expect(await client.write(fields, { source: { kind: 'mail_folder', folderId: 'f' }, fromCursor: null, cursor: 'c', more: false, tags: null, items: [] }))
+      .toEqual({ ok: false, refusal: { code: 'tag_list_stale', kind: 'refused', newest: { number: 3, digest: 'abcdefghijklmnop' } } });
+  });
+});

@@ -89,6 +89,9 @@ const MAIL_SELECT = 'id,lastModifiedDateTime,receivedDateTime';
 const DRIVE_SELECT = 'id,name,file,folder,deleted,root,lastModifiedDateTime,parentReference';
 /** Items per Graph page. Small enough that a page's per-item checks finish quickly. */
 const PAGE_SIZE = 50;
+/** The smallest and largest page a caller may ask for. */
+const MIN_PAGE_SIZE = 1;
+const MAX_PAGE_SIZE = 200;
 /**
  * The width of this page's own worker pools. The limit itself is the grant's
  * shared limiter (grantLimiter.ts), which every Graph request below goes
@@ -295,11 +298,15 @@ async function judgeDrive(grant: FeedGrant, gate: LabelGate, graph: GraphLike, d
 /**
  * One page of changes for `source`, as `grant`'s owner. Pass no cursor to
  * start the source from the beginning (a full walk), and the returned cursor
- * after that.
+ * after that. `pageSize` asks Graph for at most that many items a page; the
+ * sync loop asks for no more than one index write takes, so a page is never
+ * split across writes.
  */
-export async function readChanges(grant: FeedGrant, source: FeedSource, cursor?: string, now: number = Date.now()): Promise<ChangePage> {
+export async function readChanges(grant: FeedGrant, source: FeedSource, cursor?: string, now: number = Date.now(), opts: { pageSize?: number } = {}): Promise<ChangePage> {
   if (!isChangeFeedEnabled()) throw new ChangeFeedRefused('disabled', 'the change feed is off on this instance');
   validate(grant, source);
+  const pageSize = opts.pageSize ?? PAGE_SIZE;
+  if (!Number.isSafeInteger(pageSize) || pageSize < MIN_PAGE_SIZE || pageSize > MAX_PAGE_SIZE) throw new Error('pageSize must be a whole number from 1 to 200');
   const scope: CursorScope = { grantId: grant.grantId, ownerId: grant.ownerId, source: sourceKey(source) };
 
   // The cursor first: a substituted cursor is refused before any Graph call.
@@ -330,7 +337,7 @@ export async function readChanges(grant: FeedGrant, source: FeedSource, cursor?:
 
     let page: GraphItem;
     try {
-      page = await limited.api(link).header('Prefer', preferHeader(`odata.maxpagesize=${PAGE_SIZE}`)).get();
+      page = await limited.api(link).header('Prefer', preferHeader(`odata.maxpagesize=${pageSize}`)).get();
     } catch (err) {
       const status = graphStatus(err);
       if (status === 410) throw new ChangeFeedRefused('resync-required', 'Graph no longer recognises this position');

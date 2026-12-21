@@ -46,6 +46,9 @@ export const SYNC_READ_WRITE_TABLES = [
   'IndexGrantLeases',
   'IndexGrantUsage',
   'auditLog',
+  // The sync loop's firm-wide switch, which it only reads, and the full-resync
+  // cap it counts walks from the start in (indexSync/control.ts).
+  'IndexSyncControl',
 ] as const;
 
 const SYNC_TABLES: ReadonlySet<string> = new Set<string>([...SYNC_READ_TABLES, ...SYNC_READ_WRITE_TABLES]);

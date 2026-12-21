@@ -28,6 +28,22 @@ forward on its image alone.
 
 ### Added
 
+- The index sync loop ([docs/index-sync.md](docs/index-sync.md)), off unless
+  `MCP_INDEX_SYNC_LOOP_ENABLED=true`, and only ever in the sync-only copy. It
+  asks an outside index's writer what is due, opens the person's index grant
+  only when it carries the opt-in number the index named, sends the whole list
+  of folders it walks after policy, answers the index's check pass, and sends
+  each changed folder as clean chunks with its cursor and the tag list
+  version. It calls the writer with the sync copy's own managed identity at a
+  private address only: the image refuses to start when the writer's address
+  is public, and every connection refuses a public DNS answer. A folder is
+  walked from the start at most once an hour and three times in 24 hours,
+  then held until an operator releases it. At most two Graph requests per
+  mailbox are in flight across replicas, now including the folder list, batch
+  read and batch check. A firm-wide switch in the new `IndexSyncControl` table
+  stops it at its next step; the templates create the table with `syncCopy`
+  on. Mailbox writes carry no tag entries. Shared sites aren't read. With the
+  setting off nothing changes.
 - Tags for `search_by_meaning` ([docs/search-by-meaning-tags.md](docs/search-by-meaning-tags.md)),
   off unless `SEARCH_BY_MEANING_TAGS_ENABLED=true`. A firm keeps a SharePoint
   list of deal, client and subject names, each with a number

@@ -15,6 +15,7 @@
     "IndexChangeCursors",
     "IndexGrantLeases",
     "IndexGrantUsage",
-    "auditLog"
+    "auditLog",
+    "IndexSyncControl"
   ]
 }

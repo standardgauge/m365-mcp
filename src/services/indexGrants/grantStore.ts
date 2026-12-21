@@ -407,3 +407,45 @@ export async function noteGrantSyncSucceeded(tenantId: string | undefined, owner
     if (statusOf(err) !== 412 && statusOf(err) !== 404) throw err;
   }
 }
+
+/**
+ * Sync copy only: the people whose grant has ended, as this server holds them
+ * now. A person is on the list when the stop record has a row for them and no
+ * grant is held whose opt-in number every row leaves uncovered. The index is
+ * sent the whole list on every ask (`due`), so that a partition whose grant
+ * ended isn't counted as stale while its items expire by age.
+ *
+ * Reads both tables whole. Throws GrantRefused(`record-unavailable`) when
+ * either can't be read; the caller then doesn't ask the index for work.
+ */
+export async function endedGrantOwners(tenantIdIn?: string): Promise<string[]> {
+  requireGrantsEnabled();
+  assertSyncCopy();
+  const tenantId = grantTenant(tenantIdIn);
+  const prefix = `mail:${tenantId}:`;
+  const covered = new Map<string, number>();
+  const live = new Map<string, number>();
+  try {
+    await table();
+    for await (const e of getTableClient('IndexGrantStops').listEntities<{ coversThrough?: unknown }>()) {
+      const pk = String(e.partitionKey ?? '');
+      if (!pk.startsWith(prefix) || !String(e.rowKey ?? '').startsWith('stop_')) continue;
+      const owner = pk.slice(prefix.length);
+      const raw = typeof e.coversThrough === 'string' && /^\d{1,16}$/.test(e.coversThrough) ? Number(e.coversThrough) : Number.MAX_SAFE_INTEGER;
+      covered.set(owner, Math.max(covered.get(owner) ?? 0, raw));
+    }
+    const filter = `PartitionKey eq '${tenantId.replace(/'/g, "''")}'`;
+    for await (const e of getTableClient(TABLE).listEntities<{ optInNumber?: unknown }>({ queryOptions: { filter } })) {
+      live.set(String(e.rowKey), Number(e.optInNumber) || 0);
+    }
+  } catch (err) {
+    if (err instanceof GrantRefused) throw err;
+    throw new GrantRefused('record-unavailable', `the grants could not be listed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const ended: string[] = [];
+  for (const [owner, through] of covered) {
+    const optIn = live.get(owner);
+    if (optIn === undefined || optIn <= through) ended.push(owner);
+  }
+  return ended.sort();
+}

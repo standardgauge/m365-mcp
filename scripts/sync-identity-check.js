@@ -158,6 +158,7 @@ const READ_WRITE_TABLES = [
   'IndexGrantLeases',
   'IndexGrantUsage',
   'auditLog',
+  'IndexSyncControl',
 ];
 /** Tables that hold people's sessions and sign-in state. Named so a role on one gets its own message. */
 const SESSION_TABLES = ['mcpSessions', 'mcpMsalCache', 'mcpInstallNonces'];
