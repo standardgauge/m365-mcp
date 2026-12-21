@@ -113,6 +113,10 @@ every call, `due`, `sources`, `write` and `check_results` alike:
   when one was named and still leaves time to finish the list, and not at all
   when it was throttled with no wait named or the wait runs past the list's
   deadline. Then the work ends and the worker backs off.
+- **A stale tag list refusal** is answered by sending the list again at once
+  only when it names no wait. With a wait named, the work ends and the worker
+  backs off; the index's newest version is kept, so the next work's first
+  write replaces it.
 
 A wait is never shorter than the index asked, is spread up to a fifth longer
 so workers turned away together don't come back on the same second, and is

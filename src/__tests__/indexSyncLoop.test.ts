@@ -699,6 +699,25 @@ describe('the index\'s word on when to come back', () => {
     expect(box.reads).toEqual(['folders']);
   });
 
+  it('a stale tag list refusal that names a wait ends the work instead of being answered at once', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o, { a: ['m1'] });
+    r.index.newest = { number: 7, digest: 'older-list-digest-aaaa' };
+    r.tags.value = describeRead([{ number: 1, name: 'Project Larch', otherNames: [], type: 'deal', description: '' }], KEY);
+    r.index.intercept = (c) => (c === 'write' ? { contract: '4.0.0', ok: false, refusal: { code: 'tag_list_stale', kind: 'refused', newest: r.index.newest, retryAfterSeconds: 30 } } : undefined);
+    const state = newTagState();
+    expect(await processWork(await dueWork(r), r.deps, state)).toEqual({ outcome: 'dropped', why: 'write:tag_list_stale', backOffMs: 30_000 });
+    expect(r.index.callsFor(o, 'write')).toHaveLength(1);
+    expect(r.sleeps).toEqual([]);
+    // The next work replaces the index's newest version on its first write.
+    expect(state.lastAccepted).toEqual({ number: 7, digest: 'older-list-digest-aaaa' });
+    r.index.intercept = undefined;
+    r.clock.now += 700_000;
+    expect((await processWork(await dueWork(r), r.deps, state)).outcome).toBe('done');
+    expect(r.index.callsFor(o, 'write').at(-1)?.body.listUpdate).toMatchObject({ replaces: { number: 7, digest: 'older-list-digest-aaaa' } });
+  });
+
   it('throttled with no wait named isn\'t sent again at once', async () => {
     const r = rig();
     const o = owner(1);

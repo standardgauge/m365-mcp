@@ -432,12 +432,15 @@ class WorkRun {
     for (let attempt = 0; ; attempt++) {
       await this.step();
       const sent = await this.deps.writer.write(this.fields, { ...page, tags: this.tags, ...(this.listUpdate ? { listUpdate: this.listUpdate } : {}) });
-      if (!sent.ok && 'refusal' in sent && sent.refusal.code === 'tag_list_stale' && attempt === 0 && this.tagRead.kind === 'list' && !this.work.pinned) {
+      if (!sent.ok && 'refusal' in sent && sent.refusal.code === 'tag_list_stale' && this.tagRead.kind === 'list' && !this.work.pinned) {
         // The index holds another newest version: send the list again as replacing that one, before anything else.
-        const newest = sent.refusal.newest ?? null;
-        this.tagState.lastAccepted = newest;
-        this.prepareTags();
-        continue;
+        // Kept for the next work too, so a stale refusal that ends this one isn't met again there.
+        this.tagState.lastAccepted = sent.refusal.newest ?? null;
+        // With a wait named, the work ends and the loop backs off like any refusal with a wait: no resend now.
+        if (attempt === 0 && retryAfterMs(sent) === null) {
+          this.prepareTags();
+          continue;
+        }
       }
       const result = await this.expect(sent, 'write');
       if (this.listUpdate && result.tagList) {
