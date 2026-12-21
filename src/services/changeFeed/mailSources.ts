@@ -156,10 +156,11 @@ interface Paging {
  * page of the listing being paged or refused. It must name that same listing,
  * and carry Graph's paging state, exactly one `$skip` or `$skiptoken`
  * (https://learn.microsoft.com/en-us/graph/paging): a link without one is not a
- * next page, whatever listing it names. A `$skip` must move past the last one
- * followed and not past the rows read so far, so the walk neither rereads
- * itself in a loop nor jumps over folders; a `$skiptoken` must be one this
- * listing has not followed. `paging` is advanced only when the link passes.
+ * next page, whatever listing it names. A `$skip` must equal the rows read so
+ * far in this listing, whatever positions came before it, and move past the
+ * last one followed, so the walk neither rereads a folder, loops, nor jumps
+ * over one; a `$skiptoken` must be one this listing has not followed. `paging`
+ * is advanced only when the link passes.
  */
 function judgeContinuation(next: unknown, listing: Listing, ownerId: string, paging: Paging): string | null {
   // Graph leaves the link out once paging is done. Anything else present, null included,
@@ -181,6 +182,9 @@ function judgeContinuation(next: unknown, listing: Listing, ownerId: string, pag
   if (!/^[0-9]{1,9}$/.test(skips[0])) throw malformed('Graph returned a folder link with an unreadable paging position');
   const skip = Number(skips[0]);
   if (skip <= paging.skip) throw malformed('Graph returned a folder link the list had already followed');
+  // `$skip` is the count of rows to pass over, and this listing is unfiltered, so the next page
+  // starts at exactly the rows read so far, across every page, `$skiptoken` ones included.
+  if (skip < paging.rows) throw malformed('Graph returned a folder link that rereads folders it already listed');
   if (skip > paging.rows) throw malformed('Graph returned a folder link that skips folders it never listed');
   paging.skip = skip;
   return next;

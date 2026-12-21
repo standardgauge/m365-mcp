@@ -33,7 +33,7 @@ forward on its image alone.
   asks an outside index's writer what is due, opens the person's index grant
   only when it carries the opt-in number the index named, sends the whole list
   of folders it walks after policy (a folder page Graph answers malformed
-  refuses the whole list, rather than leave a folder off it, and so does a next link that is present but null, that leads anywhere but the listing being paged, or that carries no forward paging position), answers the index's check pass, and sends
+  refuses the whole list, rather than leave a folder off it, and so does a next link that is present but null, that leads anywhere but the listing being paged, or that carries no paging position that starts exactly after the folders already read), answers the index's check pass, and sends
   each changed folder as clean chunks with its cursor and the tag list
   version. It calls the writer with the sync copy's own managed identity at a
   private address only: the image refuses to start when the writer's address

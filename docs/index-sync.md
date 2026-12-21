@@ -51,9 +51,10 @@ its newest for the partition, or whose hold has ended. In order, the loop:
    next page of the listing being paged: the same listing (not another
    folder's children, a folder, or another person), and exactly one of
    Graph's paging positions, a `$skiptoken` that listing hasn't followed or a
-   `$skip` past the last one followed and not past the folders read so far.
-   A link with no paging position, one that repeats, goes back or skips
-   ahead, refuses the list. Every page is requested only after the same
+   `$skip` equal to the folders that listing has read so far, counting pages
+   reached by `$skiptoken` too.
+   A link with no paging position, one that repeats, goes back, overlaps
+   folders already read or skips ahead, refuses the list. Every page is requested only after the same
    check as any other step (the loop stopping, the switch, the setting and
    the hold), so a hold or stop that lands part way through a long list ends
    it before its next page. A

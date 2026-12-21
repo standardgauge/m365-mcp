@@ -368,11 +368,36 @@ describe('a folder page Graph answered with but this server can\'t read whole', 
   });
 
   it('refuses links that go round in a loop', async () => {
-    const other = 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=2';
+    const second = 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=2';
+    const third = 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=4';
     const two = { value: [good, { ...good, id: 'archive' }] };
-    const { graph, paths } = recording((path) => ({ ...two, '@odata.nextLink': path === NEXT ? other : NEXT }));
+    const { graph, paths } = recording((path) => ({ ...two, '@odata.nextLink': path === second ? third : second }));
     await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
-    expect(paths).toEqual(['/me/mailFolders', NEXT, other]);
+    expect(paths).toEqual(['/me/mailFolders', second, third]);
+  });
+
+  // `$skip` counts rows passed over, so a skip short of the rows read replays the overlap; the
+  // replayed rows are deduplicated and the walk would end with the later folders missing.
+  it('refuses a skip that overlaps folders already read, before following it', async () => {
+    const overlap = 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=1';
+    const { graph, paths } = recording((path) => (path === '/me/mailFolders'
+      ? { value: [{ ...good, id: 'a' }, { ...good, id: 'b' }], '@odata.nextLink': overlap }
+      : { value: [{ ...good, id: 'b' }] }));
+    await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
+    expect(paths).toEqual(['/me/mailFolders']);
+  });
+
+  it('counts rows read through skip tokens when it judges a later skip', async () => {
+    const answer = (back: number) => recording((path) => {
+      if (path === '/me/mailFolders') return { value: [{ ...good, id: 'a' }, { ...good, id: 'b' }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders?$skiptoken=p2' };
+      if (path.endsWith('p2')) return { value: [{ ...good, id: 'c' }], '@odata.nextLink': `https://graph.microsoft.com/v1.0/me/mailFolders?$skip=${back}` };
+      return { value: [{ ...good, id: 'c' }] };
+    });
+    for (const back of [1, 2]) {
+      const { graph, paths } = answer(back);
+      await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
+      expect(paths).toHaveLength(2);
+    }
   });
 
   // A link into another listing would read that listing's folders as the rest of this one,
