@@ -273,6 +273,7 @@ async function makeSide(fixture: Fixture): Promise<McpSide> {
   // The asks the webhook keeps, as IndexCheckAsks holds them: planned into check_now calls and waiting until settled.
   const asks: Array<{ partition: PartitionRef; items: ItemRef[] | null; state: AskSettlement['state'] }> = [];
   const checkAsks: CheckAskQueue = {
+    enabled: () => true,
     waiting: async () =>
       asks
         .filter((a) => a.state === 'waiting')

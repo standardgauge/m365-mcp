@@ -28,6 +28,9 @@ forward on its image alone.
   `IndexCheckAsks` and gives the sync copy's storage identity Contributor on
   it ([docs/index-changes.md](docs/index-changes.md#settings)). Until then
   the sync copy reads the table as empty and `check` asks wait and alert.
+  Set `MCP_INDEX_CHANGES_ENABLED=true` on the sync copy as well: it sends
+  `check` asks only while its own setting is on, and turning the webhook off
+  means turning it off on both copies.
 - Settings backup needs its own storage account, which a deployment does not
   create, since deploys update the image and never apply Bicep. Until it
   exists the server runs as before with backup off, and the admin console says
@@ -79,6 +82,7 @@ forward on its image alone.
   is unchanged.
 - The sync loop sends other systems' asks to check items now as `check_now`
   before it asks what is due, only for a partition it holds a live grant for
+  and only while `MCP_INDEX_CHANGES_ENABLED` is on in the sync copy
   ([docs/index-sync.md](docs/index-sync.md#checking-now)).
 
 - The index sync loop ([docs/index-sync.md](docs/index-sync.md)), off unless

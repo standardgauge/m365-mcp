@@ -14,6 +14,11 @@
  *  - refused as try again, or no usable answer: it stays waiting and is sent
  *    again, the same request, at the start of the next step.
  *
+ * Only while the webhook is on in the sync copy too: its own
+ * MCP_INDEX_CHANGES_ENABLED, with index grants, read before the table and
+ * again before each ask. Off, the table isn't read, no ask is settled and
+ * nothing is sent; asks already waiting stay waiting.
+ *
  * check_now hides and removes nothing. The items it marks come back in a
  * later due's list to check, and a refused item leaves the index only as a
  * `removed` check result under that work's lease, as for any check.
@@ -24,6 +29,7 @@ import { describeGrant, grantExpiresAtMs } from '../indexGrants/grantStore.js';
 import { coveringStop, readStops } from '../indexGrants/stopRecord.js';
 import { listChosenSites, siteExpired } from '../indexConsole/chosenSites.js';
 import { settleCheckAsk, waitingCheckAsks, type AskSettlement } from '../indexChanges/checkAsks.js';
+import { indexChangesEnabled } from '../indexChanges/config.js';
 import type { ItemRef, PartitionRef, WriterClient } from './writer.js';
 
 /** Most asks sent in one step, so a burst of them can't starve the step's own work. */
@@ -39,6 +45,8 @@ export interface PendingAsk {
 }
 
 export interface CheckAskQueue {
+  /** True while the webhook is on here. Read before the table and before each ask, never cached. */
+  enabled(): boolean;
   /** The asks waiting to be sent, oldest first. Throws when they can't be read. */
   waiting(): Promise<PendingAsk[]>;
   /** True when this server holds a live grant for the partition: a mailbox's grant, or a chosen site's. */
@@ -50,6 +58,7 @@ export interface CheckAskQueue {
  * Never throws: an ask that can't be sent or settled waits for the next step.
  */
 export async function sendCheckAsks(queue: CheckAskQueue, writer: WriterClient, stopped: () => boolean): Promise<number> {
+  if (!queue.enabled()) return 0;
   let asks: PendingAsk[];
   try {
     asks = await queue.waiting();
@@ -59,7 +68,8 @@ export async function sendCheckAsks(queue: CheckAskQueue, writer: WriterClient, 
   }
   let taken = 0;
   for (const ask of asks.slice(0, ASKS_PER_STEP)) {
-    if (stopped()) return taken;
+    // Switched off part way through: what is left stays waiting, unread by the index.
+    if (stopped() || !queue.enabled()) return taken;
     taken++;
     let live: boolean;
     try {
@@ -97,12 +107,14 @@ export async function hasLiveGrant(partition: PartitionRef, now: number = Date.n
  * The queue over `IndexCheckAsks`. The table is read at most every
  * ASK_POLL_MS while it has been empty, and at every step while asks are
  * waiting, so an ask refused as try again goes again in the next step.
+ * `enabled` is the webhook's own setting in this copy unless a test says otherwise.
  */
-export function tableCheckAskQueue(now: () => number = Date.now): CheckAskQueue {
+export function tableCheckAskQueue(now: () => number = Date.now, enabled: () => boolean = () => indexChangesEnabled()): CheckAskQueue {
   let nextLook = 0;
   return {
+    enabled,
     async waiting() {
-      if (now() < nextLook) return [];
+      if (!enabled() || now() < nextLook) return [];
       const tenantId = grantTenant();
       let rows: Awaited<ReturnType<typeof waitingCheckAsks>>;
       try {
