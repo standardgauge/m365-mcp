@@ -78,6 +78,8 @@ interface Item {
   labels: Set<string>;
   chunks: string[];
   version: number;
+  /** When the item last changed, as Graph's lastModifiedDateTime: its date in the fixture, the tenant's clock once touched. */
+  changedAt: number;
   deleted: boolean;
   transient: boolean;
   textless: 'no_text' | 'too_large' | 'unreadable' | null;
@@ -118,6 +120,8 @@ class Tenant {
   silent = false;
   /** The tenant's own clock, which the harness moves. Cursor grace runs on it. */
   now = Date.parse('2026-12-01T08:00:00Z');
+  /** Where the tenant's clock started, which is where the loop's stays: see recentItems. */
+  private readonly start = this.now;
   private handleCount = 0;
 
   constructor(fixture: Fixture) {
@@ -126,7 +130,7 @@ class Tenant {
       for (const f of box.folders) {
         const items = new Map<string, Item>();
         for (const it of f.items) {
-          items.set(it.itemId, { itemId: it.itemId, folderId: f.folderId, itemDate: it.itemDate, names: { ...it.names }, labels: new Set(it.labels), chunks: [...it.chunks], version: 1, deleted: false, transient: false, textless: null });
+          items.set(it.itemId, { itemId: it.itemId, folderId: f.folderId, itemDate: it.itemDate, names: { ...it.names }, labels: new Set(it.labels), chunks: [...it.chunks], version: 1, changedAt: Date.parse(it.itemDate), deleted: false, transient: false, textless: null });
         }
         folders.set(f.folderId, items);
         this.logs.set(`${box.owner}|${f.folderId}`, []);
@@ -158,6 +162,7 @@ class Tenant {
     const item = this.find(at);
     if (!item || at.grant.kind !== 'mailbox') return;
     change(item);
+    item.changedAt = this.now;
     this.logs.get(`${at.grant.owner}|${item.folderId}`)?.push({ itemId: item.itemId, hidden: this.silent });
   }
 
@@ -236,13 +241,27 @@ class Tenant {
           if (!this.allowed(item)) return { itemId, outcome: 'removed' };
           return item.transient ? { itemId, outcome: 'try_again', reason: 'throttled' } : { itemId, outcome: 'allowed' };
         }),
+      recentItems: async (folder, window, top) => {
+        // The scripted index holds every work until HELD_UNTIL, so the loop's clock starts each step at
+        // the same time and can't follow the tenant's. The window is the loop's, moved by however far
+        // the harness has moved the tenant's clock, as Graph would read it on one clock.
+        const shift = this.now - this.start;
+        const after = Date.parse(window.changedAfter) + shift;
+        const before = Date.parse(window.changedBefore) + shift;
+        // Ids only, newest change first, as the listing asks Graph. Policy is the batch read's.
+        return [...(folders().get(folder.folderId)?.values() ?? [])]
+          .filter((i) => !i.deleted && i.changedAt >= after && i.changedAt <= before)
+          .sort((a, b) => b.changedAt - a.changedAt)
+          .slice(0, top)
+          .map((i) => i.itemId);
+      },
     };
   }
 }
 
 // ── The side ──
 
-const CALLS: ReadonlySet<string> = new Set<SyncCall>(['due', 'sources', 'write', 'check_results', 'pinned_list_lost', 'policy_revision']);
+const CALLS: ReadonlySet<string> = new Set<SyncCall>(['due', 'sources', 'write', 'check_results', 'pinned_list_lost', 'policy_revision', 'presence']);
 
 async function makeSide(fixture: Fixture): Promise<McpSide> {
   const tenant = new Tenant(fixture);
@@ -382,7 +401,6 @@ const NOT_YET: ReadonlyMap<string, string> = new Map<string, string>([
   ['sends an item it can read about but get no text from with its reason, and one policy refuses as removed, never with a reason', SITES],
   // The mailbox half passes; the case goes on to a site's ended grant.
   ['names every partition whose grant has ended each time it asks what is due', SITES],
-  ['answers a presence check with items changed between an hour and 30 days ago that policy allows, leaving out items without text, under the work it was handed', 'the weekly presence check is not built'],
   ['walks pinned work from the start where no cursor is listed and carries on from one that is, with the list kept for its version, and says the list is lost when it can\'t read that version back', `no list is kept for a pinned version, so pinned_list_lost is never sent; and ${NO_ENTRIES}`],
   ['sends one empty last part for a partition with nothing to walk, and writes nothing', SITES],
   ['sends a list of 5,001 sources as two parts, in order, before any write', SITES],

@@ -27,7 +27,7 @@ Code: [`src/services/indexGrants/`](../src/services/indexGrants/).
 |---|---|
 | Identity Graph sees | The person, delegated, through the separate grant registration |
 | Graph permission on the token | Delegated `Mail.Read` only. Entra won't issue that registration anything else, and the server refuses any token response that names more |
-| What the server lets it read | Folders of the person's own mailbox, through the change feed, the batch read and the batch check |
+| What the server lets it read | Folders of the person's own mailbox, through the change feed, the batch read, the batch check and the presence check's listing of recently changed messages (ids only) |
 | Never | Junk Email, Deleted Items, Drafts, or mail received before the window |
 | Write, send, move, delete | No. Graph won't allow it with `Mail.Read`, and the grant's Graph client refuses every method but GET before anything is sent |
 | Anything but the person's own mail | No. Files, calendar, contacts, the directory, `$batch` and other people's mailboxes are refused before anything is sent |
@@ -47,7 +47,7 @@ opt in. That is the residual the threat review records.
 | `MCP_INDEX_GRANT_CLIENT_ID`, `MCP_INDEX_GRANT_CLIENT_SECRET` | The separate grant registration. Refused if the client id is the one people sign in through (`AZURE_CLIENT_ID`) |
 | `MCP_INDEX_GRANT_REDIRECT_URI` | Where Entra returns a person after they consent: `https://<host>/api/index/consent/callback`, registered on the grant registration |
 | `MCP_INDEX_MAIL_WINDOW_DAYS` | How many days of mail a grant may read, 1 to 3650. Required: there is no default, because the right length depends on how fast the deployment's sync can keep the window checked |
-| `MCP_INDEX_GRANT_DAILY_OPERATIONS` | Sync operations one grant may run in a UTC day: change feed pages, batch reads and batch checks. Default 10,000, enough for a full resync of a large mailbox in a day |
+| `MCP_INDEX_GRANT_DAILY_OPERATIONS` | Sync operations one grant may run in a UTC day: change feed pages, batch reads, batch checks and the presence check's listings. Default 10,000, enough for a full resync of a large mailbox in a day |
 
 The answering copy, where people opt in, needs all of them except the window
 and the daily cap. The sync copy needs all of them and must hold neither
@@ -236,7 +236,7 @@ index sent:
 - every request goes through a Graph client that refuses any method but GET,
   and any path outside the owner's own folder list, mail folders, their child
   folders and messages, before it is sent;
-- the opening lookups, the folder list, the batch read and the batch check hold the grant's lease
+- the opening lookups, the folder list, the batch read, the batch check and the presence check's listing hold the grant's lease
   and share its two Graph slots with the change feed, so at most two requests
   are in flight per mailbox across replicas
   ([index change feed](index-change-feed.md#rate)).
