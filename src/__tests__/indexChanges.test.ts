@@ -20,7 +20,8 @@
  *    otherwise they answer an error and the request stays waiting and held;
  *  - check keeps asks the sync copy sends as check_now, and alerts when they
  *    aren't sent;
- *  - unusual volume alerts;
+ *  - unusual volume alerts, once, and a concurrent burst over the threshold
+ *    is counted in full and alerts once;
  *  - with the feature off, both routes answer 404 and nothing is written;
  *    and the sync copy, which reads the setting itself, neither reads nor
  *    settles an ask already waiting and sends the index nothing.
@@ -675,6 +676,58 @@ it('alerts once an hour when a system makes more calls than the threshold', asyn
   const s = await issue(ALL);
   const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
   for (let i = 0; i < 6; i++) await post(s, { requestId: `relabel-01${String(i).padStart(2, '0')}`, action: 'check', targets: [MAILBOX] });
+  expect(errorsLogged(errors, VOLUME_ALERT_MARKER)).toBe(1);
+});
+
+it('alerts once for a burst of concurrent calls above the threshold, however their reads of the count interleave', async () => {
+  // Every volume read is held until each call still running is holding one,
+  // then all are let go together: the calls read in lockstep, each round,
+  // the worst interleaving for a shared counter. A counter that drops a call
+  // after losing a few races never reaches the threshold here.
+  process.env[VOLUME_ALERT_ENV] = '3';
+  const s = await issue(ALL);
+  const BURST = 12;
+  const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  let running = BURST;
+  let waiting: Array<() => void> = [];
+  let rounds = 0;
+  const releaseIfAllWaiting = () => {
+    if (waiting.length === 0 || waiting.length < running) return;
+    const go = waiting;
+    waiting = [];
+    rounds++;
+    for (const g of go) g();
+  };
+  const hold = () =>
+    new Promise<void>((resolve) => {
+      waiting.push(resolve);
+      releaseIfAllWaiting();
+    });
+  memoryTables.beforeGet = async (t, e) => {
+    if (t === 'IndexChangeRequests' && e.partitionKey.startsWith('volume:')) await hold();
+  };
+  memoryTables.beforeList = async (t, filter) => {
+    if (t === 'IndexChangeRequests' && filter?.includes("'volume:")) await hold();
+  };
+  const calls = await Promise.all(
+    Array.from({ length: BURST }, (_, i) =>
+      post(s, { requestId: `burst-${String(i).padStart(4, '0')}`, action: 'check', targets: [MAILBOX] }).finally(() => {
+        running--;
+        releaseIfAllWaiting();
+      }),
+    ),
+  );
+  memoryTables.beforeGet = null;
+  memoryTables.beforeList = null;
+  expect(calls.filter((c) => c.status !== 200 && c.status !== 202)).toEqual([]);
+  expect(rounds).toBeGreaterThan(0);
+  expect(errorsLogged(errors, 'call volume could not be counted')).toBe(0);
+  expect(errorsLogged(errors, VOLUME_ALERT_MARKER)).toBe(1);
+  // Every call was counted, none lost to a race.
+  expect(memoryTables.rows('IndexChangeRequests').filter((r) => r.partitionKey.startsWith('volume:') && r.rowKey.startsWith('call_'))).toHaveLength(BURST);
+
+  // Later calls that hour don't alert again.
+  for (let i = 0; i < 3; i++) await post(s, { requestId: `burst-late-${i}`, action: 'check', targets: [MAILBOX] });
   expect(errorsLogged(errors, VOLUME_ALERT_MARKER)).toBe(1);
 });
 
