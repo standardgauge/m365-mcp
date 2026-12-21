@@ -21,7 +21,7 @@ import { claimFullWalk, readSwitch } from './control.js';
 import { syncLoopEnabled, type SyncLoopSettings } from './config.js';
 import { newTagState, readSyncTagList, type TagState } from './tags.js';
 import { processWork, type SyncDeps, type WorkResult } from './work.js';
-import { httpsWriterTransport, WRITER_LIMITS, WriterClient, type PartitionRef } from './writer.js';
+import { httpsWriterTransport, RETRY_AFTER_MAX_MS, retryAfterMs, WRITER_LIMITS, WriterClient, type PartitionRef } from './writer.js';
 
 /** How long a worker waits when nothing is due, give or take a fifth. */
 export const IDLE_WAIT_MS = 60_000;
@@ -32,6 +32,12 @@ export const UNAVAILABLE_WAIT_MS = 15_000;
 export const UNAVAILABLE_WAIT_MAX_MS = 5 * 60_000;
 /** The list of ended grants is read again after this long. */
 export const ENDED_REFRESH_MS = 10 * 60_000;
+
+/**
+ * What one ask leaves the worker to do: wait this many milliseconds, or back
+ * off, for at least `backOffMs` when the index named a wait (writer.ts bounds it).
+ */
+export type NextAsk = number | { backOffMs: number };
 
 export interface LoopHooks {
   /** Waits `ms`, or less when the loop is stopped. */
@@ -87,7 +93,7 @@ export class SyncLoop {
   }
 
   /** One ask and, if work came back, the work. Returns how long to wait before the next ask. */
-  async once(): Promise<number> {
+  async once(): Promise<NextAsk> {
     if (!this.deps.enabled() || (await this.deps.readSwitch()) !== 'running') return SWITCHED_OFF_WAIT_MS;
     const ended = await this.endedGrants();
     if (!ended) return UNAVAILABLE_WAIT_MS;
@@ -100,32 +106,42 @@ export class SyncLoop {
     // Checked again just before the call: reading the lists above takes time.
     if (!this.deps.enabled() || (await this.deps.readSwitch()) !== 'running') return SWITCHED_OFF_WAIT_MS;
     const due = await this.deps.writer.due(revision, ended);
-    if (!due.ok) return -1;
+    if (!due.ok) return { backOffMs: retryAfterMs(due) ?? 0 };
     if (!due.result.work) return IDLE_WAIT_MS;
     const work = due.result.work;
-    const result = await processWork(work, this.deps, this.tagState);
+    // A wait inside a work ends early when the loop stops.
+    const deps: SyncDeps = { ...this.deps, sleep: (ms) => this.hooks.sleep(ms, () => this.stopped) };
+    const result = await processWork(work, deps, this.tagState);
     this.hooks.onWork?.(result, work.partition);
     if (result.outcome !== 'done') console.log(`[indexSync] work ${result.outcome}: ${'why' in result ? result.why : ''}`);
+    // The index was busy or named a wait part way through: don't ask for the next work at once.
+    if (result.outcome === 'dropped' && result.backOffMs !== undefined) return { backOffMs: result.backOffMs };
     return 0;
   }
 
   private async worker(): Promise<void> {
     let backoff = UNAVAILABLE_WAIT_MS;
     while (!this.stopped) {
-      let wait: number;
+      let next: NextAsk;
       try {
-        wait = await this.once();
+        next = await this.once();
       } catch (err) {
         console.error('[indexSync] a step failed:', err instanceof Error ? err.name : 'error');
-        wait = -1;
+        next = { backOffMs: 0 };
       }
-      if (wait < 0) {
-        wait = backoff;
-        backoff = Math.min(backoff * 2, UNAVAILABLE_WAIT_MAX_MS);
-      } else {
+      let wait: number;
+      if (typeof next === 'number') {
+        wait = Math.round(next * (0.8 + 0.4 * this.hooks.random()));
         backoff = UNAVAILABLE_WAIT_MS;
+      } else {
+        // Never sooner than the index asked. Spread above its wait, so workers it turned away together
+        // don't all come back on the same second, and never past the bound.
+        const r = this.hooks.random();
+        const spread = Math.max(backoff * (0.8 + 0.4 * r), next.backOffMs * (1 + 0.2 * r));
+        wait = Math.round(Math.max(next.backOffMs, Math.min(RETRY_AFTER_MAX_MS, spread)));
+        backoff = Math.min(backoff * 2, UNAVAILABLE_WAIT_MAX_MS);
       }
-      if (wait > 0) await this.hooks.sleep(Math.round(wait * (0.8 + 0.4 * this.hooks.random())), () => this.stopped);
+      if (wait > 0) await this.hooks.sleep(wait, () => this.stopped);
     }
   }
 }
@@ -146,5 +162,7 @@ export function productionDeps(settings: SyncLoopSettings): SyncDeps {
     readTags: () => readSyncTagList(),
     enabled: () => syncLoopEnabled(),
     now: () => Date.now(),
+    // The loop replaces this with one that ends early when it stops.
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   };
 }

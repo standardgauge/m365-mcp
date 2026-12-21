@@ -18,18 +18,22 @@
  *    answered by replacing the index's newest, a pinned walk carrying the
  *    pinned version, and no writes when the list can't be read;
  *  - a page with an item that has no verdict yet is never sent, so its
- *    cursor doesn't move.
+ *    cursor doesn't move;
+ *  - the index's word on when to come back is kept: a busy or unavailable
+ *    answer, or a named wait, on due, sources, write or check results makes
+ *    the loop wait at least that long, within its bound, before the next call.
  */
+import { jest } from '@jest/globals';
 import { randomBytes } from 'crypto';
 import type { ChangePage } from '../services/changeFeed/changeFeed.js';
 import { ChangeFeedRefused } from '../services/changeFeed/config.js';
 import { GrantRefused } from '../services/indexGrants/config.js';
 import type { CheckOutcome, ReadOutcome } from '../services/indexBatch.js';
 import type { SwitchState, WalkScope, WalkVerdict } from '../services/indexSync/control.js';
-import { SyncLoop, SWITCHED_OFF_WAIT_MS } from '../services/indexSync/loop.js';
+import { SyncLoop, SWITCHED_OFF_WAIT_MS, UNAVAILABLE_WAIT_MS, type LoopHooks } from '../services/indexSync/loop.js';
 import { describeRead, newTagState, type SyncTagRead } from '../services/indexSync/tags.js';
 import { processWork, type MailboxSession, type SyncDeps, type WorkResult } from '../services/indexSync/work.js';
-import { WriterClient, type PartitionRef, type TagVersion, type Work } from '../services/indexSync/writer.js';
+import { RETRY_AFTER_MAX_MS, WriterClient, type PartitionRef, type TagVersion, type Work } from '../services/indexSync/writer.js';
 
 const T0 = Date.parse('2026-12-21T09:00:00Z');
 const owner = (n: number): string => `${String(n).padStart(8, '0')}-0000-0000-0000-000000000000`;
@@ -224,6 +228,8 @@ interface Rig {
   tags: { value: SyncTagRead };
   stopsRecorded: Array<{ owner: string; record: number }>;
   succeeded: string[];
+  /** Every wait inside a work; each moves the clock on. */
+  sleeps: number[];
 }
 
 function rig(): Rig {
@@ -237,6 +243,7 @@ function rig(): Rig {
   const tags = { value: { kind: 'off' } as SyncTagRead };
   const stopsRecorded: Rig['stopsRecorded'] = [];
   const succeeded: string[] = [];
+  const sleeps: number[] = [];
   const deps: SyncDeps = {
     writer: new WriterClient((call, body) => index.transport(call, body)),
     async openGrant(o, optIn) {
@@ -265,8 +272,12 @@ function rig(): Rig {
     readTags: async () => tags.value,
     enabled: () => enabled.value,
     now: () => clock.now,
+    async sleep(ms) {
+      sleeps.push(ms);
+      clock.now += ms;
+    },
   };
-  return { clock, index, boxes, deps, switchState, enabled, walks, walkVerdict, tags, stopsRecorded, succeeded };
+  return { clock, index, boxes, deps, switchState, enabled, walks, walkVerdict, tags, stopsRecorded, succeeded, sleeps };
 }
 
 async function dueWork(r: Rig): Promise<Work> {
@@ -602,5 +613,135 @@ describe('two copies running together', () => {
     const result = await processWork(work, r.deps, newTagState());
     expect(result).toEqual({ outcome: 'dropped', why: 'sources:lease_lost' });
     expect(box.reads).toEqual(['folders']);
+  });
+});
+
+describe('the index\'s word on when to come back', () => {
+  const busy = (code: string, retryAfterSeconds?: number): unknown => ({
+    contract: '4.0.0',
+    ok: false,
+    refusal: { code, kind: 'try_again', ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) },
+  });
+
+  /** Run one worker until its first wait, and return that wait. */
+  async function firstWait(r: Rig, random = 0.5): Promise<number> {
+    const waits: number[] = [];
+    const hooks: LoopHooks = {
+      async sleep(ms, stopped) {
+        waits.push(ms);
+        while (!stopped()) await new Promise((res) => setImmediate(res));
+      },
+      random: () => random,
+    };
+    const loop = new SyncLoop(r.deps, 1, hooks);
+    loop.start();
+    while (waits.length === 0) await new Promise((res) => setImmediate(res));
+    await loop.stop();
+    return waits[0];
+  }
+
+  it.each([
+    ['write', 'write:throttled'],
+    ['check_results', 'check_results:throttled'],
+  ])('a busy refusal on %s ends the work and names the wait', async (call, why) => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o, { a: ['m1'], b: ['m2'] }, { check: [{ folderId: 'a', itemId: 'm1' }] });
+    r.index.intercept = (c) => (c === call ? busy('throttled', 120) : undefined);
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'dropped', why, backOffMs: 120_000 });
+    // Nothing more goes to the index after it said it was busy.
+    expect(r.index.calls.at(-1)?.call).toBe(call);
+    expect(r.index.callsFor(o, call)).toHaveLength(1);
+  });
+
+  it('busy with no wait named, or no answer at all, still backs off', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o, { a: ['m1'] }, { check: [{ folderId: 'a', itemId: 'm1' }] });
+    r.index.intercept = (c) => (c === 'check_results' ? busy('unavailable') : undefined);
+    expect(await processWork(await dueWork(r), r.deps, newTagState())).toEqual({ outcome: 'dropped', why: 'check_results:unavailable', backOffMs: 0 });
+
+    r.clock.now += 700_000;
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    r.index.intercept = (c) => (c === 'write' ? 'not an answer' : undefined);
+    expect(await processWork(await dueWork(r), r.deps, newTagState())).toEqual({ outcome: 'dropped', why: 'write:unavailable', backOffMs: 0 });
+  });
+
+  it('a wait named on a refusal that ends the work is kept too', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o);
+    r.index.intercept = (c) => (c === 'sources' ? { contract: '4.0.0', ok: false, refusal: { code: 'lease_lost', kind: 'refused', retryAfterSeconds: 45 } } : undefined);
+    expect(await processWork(await dueWork(r), r.deps, newTagState())).toEqual({ outcome: 'dropped', why: 'sources:lease_lost', backOffMs: 45_000 });
+  });
+
+  it('a part of the source list goes again only after the wait the index named', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o, { a: ['m1'] });
+    let refusals = 0;
+    r.index.intercept = (c) => (c === 'sources' && refusals++ === 0 ? busy('unavailable', 5) : undefined);
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'done', written: 1, checked: 0 });
+    expect(r.sleeps).toEqual([5_000]);
+    expect(r.index.callsFor(o, 'sources')).toHaveLength(2);
+  });
+
+  it('a wait past the source list\'s deadline isn\'t waited in the work: the loop backs off instead', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { a: ['m1'] });
+    r.index.intercept = (c) => (c === 'sources' ? busy('unavailable', 400) : undefined);
+    expect(await processWork(await dueWork(r), r.deps, newTagState())).toEqual({ outcome: 'dropped', why: 'sources:unavailable', backOffMs: 400_000 });
+    expect(r.sleeps).toEqual([]);
+    expect(r.index.callsFor(o, 'sources')).toHaveLength(1);
+    expect(box.reads).toEqual(['folders']);
+  });
+
+  it('throttled with no wait named isn\'t sent again at once', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o, { a: ['m1'] });
+    r.index.intercept = (c) => (c === 'sources' ? busy('throttled') : undefined);
+    expect(await processWork(await dueWork(r), r.deps, newTagState())).toEqual({ outcome: 'dropped', why: 'sources:throttled', backOffMs: 0 });
+    expect(r.index.callsFor(o, 'sources')).toHaveLength(1);
+  });
+
+  it('a busy due is asked again no sooner than the index said', async () => {
+    const r = rig();
+    add(r, owner(1));
+    r.index.intercept = (c) => (c === 'due' ? busy('throttled', 600) : undefined);
+    for (const random of [0, 0.5, 0.999]) {
+      const wait = await firstWait(r, random);
+      expect(wait).toBeGreaterThanOrEqual(600_000);
+      expect(wait).toBeLessThanOrEqual(RETRY_AFTER_MAX_MS);
+    }
+  });
+
+  it('a day asked for is waited no longer than the bound', async () => {
+    const r = rig();
+    add(r, owner(1));
+    r.index.intercept = (c) => (c === 'due' ? busy('throttled', 86_400) : undefined);
+    expect(await firstWait(r, 0.999)).toBe(RETRY_AFTER_MAX_MS);
+    expect(await firstWait(r, 0)).toBe(RETRY_AFTER_MAX_MS);
+  });
+
+  it('with no wait named, a busy due backs off as an unavailable one does', async () => {
+    const r = rig();
+    add(r, owner(1));
+    r.index.intercept = (c) => (c === 'due' ? busy('throttled') : undefined);
+    expect(await firstWait(r, 0.5)).toBe(UNAVAILABLE_WAIT_MS);
+  });
+
+  it('a work the index turned away part way doesn\'t lead straight to the next ask', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o, { a: ['m1'] });
+    r.index.intercept = (c) => (c === 'write' ? busy('throttled', 90) : undefined);
+    const wait = await firstWait(r, 0);
+    expect(wait).toBeGreaterThanOrEqual(90_000);
+    // One due, the work, and no second due before the wait.
+    expect(r.index.calls.filter((c) => c.call === 'due')).toHaveLength(1);
   });
 });

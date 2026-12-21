@@ -96,6 +96,29 @@ Each replica runs `MCP_INDEX_SYNC_WORKERS` workers, one partition each, 1 by
 default and at most 4. When nothing is due a worker asks again in about a
 minute; when the index can't answer it backs off from 15 seconds to 5 minutes.
 
+## When the index says it is busy
+
+The index can refuse any call as `throttled` or `unavailable`, and any refusal
+can name how long to wait in `retryAfterSeconds`. The loop keeps to it on
+every call, `due`, `sources`, `write` and `check_results` alike:
+
+- **On `due`,** the worker backs off before it asks again, as it does when
+  the index can't answer, and for at least the wait named.
+- **Part way through a work,** a busy or unavailable answer, no answer at
+  all, or a wait named on any refusal ends the work, and the worker backs off
+  the same way before it asks for the next one. It never follows a busy
+  answer by asking for more work at once.
+- **A part of the source list** the index couldn't commit goes again up to
+  twice: at once when it was unavailable with no wait named, after the wait
+  when one was named and still leaves time to finish the list, and not at all
+  when it was throttled with no wait named or the wait runs past the list's
+  deadline. Then the work ends and the worker backs off.
+
+A wait is never shorter than the index asked, is spread up to a fifth longer
+so workers turned away together don't come back on the same second, and is
+never longer than 15 minutes, more than one hold. The protocol allows a wait
+of up to a day; one odd answer can't park a worker that long.
+
 ## The firm-wide off switch
 
 One row in table `IndexSyncControl` stops the loop for the whole firm. Every

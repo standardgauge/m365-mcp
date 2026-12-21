@@ -35,6 +35,8 @@ import type { CheckOutcome, ReadOutcome } from '../indexBatch.js';
 import type { SwitchState, WalkScope, WalkVerdict } from './control.js';
 import { mailboxEntries, type SyncTagRead, type TagState } from './tags.js';
 import {
+  isTryLater,
+  retryAfterMs,
   sourceKey,
   workFields,
   WRITER_LIMITS,
@@ -83,6 +85,8 @@ export interface SyncDeps {
   /** The loop setting, read on every step. */
   enabled(): boolean;
   now(): number;
+  /** Waits `ms`, or less when the loop is stopping. */
+  sleep(ms: number): Promise<void>;
 }
 
 export type WorkResult =
@@ -91,8 +95,12 @@ export type WorkResult =
   | { outcome: 'halted'; why: 'switch' | 'disabled' | 'hold' }
   /** Nothing was read: no live grant with the same number, or a site. */
   | { outcome: 'not_read'; why: string }
-  /** The index refused or couldn't take it; the work was dropped. */
-  | { outcome: 'dropped'; why: string };
+  /**
+   * The index refused or couldn't take it; the work was dropped. With
+   * `backOffMs` the index was busy, couldn't answer, or named a wait: the loop
+   * backs off before it asks again, for at least that long.
+   */
+  | { outcome: 'dropped'; why: string; backOffMs?: number };
 
 class Halt extends Error {
   constructor(readonly result: WorkResult) {
@@ -117,7 +125,7 @@ export async function processWork(work: Work, deps: SyncDeps, tagState: TagState
   } catch (err) {
     if (err instanceof Halt) return err.result;
     console.error('[indexSync] a work ended on an error:', err instanceof Error ? err.name : 'error');
-    return { outcome: 'dropped', why: 'error' };
+    return { outcome: 'dropped', why: 'error', backOffMs: 0 };
   }
 }
 
@@ -150,8 +158,12 @@ class WorkRun {
   /** What a refused or failed call means for the work. Returns only for a result. */
   private async expect<T>(outcome: Outcome<T>, call: string): Promise<T> {
     if (outcome.ok) return outcome.result;
-    if ('unavailable' in outcome) throw new Halt({ outcome: 'dropped', why: `${call}:unavailable` });
+    if ('unavailable' in outcome) throw new Halt({ outcome: 'dropped', why: `${call}:unavailable`, backOffMs: 0 });
     const code = outcome.refusal.code;
+    const result: WorkResult = { outcome: 'dropped', why: `${call}:${code}` };
+    // Busy, or a wait named on any refusal: the next ask waits, rather than following at once.
+    const wait = retryAfterMs(outcome);
+    if (wait !== null || isTryLater(outcome)) result.backOffMs = wait ?? 0;
     if (code === 'target_stopped') {
       // A stop holds on both sides: end the matching grant here, covering this opt-in.
       try {
@@ -160,7 +172,7 @@ class WorkRun {
         console.error('[indexSync] could not record the stop the index reported:', err instanceof Error ? err.name : 'error');
       }
     }
-    throw new Halt({ outcome: 'dropped', why: `${call}:${code}` });
+    throw new Halt(result);
   }
 
   async run(): Promise<WorkResult> {
@@ -233,10 +245,17 @@ class WorkRun {
       for (let attempt = 0; ; attempt++) {
         await this.step(this.sourcesDeadline);
         const sent = await this.deps.writer.sources(this.fields, part, part === parts.length - 1, false, sources);
-        // The index commits a part within its limit or answers unavailable; the same part goes again at once.
-        const retry = attempt < SOURCE_PART_RETRIES
-          && (('unavailable' in sent) || (!sent.ok && 'refusal' in sent && sent.refusal.code === 'unavailable'));
-        if (retry) continue;
+        if (attempt < SOURCE_PART_RETRIES && isTryLater(sent)) {
+          // The index commits a part within its limit or answers unavailable. The same part goes again
+          // at once, or after the wait the index named when that still leaves time to finish the list.
+          // Throttled with no wait named isn't sent again in this work: the loop backs off instead.
+          const wait = retryAfterMs(sent);
+          const busy = !sent.ok && 'refusal' in sent && sent.refusal.code === 'throttled';
+          if (wait !== null ? this.deps.now() + wait < this.sourcesDeadline : !busy) {
+            if (wait) await this.deps.sleep(wait);
+            continue;
+          }
+        }
         await this.expect(sent, 'sources');
         break;
       }

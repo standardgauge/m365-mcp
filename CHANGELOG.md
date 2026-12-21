@@ -38,10 +38,12 @@ forward on its image alone.
   private address only: the image refuses to start when the writer's address
   is public, and every connection refuses a public DNS answer. A folder is
   walked from the start at most once an hour and three times in 24 hours,
-  then held until an operator releases it. At most two Graph requests per
-  mailbox are in flight across replicas, now including the folder list, batch
-  read and batch check. A firm-wide switch in the new `IndexSyncControl` table
-  stops it at its next step; the templates create the table with `syncCopy`
+  then held until an operator releases it. When the index says it is busy or
+  can't answer, on any call, the loop backs off before its next call, never
+  sooner than a wait the index names and never longer than 15 minutes. At
+  most two Graph requests per mailbox are in flight across replicas, now
+  including the folder list, batch read and batch check. A firm-wide switch
+  in the new `IndexSyncControl` table stops it at its next step; the templates create the table with `syncCopy`
   on. Mailbox writes carry no tag entries. Shared sites aren't read. With the
   setting off nothing changes.
 - Tags for `search_by_meaning` ([docs/search-by-meaning-tags.md](docs/search-by-meaning-tags.md)),
