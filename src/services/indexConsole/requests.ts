@@ -286,7 +286,9 @@ async function stopHere(tenantId: string, req: WaitingRequest): Promise<void> {
  * call that loses its answer and tries again finds the same request. Throws
  * GrantRefused(`try-again`) when that can't be told, before anything is
  * written; the id is still good. After `record-unavailable` its hold has been
- * released, and the id must not be used again.
+ * released, and the id must not be used again. Two calls joined to one slot
+ * share the id; the one whose request lands second answers what the first
+ * kept, and leaves its hold in place.
  *
  * Throws GrantRefused(`record-unavailable`) when the hold or the request
  * can't be kept here: then nothing was ended or asked, and the caller says
@@ -339,6 +341,20 @@ export async function requestClear(input: {
       notBefore,
     });
   } catch (err) {
+    if (statusOf(err) === 409) {
+      // Kept between the read above and this write, by another call with the same id: a rebuild joined
+      // to the same slot. The hold is that request's too, so it stays. The clear is kept: answer what it is now.
+      let kept: WaitingRequest;
+      try {
+        kept = await getRequest(tenantId, requestId);
+      } catch {
+        throw new GrantRefused('try-again', 'the clear could not be read');
+      }
+      if (kept.kind !== input.kind || !sameTarget(kept.target, input.target)) {
+        throw new GrantRefused('try-again', 'the request id is kept for another clear');
+      }
+      return toView(kept);
+    }
     // Nothing was asked: let go of the hold. If that fails too, the retry loop releases it (releaseOrphanHolds).
     await releaseHold(tenantId, requestId, now).catch(() => undefined);
     throw new GrantRefused('record-unavailable', `the clear could not be kept: ${err instanceof Error ? err.message : String(err)}`);
@@ -378,6 +394,11 @@ export async function requestClear(input: {
 /** A new clear request id. */
 export function newClearRequestId(): string {
   return `clr_${randomBytes(18).toString('base64url')}`;
+}
+
+function sameTarget(a: IndexTarget, b: IndexTarget): boolean {
+  if (a.kind === 'mailbox' && b.kind === 'mailbox') return a.owner.toLowerCase() === b.owner.toLowerCase();
+  return targetLabel(a) === targetLabel(b);
 }
 
 function targetLabel(t: IndexTarget): string {

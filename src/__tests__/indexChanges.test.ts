@@ -504,6 +504,46 @@ describe('the rebuild cap', () => {
     expect((await rebuild(6)).status).toBe(200);
   });
 
+  it('two calls joined to one slot at the same moment keep one clear, both joined, and the target stays held', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    const t0 = Date.parse('2026-12-01T08:00:00Z');
+    jest.setSystemTime(t0);
+    const s = await issue(ALL);
+    const rebuild = (n: number) => post(s, { requestId: `reorg-${String(n).padStart(4, '0')}`, action: 'rebuild', targets: [MAILBOX] });
+    expect((await rebuild(21)).status).toBe(200);
+
+    // Both calls look for the joined clear before either keeps it, so both go on to keep it.
+    jest.setSystemTime(t0 + 10 * 60_000);
+    let arrived = 0;
+    let release!: () => void;
+    const together = new Promise<void>((r) => (release = r));
+    memoryTables.beforeGet = async (table) => {
+      if (table !== 'IndexRequests' || arrived >= 2) return;
+      if (++arrived === 2) release();
+      await together;
+    };
+    const [a, b] = await Promise.all([rebuild(22), rebuild(23)]);
+    memoryTables.beforeGet = null;
+    expect(arrived).toBe(2);
+
+    expect([a.status, a.body.state, b.status, b.body.state]).toEqual([202, 'joined', 202, 'joined']);
+    expect(memoryTables.rows('IndexRequests').filter((r) => r.state === 'waiting')).toHaveLength(1);
+    // The loser let go of nothing: the target is held, and the slot is still counted and pending.
+    expect(await isHeld(TENANT, MAILBOX)).toBe(true);
+    expect((await readControl(TENANT)).holds.map((h) => h.target)).toEqual([MAILBOX]);
+    const cap = memoryTables.rows('IndexRebuildCap');
+    expect(cap).toHaveLength(1);
+    expect(JSON.parse(String(cap[0].slots))).toHaveLength(2);
+    expect(cap[0].pendingRequestId).toBeTruthy();
+
+    // At the slot one clear goes for both.
+    jest.setSystemTime(t0 + REBUILD_SPACING_MS + 1000);
+    await retryWaiting(TENANT);
+    expect(index.sent('rebuild')).toHaveLength(2);
+    expect((await look(s, a.body.changeId as string)).body.state).toBe('under_way');
+    expect((await look(s, b.body.changeId as string)).body.state).toBe('under_way');
+  });
+
   it('counts only webhook rebuilds: an administrator\'s rebuilds never cap a partition', async () => {
     const s = await issue(ALL);
     for (let i = 0; i < 4; i++) await adminClear(adminSession(), MAILBOX, 'rebuild');
