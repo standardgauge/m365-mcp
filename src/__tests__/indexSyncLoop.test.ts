@@ -5,7 +5,9 @@
  *
  * What these tests hold:
  *  - two copies running together never work the same partition, and a copy
- *    whose hold ran out reads nothing more and writes nothing more;
+ *    whose hold ran out reads nothing more and writes nothing more, the
+ *    source list's parts and waits included when the hold ends before the
+ *    list's own deadline;
  *  - a target stopped on this server is never read: not when its stop record
  *    covers the grant at open, not when the stop lands after the work was
  *    handed out, and not when the opt-in numbers disagree;
@@ -655,6 +657,44 @@ describe('the check pass', () => {
     expect(r.index.callsFor(o, 'check_results').map((c) => (c.body.items as unknown[]).length)).toEqual([20]);
     expect(box.reads.filter((x) => x.startsWith('check:'))).toHaveLength(2);
     expect(r.index.callsFor(o, 'write')).toEqual([]);
+  });
+});
+
+describe('a hold that ends before the source list\'s own deadline', () => {
+  /** The next work, with a hold 90 s long: the loop's own deadline is 30 s in, well before the list's. */
+  async function shortHold(r: Rig, o: string): Promise<Work> {
+    const work = await dueWork(r);
+    const heldUntil = r.clock.now + 90_000;
+    r.index.partitions.get(o)!.heldUntil = heldUntil;
+    return { ...work, heldUntil: new Date(heldUntil).toISOString() };
+  }
+
+  it('running out between parts, the next part isn\'t sent', async () => {
+    const r = rig();
+    const o = owner(1);
+    const folders = Object.fromEntries(Array.from({ length: 5_001 }, (_, i) => [`f${i}`, []]));
+    const box = add(r, o, folders);
+    r.index.intercept = (call) => {
+      if (call === 'sources') r.clock.now += 45_000;
+      return undefined;
+    };
+    const result = await processWork(await shortHold(r, o), r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'halted', why: 'hold' });
+    expect(r.index.callsFor(o, 'sources').map((c) => c.body.part)).toEqual([0]);
+    expect(r.index.callsFor(o).map((c) => c.call)).toEqual(['sources']);
+    expect(box.reads).toEqual(['folders']);
+  });
+
+  it('a wait for a part that fits the list\'s deadline but not the hold isn\'t waited', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { a: ['m1'] });
+    r.index.intercept = (call) => (call === 'sources' ? { contract: '4.0.0', ok: false, refusal: { code: 'unavailable', kind: 'try_again', retryAfterSeconds: 60 } } : undefined);
+    const result = await processWork(await shortHold(r, o), r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'dropped', why: 'sources:unavailable', backOffMs: 60_000 });
+    expect(r.sleeps).toEqual([]);
+    expect(r.index.callsFor(o, 'sources')).toHaveLength(1);
+    expect(box.reads).toEqual(['folders']);
   });
 });
 

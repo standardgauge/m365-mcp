@@ -51,7 +51,9 @@ forward on its image alone.
   stops it at its next step. The sync copy can only read that table, so it
   can't clear its own stop; the full-resync counts it writes are in a
   separate `IndexSyncResyncCap` table. The templates create both with
-  `syncCopy` on. Mailbox writes carry no tag entries. Shared sites aren't read. With the
+  `syncCopy` on. Every step of the folder list stops by the end of the
+  index's hold, and a wait the index names is only taken if it ends before
+  the hold does. Mailbox writes carry no tag entries. Shared sites aren't read. With the
   setting off nothing changes.
 - Tags for `search_by_meaning` ([docs/search-by-meaning-tags.md](docs/search-by-meaning-tags.md)),
   off unless `SEARCH_BY_MEANING_TAGS_ENABLED=true`. A firm keeps a SharePoint
