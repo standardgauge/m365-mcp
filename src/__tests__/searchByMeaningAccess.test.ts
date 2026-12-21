@@ -83,7 +83,7 @@ jest.mock('../services/userMailConfig.js', () => ({ isMailIndexingDisabled: () =
 jest.mock('../services/meaningBackend.js', () => {
   const actual = jest.requireActual<typeof import('../services/meaningBackend.js')>('../services/meaningBackend.js');
   // The real index client and answer parser, over a transport to the fake index.
-  return { ...actual, configuredBackend: () => new actual.IndexBackend((call, body, signal) => world.index.call(call, body, signal)) };
+  return { ...actual, configuredBackend: () => new actual.IndexBackend((call, body, signal) => world.index.call(call as 'find' | 'forget', body, signal)) };
 });
 jest.mock('@azure/functions', () => ({ app: { http: jest.fn() } }));
 

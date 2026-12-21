@@ -47,10 +47,30 @@ forward on its image alone.
   not built yet. An agent key gets tags only when SharePoint and the list's
   site are open to it. With the setting off the tool list and behaviour are
   unchanged.
-- `search_by_meaning` speaks index protocol `4.0.0`, the index's current
+- `search_by_meaning` speaks index protocol `5.0.0`, the index's current
   major. `find` and `forget` keep the same fields; an index answering with
   another major is read as unavailable and the answer comes from keyword
   search.
+- The search index console ([docs/index-console.md](docs/index-console.md)),
+  off unless `MCP_INDEX_GRANTS_ENABLED=true`. A person opts their own mailbox
+  in from the console, picks how long from 14, 30, 90, 180 or 365 days or
+  always (starting on 90), opts out, and clears it. An administrator picks
+  shared sites from the allow-list for a length from the same menu, after
+  being told that everything in the site will be indexed, and can clear any
+  person, any site or the whole firm. Each clear asks whether to rebuild or
+  stop, and shows the count before, the count after and when the last backup
+  holding the data expires. A clear counts only once the index has recorded
+  it: until then the console says "not cleared yet", the target is neither
+  searched nor synced, the request is sent again every minute, and the
+  operator is alerted after five tries. An opt-in carries the newest record
+  number the index had applied when its screen was shown, is held while a
+  clear covering it waits, and is never sent again after a refusal for good.
+  The console shows age, coverage and errors for each mailbox and site, and a
+  calendar reminder goes on the person's calendar 14 days before the end for
+  90 days or more, 7 for 30 and 3 for 14. An administrator can suspend the
+  sync copy, keeping every grant, or end every grant and site at once. With
+  the setting off, the routes answer 404, nothing is written, and the tool
+  list is unchanged.
 - An internal change feed for the server's own index sync
   ([docs/index-change-feed.md](docs/index-change-feed.md)), off unless
   `MCP_CHANGE_FEED_ENABLED=true`. It reports what changed in one mail folder

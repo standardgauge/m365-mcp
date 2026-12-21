@@ -407,3 +407,21 @@ export async function noteGrantSyncSucceeded(tenantId: string | undefined, owner
     if (statusOf(err) !== 412 && statusOf(err) !== 404) throw err;
   }
 }
+
+/**
+ * Every person holding a grant in the tenant, by object id. Reads no token.
+ * Used by a whole-firm stop, which ends every grant.
+ */
+export async function listGrantOwners(tenantId: string | undefined): Promise<string[]> {
+  requireGrantsEnabled();
+  const t = grantTenant(tenantId);
+  const owners: string[] = [];
+  try {
+    for await (const e of (await table()).listEntities<{ rowKey: string }>({ queryOptions: { filter: `PartitionKey eq '${t.replace(/'/g, "''")}'`, select: ['RowKey'] } })) {
+      owners.push((e as { rowKey: string }).rowKey);
+    }
+  } catch (err) {
+    throw new GrantRefused('record-unavailable', `the grants could not be listed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return owners;
+}

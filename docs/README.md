@@ -17,6 +17,9 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   lets the sync-only copy read their mail for a retrieval index, through a
   separate `Mail.Read`-only registration; the lifetime, every way it ends, the
   stop record, and what every read passes
+- [Search index console](index-console.md) — off by default: opting a mailbox
+  in and out, picking shared sites, clearing a person, a site or the firm, and
+  what counts as cleared; the suspend and end-all switches
 - [Entra setup](entra-setup.md) — the app registration, redirect URIs, client
   secret, and the delegated permissions to consent, in order
 - [Operations runbook](operations-runbook.md) — day-two operations: rotating

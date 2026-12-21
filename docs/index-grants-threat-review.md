@@ -6,8 +6,11 @@ that identity off the answering copy; [sync-only copy](sync-copy.md), threat
 model section 16), and the mail grants themselves with C3, C6, C7, C10 and C12
 and this server's half of C9 ([index grants](index-grants.md), threat model
 section 18). For C10, the image refuses to start as a sync copy while
-`MCP_INDEX_GRANTS_ENABLED` is off, and the sync app's template turns it on. The site identity, C4, C8,
-and the sync loop and console page that use grants are not built.
+`MCP_INDEX_GRANTS_ENABLED` is off, and the sync app's template turns it on. The console page
+that creates and ends grants is built, with C8's suspend and end-all switches and C9's per-person
+count of reads ([search index console](index-console.md), threat model section 19). Turning the
+feature off refuses every grant and stops the sync copy, and deletes no rows; end all is the switch
+that deletes them. The site identity, C4, and the sync loop that uses grants are not built.
 
 **Result: not a pass.** The current design is much smaller than the one this
 review first looked at. This server now makes every call: nothing outside it

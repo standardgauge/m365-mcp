@@ -7,7 +7,8 @@
  * can reach a grant: there is no route, no tool and no bearer.
  *
  * Opening a grant checks, in order: grants are on; this is the sync copy and
- * holds neither session store key; this server's stop record covers no part
+ * holds neither session store key; an administrator hasn't suspended the sync
+ * copy (refused, and the grant kept); this server's stop record covers no part
  * of the grant; the opt-in number matches the one the index named; the
  * lifetime hasn't run out; a sync has succeeded in the last 14 days. Only then
  * is the refresh token redeemed, and only for `Mail.Read`. A grant that fails
@@ -42,7 +43,7 @@ import {
 } from './config.js';
 import { refreshGrantToken } from './grantRegistration.js';
 import { endGrant, grantExpiresAtMs, loadGrantSecret, storeRotatedToken, type EndReason, type GrantView } from './grantStore.js';
-import { coveringStop, readStops, type StopEntry } from './stopRecord.js';
+import { coveringStop, readStops, readSuspend, type StopEntry } from './stopRecord.js';
 import { reserveGrantOperation } from './usage.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -209,6 +210,8 @@ async function dropEndedCursors(stops: readonly StopEntry[], keep?: string): Pro
 
 /** Every check that ends a grant, run before the token is redeemed and before each operation. */
 async function judge(view: GrantView, expectedOptIn: number, now: number): Promise<void> {
+  // Suspended: refuse, and keep the grant. Checked first, so nothing else is decided while it is on.
+  if ((await readSuspend(view.tenantId)).suspended) throw new GrantRefused('suspended', 'an administrator has suspended the sync copy');
   const stops = await readStops(view.tenantId, view.ownerId);
   if (coveringStop(stops, view.optInNumber)) {
     await end(view, 'stopped', new GrantRefused('stopped', 'the grant has been stopped'), now);

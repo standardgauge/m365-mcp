@@ -180,3 +180,67 @@ export function coveringStop(stops: readonly StopEntry[], optInNumber: number): 
 export function pendingStops(stops: readonly StopEntry[]): StopEntry[] {
   return stops.filter((s) => s.kind === 'stop' && !s.confirmed);
 }
+
+// ── The suspend switch ──
+//
+// An administrator can suspend the sync copy without ending anyone's grant
+// (docs/index-console.md, "Suspend and end all"). The switch is kept in this
+// table, which the sync copy already reads before every read, under a
+// partition of its own per tenant. Its rows are appended like every other row
+// here, and the newest decides. Nothing is updated or deleted.
+
+/** The partition the switch's rows are kept under. No person's mail partition starts this way. */
+export function controlTarget(tenantId: string): string {
+  return `control:${tenantId}`;
+}
+
+export interface SuspendState {
+  suspended: boolean;
+  by: string | null;
+  at: string | null;
+}
+
+/** Append a row that suspends or resumes the sync copy. Throws GrantRefused(`record-unavailable`) when it can't be written. */
+export async function writeSuspend(tenantId: string, suspended: boolean, by: string, now: number = Date.now()): Promise<void> {
+  requireGrantsEnabled();
+  try {
+    await ensureTable();
+    await getTableClient(TABLE).createEntity({
+      partitionKey: controlTarget(tenantId),
+      rowKey: `suspend_${String(now).padStart(15, '0')}_${randomBytes(8).toString('hex')}`,
+      suspended: suspended ? 'true' : 'false',
+      by,
+      at: new Date(now).toISOString(),
+    });
+  } catch (err) {
+    throw new GrantRefused('record-unavailable', `the switch could not be recorded: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * Whether the sync copy is suspended for the tenant. The newest row decides;
+ * no row means not suspended. Throws GrantRefused(`record-unavailable`) when
+ * the rows can't be read, and a row this build can't read counts as
+ * suspended.
+ */
+export async function readSuspend(tenantId: string): Promise<SuspendState> {
+  requireGrantsEnabled();
+  const pk = controlTarget(tenantId);
+  let newest: { rowKey: string; suspended?: unknown; by?: unknown; at?: unknown } | null = null;
+  try {
+    await ensureTable();
+    for await (const e of getTableClient(TABLE).listEntities<{ rowKey: string; suspended?: unknown; by?: unknown; at?: unknown }>({ queryOptions: { filter: `PartitionKey eq '${pk.replace(/'/g, "''")}'` } })) {
+      const row = e as { rowKey: string; suspended?: unknown; by?: unknown; at?: unknown };
+      if (!row.rowKey.startsWith('suspend_')) continue;
+      if (!newest || row.rowKey > newest.rowKey) newest = row;
+    }
+  } catch (err) {
+    throw new GrantRefused('record-unavailable', `the switch could not be read: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!newest) return { suspended: false, by: null, at: null };
+  return {
+    suspended: newest.suspended !== 'false',
+    by: typeof newest.by === 'string' ? newest.by : null,
+    at: typeof newest.at === 'string' ? newest.at : null,
+  };
+}

@@ -4,8 +4,10 @@
  *
  *  1. No function module, and nothing they import, reaches the code that uses
  *     a grant (grantUse.ts) or counts its operations, followed through every
- *     relative import. The logout route reaches the grant store, to end a
- *     person's grant when they sign out everywhere, and nothing more.
+ *     relative import. The logout route and the index console reach the
+ *     grant store, to end a grant and to create one from a person's consent,
+ *     and the read-only count of today's operations the console shows, and
+ *     nothing more.
  *  2. The code that uses a grant never loads the session store, its MSAL
  *     cache or the sign-in registration's client, so the sync copy has no code
  *     path to a person's session.
@@ -68,12 +70,13 @@ describe('no route or tool reaches a grant', () => {
     const reached = reachedFrom(entries);
     expect(reached.length).toBeGreaterThan(entries.length);
     for (const m of USE_MODULES) expect(reached).not.toContain(m);
-    // Logout ends grants through the store; that is the one grant module a route reaches.
+    // Logout and the console reach the store, the stop record and the read-only count; nothing that opens a grant.
     expect(reached.filter((f) => f.startsWith('services/indexGrants/')).sort()).toEqual([
       'services/indexGrants/config.ts',
       'services/indexGrants/grantRegistration.ts',
       'services/indexGrants/grantStore.ts',
       'services/indexGrants/stopRecord.ts',
+      'services/indexGrants/usageCount.ts',
     ]);
   });
 
