@@ -31,6 +31,16 @@ forward on its image alone.
   templates now do this; a deployment that changed them by hand on the
   answering app sets the same values on `<containerAppName>-sync`
   ([docs/sync-copy.md](docs/sync-copy.md#default-deny-entries)).
+- A deployment that already runs the sync copy (`syncCopy=true`) reapplies
+  its template with the three new parameters, `mcpIndexGrantClientId`,
+  `mcpIndexGrantClientSecret` and `mcpIndexMailWindowDays`, before the sync
+  copy's next image roll. The sync copy now refuses to start without the
+  settings they write, and deploys update the image and never apply Bicep, so
+  a deployment with `SYNC_COPY_APP_NAME` set that rolls first gets a sync copy
+  revision that never becomes healthy. The template refuses to apply with
+  `syncCopy` on and any of the three missing
+  ([docs/sync-copy.md](docs/sync-copy.md#deploying-it)). A deployment without
+  the sync copy has nothing to do.
 
 ### Added
 
