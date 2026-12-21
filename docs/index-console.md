@@ -191,7 +191,9 @@ response](incident-response.md#the-search-index) steps:
   suspected compromise can be contained without making everyone opt in again.
   It is kept as append-only rows in the stop record, which the sync copy reads
   before every read; the newest row decides, and a row it can't read counts as
-  suspended. Refused reads say `suspended`.
+  suspended. A row written in the same millisecond as the newest one is keyed
+  one millisecond after it, so a resume straight after a suspend always wins.
+  Refused reads say `suspended`.
 - **End all** is a clear and stop of the whole firm: every grant is ended in
   this server's record, every site is removed, and the index is asked to
   empty and stop everything.
