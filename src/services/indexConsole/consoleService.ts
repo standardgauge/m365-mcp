@@ -313,20 +313,26 @@ export async function adminAgreeSite(session: UserSession, screenId: string, lif
   const screen: OptInScreen | null = await getOptInScreen(session.tenantId, screenId, session.userId);
   if (!screen || screen.target.kind !== 'site') return { outcome: 'refused', code: 'no_screen' };
   const site = screen.target.site;
-  const name = (await getAllowedSites(session.tenantId)).find((s) => s.id === site)?.name ?? site;
+  // The allow-list is read again now, not trusted from when the screen was shown: a site taken off it since is refused.
+  let name: string | null = null;
   let expiresAt: string | null = null;
   const result = await agreeToOptIn({
     tenantId: session.tenantId,
     screenId,
     viewerId: session.userId,
     lifetime,
+    allowed: async () => {
+      name = (await getAllowedSites(session.tenantId)).find((s) => s.id === site)?.name ?? null;
+      return name !== null;
+    },
     record: async (record) => {
-      expiresAt = (await putChosenSite(session.tenantId, { siteId: site, name, lifetime, optInNumber: record, addedBy: session.email || session.userId })).expiresAt;
+      if (name === null) throw new GrantRefused('not-found', 'the site is no longer on the allow-list');
+      expiresAt = (await putChosenSite(session.tenantId, { siteId: site, name: name as string, lifetime, optInNumber: record, addedBy: session.email || session.userId })).expiresAt;
     },
   });
   if (result.outcome !== 'accepted') return result;
   logAccess({ tenantId: session.tenantId, userId: session.userId, userEmail: session.email, operation: 'index.site_add', resource: `site:${site}`, result: 'allowed', reason: `lifetime ${lifetime}, opt-in ${result.record}`, source: 'http' });
-  return { ...result, reminder: await reminder(session, { what: 'site', name, lifetime, expiresAt }) };
+  return { ...result, reminder: await reminder(session, { what: 'site', name: name ?? site, lifetime, expiresAt }) };
 }
 
 /** Parse the target an administrator names. */

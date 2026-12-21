@@ -68,9 +68,11 @@ forward on its image alone.
   The console shows age, coverage and errors for each mailbox and site, and a
   calendar reminder goes on the person's calendar 14 days before the end for
   90 days or more, 7 for 30 and 3 for 14. An administrator can suspend the
-  sync copy, keeping every grant, or end every grant and site at once. With
-  the setting off, the routes answer 404, nothing is written, and the tool
-  list is unchanged.
+  sync copy, keeping every grant, or end every grant and site at once.
+  Turning the setting off ends every grant and chosen site on this side, and
+  turning it back on brings none back. With the setting off, the routes
+  answer 404 and the tool list is unchanged; a deployment that never turned
+  it on has nothing written.
 - An internal change feed for the server's own index sync
   ([docs/index-change-feed.md](docs/index-change-feed.md)), off unless
   `MCP_CHANGE_FEED_ENABLED=true`. It reports what changed in one mail folder

@@ -9,8 +9,8 @@ section 18). For C10, the image refuses to start as a sync copy while
 `MCP_INDEX_GRANTS_ENABLED` is off, and the sync app's template turns it on. The console page
 that creates and ends grants is built, with C8's suspend and end-all switches and C9's per-person
 count of reads ([search index console](index-console.md), threat model section 19). Turning the
-feature off refuses every grant and stops the sync copy, and deletes no rows; end all is the switch
-that deletes them. The site identity, C4, and the sync loop that uses grants are not built.
+feature off stops the sync copy and ends every grant and chosen site here, as C8 asks; end all
+also asks the index to empty and stop everything. The site identity, C4, and the sync loop that uses grants are not built.
 
 **Result: not a pass.** The current design is much smaller than the one this
 review first looked at. This server now makes every call: nothing outside it

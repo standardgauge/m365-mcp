@@ -128,6 +128,23 @@ function ClearButtons({ onClear, busy }: { onClear: (kind: ClearKind) => void; b
   );
 }
 
+/** While a clear isn't done, the page is read again this often, so it moves on to done with its counts without a reload. */
+export const CLEAR_POLL_MS = 15_000;
+
+/** Read the page again every CLEAR_POLL_MS while any clear on it isn't done. */
+function usePollWhileClearing(clears: ClearView[] | undefined, load: () => Promise<void>): void {
+  const clearing = (clears ?? []).some((c) => c.state !== 'done');
+  useEffect(() => {
+    if (!clearing) return;
+    const timer = setInterval(() => { void load(); }, CLEAR_POLL_MS);
+    return () => clearInterval(timer);
+  }, [clearing, load]);
+}
+
+const REFUSAL_MESSAGES: ReadonlyMap<string, string> = new Map([
+  ['not_recorded', 'The index took the opt-in, but this server could not record your grant, so nothing will be read. Opt in again.'],
+]);
+
 const AGREE_MESSAGES: ReadonlyMap<string, string> = new Map([
   ['held', 'A clear of your mailbox is still waiting for the index, so the opt-in was not sent. Try again once it shows as cleared.'],
   ['refused', 'The index refused this opt-in, because something stopped your mailbox after this screen was shown. Look at the page again and opt in again if you still want to.'],
@@ -170,7 +187,7 @@ export function IndexMyMailbox({ userId }: { userId: string }) {
       try {
         const { status, data } = await call<{ outcome: string; code?: string }>('/api/manage/index/me/agree', userId, { screenId: screen, code });
         if (status !== 200) throw new Error(data.error ?? `HTTP ${status}`);
-        setMessage(data.outcome === 'accepted' ? 'Your mailbox is in the index.' : AGREE_MESSAGES.get(data.outcome) ?? `Not opted in (${data.code ?? data.outcome}).`);
+        setMessage(data.outcome === 'accepted' ? 'Your mailbox is in the index.' : (data.code && REFUSAL_MESSAGES.get(data.code)) || AGREE_MESSAGES.get(data.outcome) || `Not opted in (${data.code ?? data.outcome}).`);
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -181,6 +198,7 @@ export function IndexMyMailbox({ userId }: { userId: string }) {
   }, [userId, load]);
 
   useEffect(() => { void load(); }, [load]);
+  usePollWhileClearing(view?.clears, load);
 
   const showScreen = async (kind: 'opt_in' | 'renewal') => {
     setBusy(true);
@@ -307,6 +325,7 @@ export function IndexAdmin({ userId }: { userId: string }) {
   }, [userId]);
 
   useEffect(() => { void load(); }, [load]);
+  usePollWhileClearing(view?.clears, load);
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -334,7 +353,7 @@ export function IndexAdmin({ userId }: { userId: string }) {
     const { status, data } = await call<{ outcome: string; code?: string }>('/api/manage/index/admin/sites', userId, { screenId: picking.screenId, lifetime, acknowledged });
     if (status !== 200) throw new Error(data.error ?? `HTTP ${status}`);
     setPicking(null);
-    setMessage(data.outcome === 'accepted' ? 'The site is in the index.' : data.outcome === 'held' ? 'A clear covering this site is still waiting for the index, so nothing was sent.' : `Not added (${data.code ?? data.outcome}). Pick the site again to see the screen again.`);
+    setMessage(data.outcome === 'accepted' ? 'The site is in the index.' : data.outcome === 'held' ? 'A clear covering this site is still waiting for the index, so nothing was sent.' : data.code === 'not_allowed' ? 'The site is no longer on the allow-list, so nothing was sent.' : `Not added (${data.code ?? data.outcome}). Pick the site again to see the screen again.`);
   });
 
   const clear = (target: Target, kind: ClearKind) => run(async () => {

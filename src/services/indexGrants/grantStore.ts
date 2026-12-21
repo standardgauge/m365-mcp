@@ -9,11 +9,12 @@ import {
   GrantRefused,
   grantTenant,
   isGrantLifetime,
+  indexGrantsEnabled,
   requireGrantsEnabled,
   type GrantLifetime,
 } from './config.js';
 import { consentRefreshToken, type RedeemedConsent } from './grantRegistration.js';
-import { coveringStop, pendingStops, readStops, writeStop, type StopKind } from './stopRecord.js';
+import { coveringStop, pendingStops, readStops, writeEndedWhileOff, writeStop, type StopKind } from './stopRecord.js';
 
 /**
  * The grant store: one row per opted-in person, in a table of its own, with
@@ -82,7 +83,8 @@ export type EndReason =
   | 'scope-refused'
   | 'replaced'
   | 'stopped'
-  | 'index-stopped';
+  | 'index-stopped'
+  | 'feature-off';
 
 const STOP_REASONS: ReadonlySet<EndReason> = new Set(['opted-out', 'admin', 'webhook', 'no-recent-sync']);
 
@@ -424,4 +426,41 @@ export async function listGrantOwners(tenantId: string | undefined): Promise<str
     throw new GrantRefused('record-unavailable', `the grants could not be listed: ${err instanceof Error ? err.message : String(err)}`);
   }
   return owners;
+}
+
+/**
+ * Turning the feature off ends every grant (threat review C8, and C10: no
+ * grants while it is off). The answering copy calls this when it runs with the
+ * feature off (indexConsole/retryLoop.ts). Each grant gets an `ended` row in
+ * the stop record, `feature-off`, and its row is deleted, so turning the
+ * feature back on brings none back: each person opts in again with a new
+ * consent. The index isn't told; with no grant here nothing is read for it,
+ * and the sync copy refuses to start while the feature is off.
+ *
+ * A deployment that never turned the feature on has no table: nothing is
+ * created or written. Refuses to run while the feature is on. Throws when a
+ * grant can't be ended; the caller tries again. Returns how many were ended.
+ */
+export async function endEveryGrantWhileOff(now: number = Date.now()): Promise<number> {
+  if (indexGrantsEnabled()) throw new Error('only while index grants are off');
+  const client = getTableClient(TABLE);
+  const rows: GrantEntity[] = [];
+  try {
+    for await (const e of client.listEntities<GrantEntity>()) rows.push(e as GrantEntity);
+  } catch (err) {
+    if (statusOf(err) === 404) return 0;
+    throw err;
+  }
+  for (const row of rows) {
+    const optIn = Number(row.optInNumber);
+    await writeEndedWhileOff(row.partitionKey, row.rowKey, { reason: 'feature-off', coversThrough: Number.isSafeInteger(optIn) && optIn >= 0 ? optIn : Number.MAX_SAFE_INTEGER, grantId: row.grantId }, now);
+    try {
+      await client.deleteEntity(row.partitionKey, row.rowKey, { etag: row.etag });
+    } catch (err) {
+      // 412: the row changed since it was listed. Throw, so the next try lists it again.
+      if (statusOf(err) !== 404) throw err;
+    }
+    logAccess({ tenantId: row.partitionKey, userId: row.rowKey, userEmail: row.ownerEmail, operation: 'index.grant_end', resource: row.grantId, result: 'allowed', reason: 'feature-off', source: 'http' });
+  }
+  return rows.length;
 }

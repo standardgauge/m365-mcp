@@ -1,8 +1,9 @@
 import React from 'react';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
-import { IndexAdmin, IndexMyMailbox } from '../components/IndexConsole';
+import { act } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import { CLEAR_POLL_MS, IndexAdmin, IndexMyMailbox } from '../components/IndexConsole';
 import { stubFetch } from './fetchStub';
 
 const MENU = { lifetimes: ['14d', '30d', '90d', '180d', '365d', 'always'], defaultLifetime: '90d' };
@@ -39,6 +40,30 @@ describe('IndexConsole', () => {
     render(<IndexMyMailbox userId="u" />);
     expect(await screen.findByText('Not cleared yet')).toBeInTheDocument();
     expect(screen.getByText(/3 tries so far/)).toBeInTheDocument();
+  });
+
+  it('reads the page again while a clear is under way, until it shows as cleared with its counts, then stops', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const clear = { requestId: 'clr_1', kind: 'rebuild', target: { kind: 'firm' }, requestedAt: '2026-12-01T00:00:00Z', tries: 1, lastCode: null, countBefore: 12, backupExpiresAt: '2026-12-11T00:00:00Z' };
+      let reads = 0;
+      const calls = stubFetch(({ url, method }) => {
+        if (url !== '/api/manage/index/admin' || method !== 'GET') return undefined;
+        reads++;
+        const done = reads >= 2;
+        return { body: { ...ADMIN_VIEW, clears: [{ ...clear, state: done ? 'done' : 'under_way', countAfter: done ? 0 : null }] } };
+      });
+      render(<IndexAdmin userId="a" />);
+      expect(await screen.findByText('Under way')).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(CLEAR_POLL_MS); });
+      expect(await screen.findByText('Cleared')).toBeInTheDocument();
+      expect(screen.getByText(/After: 0\./)).toBeInTheDocument();
+      const after = calls.length;
+      await act(async () => { await vi.advanceTimersByTimeAsync(3 * CLEAR_POLL_MS); });
+      expect(calls.length).toBe(after);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('adds a site only once the administrator has acknowledged that everything in it is indexed', async () => {

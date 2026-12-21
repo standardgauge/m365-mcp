@@ -76,7 +76,7 @@ export interface IndexConsoleCalls {
   optIn(input: { requestId: string; kind: OptInKind; target: OptInTarget; seenRecord: number; requestedBy: Requester }): Promise<CallOutcome<{ record: number }>>;
   stop(input: { requestId: string; target: IndexTarget; requestedBy: Requester }): Promise<CallOutcome<ClearStatus>>;
   clear(input: { requestId: string; target: IndexTarget; requestedBy: Requester }): Promise<CallOutcome<ClearStatus>>;
-  clearStatus(clearId: string): Promise<CallOutcome<ClearStatus>>;
+  clearStatus(input: { clearId: string; requestId: string }): Promise<CallOutcome<ClearStatus>>;
 }
 
 // ── Reading answers ──
@@ -129,7 +129,12 @@ function envelope(answer: unknown): Record<string, unknown> | null {
   return answer;
 }
 
-export function readClearStatus(answer: unknown, requestId?: string): CallOutcome<ClearStatus> {
+/**
+ * Read a clear's answer. `expect` names the request (and, for `clear_status`,
+ * the clear) it must be the answer to; an answer for another one is treated
+ * as no answer, so it can never overwrite a request it doesn't belong to.
+ */
+export function readClearStatus(answer: unknown, expect: { requestId: string; clearId?: string }): CallOutcome<ClearStatus> {
   const a = envelope(answer);
   if (!a) return UNAVAILABLE;
   const refused = refusalOf(a);
@@ -137,7 +142,8 @@ export function readClearStatus(answer: unknown, requestId?: string): CallOutcom
   if (a.ok !== true || typeof a.clearId !== 'string' || a.clearId.length === 0 || a.clearId.length > 128) return UNAVAILABLE;
   if (typeof a.requestId !== 'string' || !REQUEST_ID.test(a.requestId)) return UNAVAILABLE;
   // An answer for another request is not an answer to this one.
-  if (requestId !== undefined && a.requestId !== requestId) return UNAVAILABLE;
+  if (a.requestId !== expect.requestId) return UNAVAILABLE;
+  if (expect.clearId !== undefined && a.clearId !== expect.clearId) return UNAVAILABLE;
   if (a.kind !== 'stop' && a.kind !== 'rebuild') return UNAVAILABLE;
   const target = parseTarget(a.target);
   if (!target) return UNAVAILABLE;
@@ -235,15 +241,15 @@ export class IndexConsoleClient implements IndexConsoleCalls {
   }
 
   stop(input: { requestId: string; target: IndexTarget; requestedBy: Requester }): Promise<CallOutcome<ClearStatus>> {
-    return this.call('stop', { ...input }, (a) => readClearStatus(a, input.requestId));
+    return this.call('stop', { ...input }, (a) => readClearStatus(a, { requestId: input.requestId }));
   }
 
   clear(input: { requestId: string; target: IndexTarget; requestedBy: Requester }): Promise<CallOutcome<ClearStatus>> {
-    return this.call('clear', { ...input }, (a) => readClearStatus(a, input.requestId));
+    return this.call('clear', { ...input }, (a) => readClearStatus(a, { requestId: input.requestId }));
   }
 
-  clearStatus(clearId: string): Promise<CallOutcome<ClearStatus>> {
-    return this.call('clear_status', { clearId }, (a) => readClearStatus(a));
+  clearStatus(input: { clearId: string; requestId: string }): Promise<CallOutcome<ClearStatus>> {
+    return this.call('clear_status', { clearId: input.clearId }, (a) => readClearStatus(a, input));
   }
 }
 

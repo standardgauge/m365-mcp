@@ -1,5 +1,5 @@
 import { getTableClient } from '../storageClient.js';
-import { grantExpiryMs, isGrantLifetime, requireGrantsEnabled, type GrantLifetime } from '../indexGrants/config.js';
+import { grantExpiryMs, indexGrantsEnabled, isGrantLifetime, requireGrantsEnabled, type GrantLifetime } from '../indexGrants/config.js';
 
 /**
  * The shared sites an administrator picked for the index, one row per site,
@@ -152,4 +152,31 @@ export async function removeChosenSites(tenantId: string, siteId: string | null)
       if (statusOf(err) !== 404) throw err;
     }
   }
+}
+
+/**
+ * Turning the feature off removes every chosen site, in every tenant, along
+ * with every grant (grantStore.endEveryGrantWhileOff): turning it back on
+ * brings none back, and an administrator picks sites again. A deployment that
+ * never turned the feature on has no table, and nothing is created or written.
+ * Refuses to run while the feature is on. Returns how many were removed.
+ */
+export async function removeEveryChosenSiteWhileOff(): Promise<number> {
+  if (indexGrantsEnabled()) throw new Error('only while index grants are off');
+  const client = getTableClient(TABLE);
+  const keys: Array<{ partitionKey: string; rowKey: string }> = [];
+  try {
+    for await (const e of client.listEntities<SiteEntity>()) keys.push({ partitionKey: (e as SiteEntity).partitionKey, rowKey: (e as SiteEntity).rowKey });
+  } catch (err) {
+    if (statusOf(err) === 404) return 0;
+    throw err;
+  }
+  for (const k of keys) {
+    try {
+      await client.deleteEntity(k.partitionKey, k.rowKey);
+    } catch (err) {
+      if (statusOf(err) !== 404) throw err;
+    }
+  }
+  return keys.length;
 }

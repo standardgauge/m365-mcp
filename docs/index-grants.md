@@ -133,6 +133,7 @@ lifetime the person chose. The console should say so at opt-in.
 | The chosen lifetime runs out | The sync copy ends it, before the refresh | `ended` |
 | The grant registration issues more than `Mail.Read` | The token is never used, the grant is ended, and the server logs `ALERT grant registration issued more than Mail.Read` | `ended` |
 | A newer opt-in from the same person | The older grant is ended first | `ended` |
+| `MCP_INDEX_GRANTS_ENABLED` is turned off | The answering copy ends every grant when it starts with the setting off ([turning it off](index-console.md#suspend-and-end-all)) | `ended`, `feature-off` |
 
 Ending a grant writes a row to the stop record first and then deletes the
 grant row. A failure part way leaves a stop with nothing to stop, never a
@@ -171,12 +172,14 @@ refresh token is redeemed:
 4. An administrator hasn't suspended the sync copy ([suspend and end
    all](index-console.md#suspend-and-end-all)). Suspended, the grant is refused
    with `suspended` and kept.
-5. The stop record covers no part of the grant.
-6. The opt-in number matches the one the index named.
-7. The lifetime hasn't run out.
-8. A sync has succeeded in the last 14 days, counted from this server's own
+5. No clear covering the mailbox is waiting for the index ([clearing](index-console.md#clearing)).
+   Held, the grant is refused with `held` and kept.
+6. The stop record covers no part of the grant.
+7. The opt-in number matches the one the index named.
+8. The lifetime hasn't run out.
+9. A sync has succeeded in the last 14 days, counted from this server's own
    record.
-9. An audit row for the open is written.
+10. An audit row for the open is written.
 
 Then the token is redeemed for `Mail.Read`, the rotated refresh token is
 stored, and the ids of the mailbox's Junk Email, Deleted Items and Drafts are
@@ -256,7 +259,7 @@ switch on, so deploying that app is what turns grants on there.
 | Table | Holds | Written by |
 |---|---|---|
 | `IndexGrants` | One row per opted-in person: grant id, lifetime, anchor, opt-in number, last sync, and the refresh token encrypted under the grant key with those fields bound in | Answering copy (create, renew, end); sync copy (rotated token, last sync, end) |
-| `IndexGrantStops` | Append-only stop and ended rows, confirmations, and the suspend switch's rows | Both copies (the switch: answering copy) |
+| `IndexGrantStops` | Append-only stop and ended rows, confirmations, the suspend switch's rows, and clear holds and their releases | Both copies (the switch: answering copy) |
 | `IndexGrantUsage` | Operations per person per UTC day | Sync copy |
 
 No table is created until grants are on and something is done with one.

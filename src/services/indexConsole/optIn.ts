@@ -27,8 +27,15 @@ import { indexConsoleCalls, type OptInKind, type OptInTarget, type Requester, ty
  *     the same request. A refusal for good, a stop added since the number was
  *     read above all, marks the screen refused. Nothing is ever sent again by
  *     itself.
- *  4. Accepted: the caller records the grant or the site with the number the
- *     index gave the opt-in.
+ *  4. Accepted by the index: the caller records the grant or the site with
+ *     the number the index gave the opt-in, and only then is the screen marked
+ *     accepted, so a screen never says accepted without the grant or site
+ *     behind it. When the grant or site can't be recorded, the screen is
+ *     refused for good with `not_recorded` and the person is shown a new
+ *     screen: a mailbox consent's code is spent by then, so the only way to
+ *     a working grant is a new consent, and a new screen reads the number
+ *     again. The opt-in the index accepted has no grant here, so nothing is
+ *     read through it.
  *
  * A screen lasts 30 minutes, long enough to consent and come back.
  */
@@ -208,9 +215,10 @@ export async function consentVerifier(tenantIdIn: string | undefined, screenId: 
 }
 
 /**
- * Agree to a screen. `record` is called only when the index accepts, with the
- * number it gave the opt-in; it records the grant or the site. See the module
- * comment for the order of the checks.
+ * Agree to a screen. `allowed`, when given, is asked whether the target may
+ * still be opted in, before anything is sent. `record` is called only when
+ * the index accepts, with the number it gave the opt-in; it records the grant
+ * or the site. See the module comment for the order of the checks.
  */
 export async function agreeToOptIn(input: {
   tenantId?: string;
@@ -218,6 +226,8 @@ export async function agreeToOptIn(input: {
   viewerId: string;
   lifetime: GrantLifetime;
   record: (record: number) => Promise<void>;
+  /** Checked before anything is sent: false refuses the screen for good with `not_allowed`. */
+  allowed?: (target: OptInTarget) => Promise<boolean>;
   now?: number;
 }): Promise<AgreeOutcome> {
   requireGrantsEnabled();
@@ -228,6 +238,10 @@ export async function agreeToOptIn(input: {
   if (!e || !screen || screen.viewerId !== input.viewerId) return { outcome: 'refused', code: 'no_screen' };
   if (screen.state === 'refused') return { outcome: 'refused', code: screen.refusal ?? 'refused' };
   if (screen.state === 'accepted' && screen.record !== null) return { outcome: 'accepted', record: screen.record };
+  if (input.allowed && !(await input.allowed(screen.target))) {
+    await mark(tenantId, input.screenId, { state: 'refused', refusal: 'not_allowed' });
+    return { outcome: 'refused', code: 'not_allowed' };
+  }
   if (now - Date.parse(screen.createdAt) > SCREEN_LIFETIME_MS) {
     await mark(tenantId, input.screenId, { state: 'refused', refusal: 'screen_expired' });
     return { outcome: 'refused', code: 'screen_expired' };
@@ -251,8 +265,15 @@ export async function agreeToOptIn(input: {
     }
     return { outcome: 'try_again', code: outcome.code };
   }
+  try {
+    await input.record(outcome.value.record);
+  } catch (err) {
+    console.error('[indexConsole] opt-in accepted by the index, not recorded here:', err instanceof Error ? err.message : String(err));
+    // If this mark fails too the screen stays `shown`: agreeing again resends the same request, and for a mailbox the spent code is refused.
+    await mark(tenantId, input.screenId, { state: 'refused', refusal: 'not_recorded', record: String(outcome.value.record) }).catch(() => undefined);
+    return { outcome: 'refused', code: 'not_recorded' };
+  }
   await mark(tenantId, input.screenId, { state: 'accepted', record: String(outcome.value.record), lifetime: input.lifetime });
-  await input.record(outcome.value.record);
   return { outcome: 'accepted', record: outcome.value.record };
 }
 

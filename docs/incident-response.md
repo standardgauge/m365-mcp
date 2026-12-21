@@ -277,8 +277,10 @@ Only for a deployment with `MCP_INDEX_GRANTS_ENABLED=true`
    to 24 hours.
 5. **Rotate `MCP_INDEX_GRANT_KEY`.** Every stored grant becomes unreadable.
 
-Turning `MCP_INDEX_GRANTS_ENABLED` off refuses every grant and stops the sync
-copy, but deletes nothing; do step 2 first when the intent is to end
+Turning `MCP_INDEX_GRANTS_ENABLED` off stops the sync copy and ends every
+grant and chosen site on this side when the answering copy next starts
+([search index console](index-console.md#suspend-and-end-all)). The index
+isn't told, so do step 2 first when the index should also empty
 everything. After restoring this server's storage from a backup, look for the
 `ALERT clear not recorded by the index` lines from before the restore and ask
 an administrator to repeat each clear they name.

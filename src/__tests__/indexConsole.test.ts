@@ -60,9 +60,9 @@ import {
 } from '../services/indexGrants/config.js';
 import { setGrantTokenFetchForTests } from '../services/indexGrants/grantRegistration.js';
 import { describeGrant, resetGrantStoreForTests } from '../services/indexGrants/grantStore.js';
-import { readStops, readSuspend, resetStopRecordForTests } from '../services/indexGrants/stopRecord.js';
+import { readControl, readStops, readSuspend, resetStopRecordForTests } from '../services/indexGrants/stopRecord.js';
 import { resetUsageForTests } from '../services/indexGrants/usage.js';
-import { openGrantForSync } from '../services/indexGrants/grantUse.js';
+import { openGrantForSync, setGrantGraphFactoryForTests } from '../services/indexGrants/grantUse.js';
 import {
   covers,
   readClearStatus,
@@ -78,7 +78,8 @@ import {
 } from '../services/indexConsole/indexCalls.js';
 import { resetChosenSitesForTests, listChosenSites } from '../services/indexConsole/chosenSites.js';
 import { resetOptInScreensForTests, agreeToOptIn, showOptInScreen } from '../services/indexConsole/optIn.js';
-import { ALERT_MARKER, isHeld, resetRequestsForTests, retryWaiting, RETRY_INTERVAL_MS, clearView, listRequests } from '../services/indexConsole/requests.js';
+import { ALERT_MARKER, ORPHAN_HOLD_MS, isHeld, resetRequestsForTests, retryWaiting, RETRY_INTERVAL_MS, clearView, listRequests } from '../services/indexConsole/requests.js';
+import { OFF_ALERT_MARKER, stopIndexConsoleForTests, tick } from '../services/indexConsole/retryLoop.js';
 import { consoleEnrolment } from '../services/indexConsole/enrolment.js';
 import { grantReminderLeadDays } from '../services/indexConsole/reminders.js';
 import {
@@ -123,6 +124,8 @@ class FakeIndex implements IndexConsoleCalls {
   down = false;
   /** The index answers stop and clear, and can't write the control record entry. */
   unwritable = false;
+  /** clear_status answers about another clear and request, as a stale or crossed answer would. */
+  crossed = false;
 
   get newest(): number {
     return this.entries.length ? this.entries[this.entries.length - 1].n : 0;
@@ -183,11 +186,13 @@ class FakeIndex implements IndexConsoleCalls {
     return this.clearCall('rebuild', input);
   }
 
-  async clearStatus(clearId: string): Promise<CallOutcome<ClearStatus>> {
-    this.calls.push(`clear_status:${clearId}`);
-    const c = this.clears.get(clearId);
+  async clearStatus(input: { clearId: string; requestId: string }): Promise<CallOutcome<ClearStatus>> {
+    this.calls.push(`clear_status:${input.clearId}`);
+    const c = this.clears.get(input.clearId);
     if (!c) return { ok: false, kind: 'refused', code: 'not_found' };
-    return { ok: true, value: { ...c, state: 'done', countAfter: 0 } };
+    // Run through the real reader, bound to what was asked, as the client does.
+    const answer = { contract: INDEX_PROTOCOL_VERSION, ok: true, ...c, state: 'done', countAfter: 0, ...(this.crossed ? { clearId: 'c-other', requestId: 'clr_someoneelse' } : {}) };
+    return readClearStatus(answer, input);
   }
 
   sent(prefix: string): string[] {
@@ -218,6 +223,7 @@ function resetAll(): void {
   resetChosenSitesForTests();
   resetOptInScreensForTests();
   resetRequestsForTests();
+  stopIndexConsoleForTests();
   reminders.length = 0;
 }
 
@@ -241,7 +247,51 @@ beforeEach(() => {
 afterAll(() => {
   setIndexConsoleCallsForTests();
   setGrantTokenFetchForTests();
+  setGrantGraphFactoryForTests();
 });
+
+/** Run `fn` as the sync copy: sync mode, no session store keys. */
+async function asSyncCopy<T>(fn: () => Promise<T>): Promise<T> {
+  const hmac = process.env.MCP_SESSION_HMAC_KEY;
+  const dek = process.env.MCP_DATA_ENCRYPTION_KEY;
+  process.env.MCP_RUN_MODE = 'sync';
+  delete process.env.MCP_SESSION_HMAC_KEY;
+  delete process.env.MCP_DATA_ENCRYPTION_KEY;
+  try {
+    return await fn();
+  } finally {
+    delete process.env.MCP_RUN_MODE;
+    process.env.MCP_SESSION_HMAC_KEY = hmac;
+    process.env.MCP_DATA_ENCRYPTION_KEY = dek;
+  }
+}
+
+/** Entra that also redeems refresh tokens, and a Graph that counts every request, for opening a grant. */
+function installSyncGraph(): string[] {
+  const graphCalls: string[] = [];
+  setGrantTokenFetchForTests(async (_url, body) => {
+    if (body.get('grant_type') === 'authorization_code') {
+      const idToken = `x.${Buffer.from(JSON.stringify({ oid: OWNER, tid: TENANT })).toString('base64url')}.y`;
+      return { status: 200, json: { access_token: 'at', refresh_token: `rt-${randomBytes(4).toString('hex')}`, id_token: idToken, scope: 'https://graph.microsoft.com/Mail.Read openid offline_access' } };
+    }
+    return { status: 200, json: { access_token: 'at2', refresh_token: `rt-${randomBytes(4).toString('hex')}`, scope: 'https://graph.microsoft.com/Mail.Read offline_access' } };
+  });
+  setGrantGraphFactoryForTests(() => ({
+    api(path: string) {
+      const chain: Record<string, unknown> = {
+        select: () => chain,
+        header: () => chain,
+        top: () => chain,
+        get: () => {
+          graphCalls.push(path);
+          return Promise.resolve({ id: `id-${path}`, value: [], '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox1/messages/delta?$deltatoken=1' });
+        },
+      };
+      return chain;
+    },
+  }) as never);
+  return graphCalls;
+}
 
 /** Show a screen, start consent with `lifetime`, and come back with a code. */
 async function optInAsPerson(lifetime = '90d'): Promise<{ screenId: string; result: Awaited<ReturnType<typeof personAgree>> }> {
@@ -361,8 +411,9 @@ describe('a clear whose control record entry can\'t be written', () => {
     const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
       index.unwritable = true;
-      const now = Date.now();
       const view = await personClear(PERSON, 'rebuild');
+      // The minute counts from the request's own try, not from a clock read before it.
+      const now = Date.parse((await listRequests(TENANT))[0].lastTryAt ?? '');
       expect(view).toEqual(expect.objectContaining({ state: 'not_cleared_yet', tries: 1, lastCode: 'record_unwritten', countBefore: 12 }));
 
       // The target isn't used: search leaves it out, and no opt-in for it is sent.
@@ -545,11 +596,14 @@ describe('the reminder', () => {
 describe('the console\'s answers from the index', () => {
   const clear = { contract: INDEX_PROTOCOL_VERSION, ok: true, clearId: 'c1', requestId: 'clr_abcdefgh', kind: 'stop', target: { kind: 'firm' }, state: 'in_progress', record: 4, countBefore: 3, countAfter: null, backupExpiresAt: '2026-12-11T00:00:00Z' };
 
-  it('reads a well-formed clear, and treats one for another request as unavailable', () => {
-    expect(readClearStatus(clear, 'clr_abcdefgh').ok).toBe(true);
-    expect(readClearStatus(clear, 'clr_otherxxx')).toEqual({ ok: false, kind: 'try_again', code: 'unavailable' });
-    expect(readClearStatus({ ...clear, contract: '4.0.0' }, 'clr_abcdefgh')).toEqual({ ok: false, kind: 'try_again', code: 'unavailable' });
-    expect(readClearStatus({ ...clear, record: 0 }, 'clr_abcdefgh').ok).toBe(false);
+  it('reads a well-formed clear, and treats one for another request or another clear as unavailable', () => {
+    expect(readClearStatus(clear, { requestId: 'clr_abcdefgh' }).ok).toBe(true);
+    expect(readClearStatus(clear, { requestId: 'clr_otherxxx' })).toEqual({ ok: false, kind: 'try_again', code: 'unavailable' });
+    expect(readClearStatus(clear, { requestId: 'clr_abcdefgh', clearId: 'c1' }).ok).toBe(true);
+    expect(readClearStatus(clear, { requestId: 'clr_abcdefgh', clearId: 'c2' })).toEqual({ ok: false, kind: 'try_again', code: 'unavailable' });
+    expect(readClearStatus(clear, { requestId: 'clr_otherxxx', clearId: 'c1' })).toEqual({ ok: false, kind: 'try_again', code: 'unavailable' });
+    expect(readClearStatus({ ...clear, contract: '4.0.0' }, { requestId: 'clr_abcdefgh' })).toEqual({ ok: false, kind: 'try_again', code: 'unavailable' });
+    expect(readClearStatus({ ...clear, record: 0 }, { requestId: 'clr_abcdefgh' }).ok).toBe(false);
   });
 
   it('reads a refusal with its kind', () => {
@@ -562,6 +616,232 @@ describe('the console\'s answers from the index', () => {
     expect(readStatus(status)).toEqual({ ok: true, value: { partitions: [{ partition: { kind: 'site', site: SITE }, lastSuccess: null, lastError: 'source_list_over_limit', coverage: 40, firstPass: 'running' }], newestRecord: 9 } });
     const { newestRecord: _n, ...without } = status;
     expect(readStatus(without).ok).toBe(false);
+  });
+});
+
+// ── Failure windows: held sync reads, partial writes, a stale allow-list, clear progress, crossed answers, turning off ──
+
+describe('a rebuild waiting for the index', () => {
+  it('holds the sync copy: an open is refused, an open session reads nothing more, the grant is kept, and the hold goes once recorded', async () => {
+    await optInAsPerson();
+    const graphCalls = installSyncGraph();
+    const optInNumber = (await describeGrant(TENANT, OWNER))!.optInNumber;
+    const session = await asSyncCopy(() => openGrantForSync({ ownerId: OWNER, optInNumber }));
+    const readsBefore = graphCalls.length;
+
+    index.down = true;
+    const view = await personClear(PERSON, 'rebuild');
+    expect(view.state).toBe('not_cleared_yet');
+    expect((await readControl(TENANT)).holds).toEqual([expect.objectContaining({ requestId: view.requestId, target: MAILBOX })]);
+
+    // The session opened before the clear reads nothing more, and no new one opens.
+    expect(await asSyncCopy(() => refusal(session.readChanges({ folderId: 'inbox1' })))).toBe('held');
+    expect(await asSyncCopy(() => refusal(openGrantForSync({ ownerId: OWNER, optInNumber })))).toBe('held');
+    expect(graphCalls.length).toBe(readsBefore);
+    expect(await describeGrant(TENANT, OWNER)).not.toBeNull();
+
+    // A firm-wide rebuild holds every mailbox too.
+    index.down = false;
+    await retryWaiting(TENANT, Date.now() + RETRY_INTERVAL_MS);
+    expect((await readControl(TENANT)).holds).toEqual([]);
+    index.down = true;
+    await adminClear(ADMIN_SESSION, { kind: 'firm' }, 'rebuild');
+    expect(await asSyncCopy(() => refusal(openGrantForSync({ ownerId: OWNER, optInNumber })))).toBe('held');
+    expect(graphCalls.length).toBe(readsBefore);
+  });
+});
+
+describe('a clear and stop', () => {
+  it('whose request can\'t be kept ends nothing, sends nothing and lets go of its hold', async () => {
+    await optInAsPerson();
+    memoryTables.beforeWrite = (table) => {
+      if (table === 'IndexRequests') throw new Error('storage down');
+    };
+    expect(await refusal(personClear(PERSON, 'stop'))).toBe('record-unavailable');
+    memoryTables.beforeWrite = null;
+    expect(await describeGrant(TENANT, OWNER)).not.toBeNull();
+    expect(await readStops(TENANT, OWNER)).toEqual([]);
+    expect((await readControl(TENANT)).holds).toEqual([]);
+    expect(index.sent('stop')).toHaveLength(0);
+  });
+
+  it('whose grant can\'t be ended at first is kept, held and not sent, and the next try finishes the stop and sends it', async () => {
+    await optInAsPerson();
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      // The person's stop row can't be written; the hold and the request can.
+      memoryTables.beforeWrite = (table, _op, entity) => {
+        if (table === 'IndexGrantStops' && entity.partitionKey.startsWith('mail:')) throw new Error('storage down');
+      };
+      const view = await personClear(PERSON, 'stop');
+      const now = Date.parse((await listRequests(TENANT))[0].lastTryAt ?? '');
+      expect(view).toEqual(expect.objectContaining({ state: 'not_cleared_yet', lastCode: 'stop_not_kept', tries: 1 }));
+      expect(index.sent('stop')).toHaveLength(0);
+      expect(await isHeld(TENANT, MAILBOX)).toBe(true);
+      expect((await readControl(TENANT)).holds).toHaveLength(1);
+
+      memoryTables.beforeWrite = null;
+      await retryWaiting(TENANT, now + RETRY_INTERVAL_MS);
+      expect(await describeGrant(TENANT, OWNER)).toBeNull();
+      expect(index.sent('stop')).toEqual([`stop:${view.requestId}`]);
+      expect((await readStops(TENANT, OWNER))[0]).toEqual(expect.objectContaining({ kind: 'stop', reason: 'opted-out', confirmed: true }));
+      expect((await readControl(TENANT)).holds).toEqual([]);
+    } finally {
+      errors.mockRestore();
+      memoryTables.beforeWrite = null;
+    }
+  });
+
+  it('leaves no hold behind when neither the request nor the release could be written: the retry round lets it go', async () => {
+    memoryTables.beforeWrite = (table, _op, entity) => {
+      if (table === 'IndexRequests' || entity.rowKey.startsWith('release_')) throw new Error('storage down');
+    };
+    expect(await refusal(personClear(PERSON, 'rebuild'))).toBe('record-unavailable');
+    memoryTables.beforeWrite = null;
+    expect((await readControl(TENANT)).holds).toHaveLength(1);
+    // Not while a request could still be on its way.
+    await retryWaiting(TENANT, Date.now());
+    expect((await readControl(TENANT)).holds).toHaveLength(1);
+    await retryWaiting(TENANT, Date.now() + ORPHAN_HOLD_MS);
+    expect((await readControl(TENANT)).holds).toEqual([]);
+  });
+});
+
+describe('an opt-in the index accepted', () => {
+  it('whose grant can\'t be recorded is never shown as accepted, and a new screen and consent work', async () => {
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      memoryTables.beforeWrite = (table) => {
+        if (table === 'IndexGrants') throw new Error('storage down');
+      };
+      const { screenId, result } = await optInAsPerson();
+      memoryTables.beforeWrite = null;
+      expect(result).toEqual({ outcome: 'refused', code: 'not_recorded' });
+      expect(await describeGrant(TENANT, OWNER)).toBeNull();
+      // Agreeing on that screen again never claims an accepted opt-in.
+      expect(await personAgree(PERSON, screenId, 'the-code')).toEqual({ outcome: 'refused', code: 'not_recorded' });
+      expect(await agreeToOptIn({ tenantId: TENANT, screenId, viewerId: OWNER, lifetime: '90d', record: async () => undefined })).toEqual({ outcome: 'refused', code: 'not_recorded' });
+
+      const again = await optInAsPerson();
+      expect(again.result.outcome).toBe('accepted');
+      expect(await describeGrant(TENANT, OWNER)).not.toBeNull();
+    } finally {
+      errors.mockRestore();
+      memoryTables.beforeWrite = null;
+    }
+  });
+
+  it('whose site can\'t be recorded is never shown as accepted, and the site can be picked again', async () => {
+    await setAllowedSites(TENANT, [{ id: SITE, name: 'Deals' }]);
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const { screenId } = await adminShowSiteScreen(ADMIN_SESSION, SITE, 'site_added');
+      memoryTables.beforeWrite = (table) => {
+        if (table === 'IndexChosenSites') throw new Error('storage down');
+      };
+      expect(await adminAgreeSite(ADMIN_SESSION, screenId, '90d', true)).toEqual({ outcome: 'refused', code: 'not_recorded' });
+      memoryTables.beforeWrite = null;
+      expect(await adminAgreeSite(ADMIN_SESSION, screenId, '90d', true)).toEqual({ outcome: 'refused', code: 'not_recorded' });
+      expect(await listChosenSites(TENANT)).toEqual([]);
+
+      const again = await adminShowSiteScreen(ADMIN_SESSION, SITE, 'site_added');
+      expect((await adminAgreeSite(ADMIN_SESSION, again.screenId, '90d', true)).outcome).toBe('accepted');
+      expect(await listChosenSites(TENANT)).toEqual([expect.objectContaining({ siteId: SITE })]);
+    } finally {
+      errors.mockRestore();
+      memoryTables.beforeWrite = null;
+    }
+  });
+});
+
+describe('a site taken off the allow-list after its screen was shown', () => {
+  it('is refused at agreement, and nothing is sent or stored', async () => {
+    await setAllowedSites(TENANT, [{ id: SITE, name: 'Deals' }]);
+    const { screenId } = await adminShowSiteScreen(ADMIN_SESSION, SITE, 'site_added');
+    await setAllowedSites(TENANT, []);
+    expect(await adminAgreeSite(ADMIN_SESSION, screenId, '90d', true)).toEqual({ outcome: 'refused', code: 'not_allowed' });
+    expect(index.sent('opt_in')).toHaveLength(0);
+    expect(await listChosenSites(TENANT)).toEqual([]);
+    // Put back on the list, the old screen stays refused: a new one is shown.
+    await setAllowedSites(TENANT, [{ id: SITE, name: 'Deals' }]);
+    expect(await adminAgreeSite(ADMIN_SESSION, screenId, '90d', true)).toEqual({ outcome: 'refused', code: 'not_allowed' });
+    expect(index.sent('opt_in')).toHaveLength(0);
+  });
+});
+
+describe('an accepted clear', () => {
+  it('moves to done with its after-count on the page itself, without opening the clear', async () => {
+    await optInAsPerson();
+    const view = await personClear(PERSON, 'rebuild');
+    expect(view.state).toBe('under_way');
+    expect((await personView(PERSON)).clears).toEqual([expect.objectContaining({ requestId: view.requestId, state: 'done', countAfter: 0, backupExpiresAt: '2026-12-11T00:00:00Z' })]);
+    expect((await adminView(ADMIN_SESSION)).clears.map((c) => c.state)).toEqual(['done']);
+  });
+
+  it('ignores a status answer about another clear or request', async () => {
+    await optInAsPerson();
+    const view = await personClear(PERSON, 'rebuild');
+    index.crossed = true;
+    expect((await clearView(TENANT, view.requestId))?.state).toBe('under_way');
+    expect((await personView(PERSON)).clears[0]).toEqual(expect.objectContaining({ state: 'under_way', countAfter: null }));
+    index.crossed = false;
+    expect((await clearView(TENANT, view.requestId))?.state).toBe('done');
+  });
+});
+
+describe('turning the feature off', () => {
+  it('ends every grant and removes every site, and turning it back on brings none back', async () => {
+    await optInAsPerson();
+    await setAllowedSites(TENANT, [{ id: SITE, name: 'Deals' }]);
+    const { screenId } = await adminShowSiteScreen(ADMIN_SESSION, SITE, 'site_added');
+    await adminAgreeSite(ADMIN_SESSION, screenId, '90d', true);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      delete process.env[INDEX_GRANTS_ENV];
+      await tick();
+      expect(memoryTables.rows('IndexGrants')).toHaveLength(0);
+      expect(memoryTables.rows('IndexChosenSites')).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
+    process.env[INDEX_GRANTS_ENV] = 'true';
+    expect(await describeGrant(TENANT, OWNER)).toBeNull();
+    expect(await readStops(TENANT, OWNER)).toEqual([expect.objectContaining({ kind: 'ended', reason: 'feature-off', coversThrough: 1 })]);
+    expect(await listChosenSites(TENANT)).toEqual([]);
+    expect(await consoleEnrolment.mailboxEnrolled(TENANT, OWNER)).toBe(false);
+    expect(await consoleEnrolment.enrolledSites(TENANT)).toEqual([]);
+    // The old grant can't be opened by the sync copy.
+    expect(await asSyncCopy(() => refusal(openGrantForSync({ ownerId: OWNER, optInNumber: 1 })))).toBe('not-found');
+  });
+
+  it('tries again every minute while storage refuses, with an alert, until every grant is ended', async () => {
+    await optInAsPerson();
+    delete process.env[INDEX_GRANTS_ENV];
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      memoryTables.beforeWrite = () => {
+        throw new Error('storage down');
+      };
+      await tick();
+      expect(memoryTables.rows('IndexGrants')).toHaveLength(1);
+      expect(errors.mock.calls.some((c) => String(c[0]).includes(OFF_ALERT_MARKER))).toBe(true);
+      memoryTables.beforeWrite = null;
+      await tick();
+      expect(memoryTables.rows('IndexGrants')).toHaveLength(0);
+    } finally {
+      errors.mockRestore();
+      warn.mockRestore();
+      memoryTables.beforeWrite = null;
+    }
+  });
+
+  it('writes nothing, and creates no table, in a deployment that never turned it on', async () => {
+    delete process.env[INDEX_GRANTS_ENV];
+    const before = [...memoryTables.tables.keys()].sort();
+    await tick();
+    await tick();
+    expect([...memoryTables.tables.keys()].sort()).toEqual(before);
   });
 });
 
