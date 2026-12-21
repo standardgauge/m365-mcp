@@ -477,8 +477,8 @@ export async function openGrantForSync(input: { tenantId?: string; ownerId: stri
     },
     async recentItems(folder: GrantFolder, window: ChangeWindow, top: number) {
       const folderId = validFolder(folder, excluded);
-      await before('index.grant_recent', folderId);
-      return limited((g) => recentMail(g, folderId, window, top));
+      const bounds = await before('index.grant_recent', folderId);
+      return limited((g) => recentMail(g, folderId, window, top, bounds));
     },
   });
 }

@@ -60,8 +60,9 @@ forward on its image alone.
   sooner than a wait the index names and never longer than 15 minutes.
 - The index sync loop answers the index's weekly presence check: when a work
   is due one, it sends up to 20 items that changed between an hour and 30
-  days ago, that policy allows and that have text, as `presence` under the
-  work's lease. A pick it couldn't make whole isn't sent, so the check stays
+  days ago, were received inside the grant's mail window, that policy allows
+  and that have text, as `presence` under the work's lease. The listing never
+  reads ids or times of mail received before the grant's window. A pick it couldn't make whole isn't sent, so the check stays
   due ([docs/index-sync.md](docs/index-sync.md#the-weekly-presence-check)).
   Stopping the loop ends a work at its next step, a wait inside it included. A pinned pass over a mailbox too
   large for one hold carries on in the next work from the cursors the index

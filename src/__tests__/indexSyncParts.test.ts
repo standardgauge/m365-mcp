@@ -668,6 +668,7 @@ describe('answers from the index', () => {
 
 describe('the presence check\'s listing of recent mail', () => {
   const window = { changedAfter: new Date(T0 - 30 * 24 * HOUR).toISOString(), changedBefore: new Date(T0 - HOUR).toISOString() };
+  const bounds = { receivedOnOrAfter: new Date(T0 - 365 * 24 * HOUR).toISOString() };
   function graph(page: unknown) {
     const built: Record<string, unknown> = {};
     const chain: Record<string, unknown> = {};
@@ -682,13 +683,14 @@ describe('the presence check\'s listing of recent mail', () => {
   }
 
   it('asks one folder for its newest changes inside the window, ids only, as immutable ids', async () => {
-    const { built, client } = graph({ value: [{ id: 'm1', lastModifiedDateTime: new Date(T0 - 2 * HOUR).toISOString() }] });
-    expect(await recentMail(client, 'in/box', window, 5)).toEqual(['m1']);
+    const at = new Date(T0 - 2 * HOUR).toISOString();
+    const { built, client } = graph({ value: [{ id: 'm1', lastModifiedDateTime: at, receivedDateTime: at }] });
+    expect(await recentMail(client, 'in/box', window, 5, bounds)).toEqual(['m1']);
     expect(built).toEqual({
       path: '/me/mailFolders/in%2Fbox/messages',
       header: ['Prefer', 'IdType="ImmutableId"'],
-      select: 'id,lastModifiedDateTime',
-      filter: `lastModifiedDateTime ge ${window.changedAfter} and lastModifiedDateTime le ${window.changedBefore}`,
+      select: 'id,lastModifiedDateTime,receivedDateTime',
+      filter: `lastModifiedDateTime ge ${window.changedAfter} and lastModifiedDateTime le ${window.changedBefore} and receivedDateTime ge ${bounds.receivedOnOrAfter}`,
       orderby: 'lastModifiedDateTime desc',
       top: 5,
     });
@@ -696,23 +698,46 @@ describe('the presence check\'s listing of recent mail', () => {
 
   it('leaves out a row outside the window, with no id or no time, or repeated, and keeps to the number asked', async () => {
     const at = (h: number) => new Date(T0 - h * HOUR).toISOString();
+    const row = (id: string | undefined, h: number) => ({ ...(id === undefined ? {} : { id }), lastModifiedDateTime: at(h), receivedDateTime: at(h) });
     const { client } = graph({ value: [
-      { id: 'recent', lastModifiedDateTime: at(0.5) },
-      { id: 'old', lastModifiedDateTime: at(31 * 24) },
-      { lastModifiedDateTime: at(2) },
-      { id: 'no-time' },
-      { id: 'a', lastModifiedDateTime: at(2) },
-      { id: 'a', lastModifiedDateTime: at(2) },
-      { id: 'b', lastModifiedDateTime: at(3) },
-      { id: 'c', lastModifiedDateTime: at(4) },
+      row('recent', 0.5),
+      row('old', 31 * 24),
+      row(undefined, 2),
+      { id: 'no-time', receivedDateTime: at(2) },
+      row('a', 2),
+      row('a', 2),
+      row('b', 3),
+      row('c', 4),
     ] });
-    expect(await recentMail(client, 'inbox', window, 2)).toEqual(['a', 'b']);
+    expect(await recentMail(client, 'inbox', window, 2, bounds)).toEqual(['a', 'b']);
+  });
+
+  it('never lists mail received before the grant\'s window, however recently it changed', async () => {
+    const at = (h: number) => new Date(T0 - h * HOUR).toISOString();
+    // A 7-day grant window: mail flagged or moved yesterday but received 10 days ago is outside it.
+    const narrow = { receivedOnOrAfter: at(7 * 24) };
+    const { built, client } = graph({ value: [
+      { id: 'touched-old', lastModifiedDateTime: at(2), receivedDateTime: at(10 * 24) },
+      { id: 'no-received', lastModifiedDateTime: at(2) },
+      { id: 'bad-received', lastModifiedDateTime: at(2), receivedDateTime: 'yesterday' },
+      { id: 'inside', lastModifiedDateTime: at(3), receivedDateTime: at(6 * 24) },
+    ] });
+    expect(await recentMail(client, 'inbox', window, 5, narrow)).toEqual(['inside']);
+    expect(built.filter).toBe(`lastModifiedDateTime ge ${window.changedAfter} and lastModifiedDateTime le ${window.changedBefore} and receivedDateTime ge ${narrow.receivedOnOrAfter}`);
+  });
+
+  it('refuses to list without a usable mail window, before sending anything', async () => {
+    for (const bad of [{ receivedOnOrAfter: '' }, { receivedOnOrAfter: 'soon' }, undefined]) {
+      const { built, client } = graph({ value: [] });
+      await expect(recentMail(client, 'inbox', window, 5, bad as never)).rejects.toThrow();
+      expect(built.path).toBeUndefined();
+    }
   });
 
   it('refuses a page with no list, and a request for more than one batch read', async () => {
-    await expect(recentMail(graph({ items: [] }).client, 'inbox', window, 5)).rejects.toMatchObject({ reason: 'graph-malformed' });
-    await expect(recentMail(graph({ value: [] }).client, 'inbox', window, 21)).rejects.toThrow();
-    await expect(recentMail(graph({ value: [] }).client, 'inbox', { changedAfter: window.changedBefore, changedBefore: window.changedAfter }, 5)).rejects.toThrow();
+    await expect(recentMail(graph({ items: [] }).client, 'inbox', window, 5, bounds)).rejects.toMatchObject({ reason: 'graph-malformed' });
+    await expect(recentMail(graph({ value: [] }).client, 'inbox', window, 21, bounds)).rejects.toThrow();
+    await expect(recentMail(graph({ value: [] }).client, 'inbox', { changedAfter: window.changedBefore, changedBefore: window.changedAfter }, 5, bounds)).rejects.toThrow();
   });
 
   it('goes through the grant\'s Graph client, which never lets it name an excluded folder', () => {

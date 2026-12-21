@@ -142,7 +142,11 @@ How the pick is made:
   breadth first, so the top-level folders where most mail sits come first.
   It looks in at most 25 folders and stops as soon as it has 20 items.
 - **What it reads.** For each folder, one listing of the newest messages whose
-  last change falls in the window: ids and change times, nothing more
+  last change falls in the window and that were received inside the grant's
+  mail window (`MCP_INDEX_MAIL_WINDOW_DAYS`): ids and times, nothing more.
+  Mail received before the grant's window is never listed, even when it was
+  flagged or moved inside the change window; the query asks Graph for the
+  bound and the listing drops any row Graph returns outside it
   (`src/services/changeFeed/recentMail.ts`). It goes through the grant like
   every other read: an operation against the daily cap, an audit row
   (`index.grant_recent`), the grant's lease and its two shared Graph slots,
