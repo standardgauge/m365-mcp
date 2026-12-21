@@ -50,7 +50,10 @@ forward on its image alone.
   a grant, the folder list, batch read and batch check, and opening a grant
   counts as one operation against the day's cap. A folder list whose next
   link is unusable or repeats is refused whole, and each of its pages is
-  requested only after the loop checks its hold and stop. A firm-wide switch in the new `IndexSyncControl` table
+  requested only after the loop checks its hold and stop. A grant checks its
+  stop record and its row again before every Graph request it sends, not only
+  before each operation, so a stop made on this server part way through a
+  paged folder list or a batch read ends it before its next request. A firm-wide switch in the new `IndexSyncControl` table
   stops it at its next step. The sync copy can only read that table, so it
   can't clear its own stop; the full-resync counts it writes are in a
   separate `IndexSyncResyncCap` table. The templates create both with

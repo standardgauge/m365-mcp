@@ -91,9 +91,15 @@ How far a stop reaches depends on where it was made.
 
 - **A stop made on this server is never read past.** Opting out, an
   administrator, the webhook and the 14-day rule all write this server's stop
-  record first. The grant checks that record when it opens and again before
-  every operation, the folder list included. So a stop that lands after the
-  work was handed out still comes before the first Graph request.
+  record first. The grant checks that record when it opens, again before
+  every operation, and again before every Graph request it sends: each page
+  of the folder list, each item of a batch read or check, each page of the
+  feed, and the lookups that open it. So a stop that lands after the work was
+  handed out still comes before the first Graph request, and one that lands
+  part way through an operation comes before its next request. Only a
+  request already sent when the stop landed (at most the grant's two in
+  flight) is answered. The session then stays refused, and the operation the
+  stop cut short is refused whole rather than reported as failed items.
 - **A stop the index makes on its own can cost one folder-list read.**
   This server hears of it only as `target_stopped` on its next call to the
   index. Contract 4.0.0 has no call that asks whether a target is still live

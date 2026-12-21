@@ -170,7 +170,14 @@ function messages(): Record<string, { parentFolderId: string; receivedDateTime: 
   };
 }
 
+/** The top-level folder list, in two pages. */
+const FOLDER_PAGE_2 = 'https://graph.microsoft.com/v1.0/me/mailFolders?$skiptoken=2';
+
 function route(path: string): unknown {
+  if (path === '/me/mailFolders') {
+    return { value: [{ id: 'inbox1', displayName: 'Inbox', childFolderCount: 0 }], '@odata.nextLink': FOLDER_PAGE_2 };
+  }
+  if (path === FOLDER_PAGE_2) return { value: [{ id: 'archive1', displayName: 'Archive', childFolderCount: 0 }] };
   let m = /^\/me\/mailFolders\/([^/?]+)$/.exec(path);
   if (m) {
     const f = Object.prototype.hasOwnProperty.call(FOLDERS, decodeURIComponent(m[1])) ? FOLDERS[decodeURIComponent(m[1])] : undefined;
@@ -192,16 +199,17 @@ function route(path: string): unknown {
   throw new Error(`unexpected Graph path ${path}`);
 }
 
+/** Runs after a Graph request has been answered, before its answer is handed back. */
+let afterGraph: ((path: string) => Promise<void>) | null = null;
+
 function fakeGraph() {
   return {
     api(path: string) {
-      const run = (method: string) => {
+      const run = async (method: string) => {
         calls.push({ path, method });
-        try {
-          return Promise.resolve(route(path));
-        } catch (err) {
-          return Promise.reject(err);
-        }
+        const out = route(path);
+        if (afterGraph) await afterGraph(path);
+        return out;
       };
       const chain: Record<string, unknown> = {
         header: () => chain,
@@ -272,6 +280,7 @@ beforeEach(async () => {
   asAnsweringCopy();
   installEntra();
   calls = [];
+  afterGraph = null;
   clockMs = T0;
   setGrantGraphFactoryForTests(() => fakeGraph());
   await setEnabledServices(TENANT, ['mail', 'calendar', 'sharepoint', 'onedrive']);
@@ -549,6 +558,52 @@ describe('a grant is refused after every way it can end', () => {
     expect(refreshes()).toBe(1);
     const stop = (await readStops(TENANT, OWNER)).find((s) => s.reason === 'opted-out');
     expect(stop).toEqual(expect.objectContaining({ kind: 'stop', coversThrough: optIn, confirmed: false }));
+  });
+
+  it('opting out part way through the folder list: no page after the stop', async () => {
+    await optInGrant();
+    const session = await open();
+    calls = [];
+    // Without a stop, the list takes both pages.
+    expect(await session.listFolders(10)).toEqual({ overLimit: false, folderIds: ['inbox1', 'archive1'] });
+    expect(calls.map((c) => c.path)).toEqual(['/me/mailFolders', FOLDER_PAGE_2]);
+
+    calls = [];
+    afterGraph = async (path) => {
+      if (path !== '/me/mailFolders') return;
+      asAnsweringCopy();
+      await endGrant(undefined, OWNER, 'opted-out');
+      asSyncCopy();
+    };
+    expect(await refusal(session.listFolders(10))).toBe('stopped');
+    expect(calls.map((c) => c.path)).toEqual(['/me/mailFolders']);
+    // The session stays ended: the next operation sends nothing.
+    calls = [];
+    afterGraph = null;
+    expect(await refusal(session.batchCheck(INBOX, ['m-new']))).toBe('stopped');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('a stop recorded part way through a batch read: no message after it, and the call is refused, not a failed item', async () => {
+    await optInGrant();
+    const session = await open();
+    calls = [];
+    // The first two items go out together, on the grant's two slots; the stop lands before
+    // either answer is back, so the third item's request is the one it has to catch.
+    let stopWritten!: () => void;
+    const stopped = new Promise<void>((resolve) => { stopWritten = resolve; });
+    afterGraph = async (path) => {
+      if (path === '/me/messages/m-new') {
+        asAnsweringCopy();
+        await writeStop(TENANT, OWNER, { kind: 'stop', reason: 'admin', source: 'server', coversThrough: optIn });
+        asSyncCopy();
+        stopWritten();
+      } else if (path === '/me/messages/m-old') {
+        await stopped;
+      }
+    };
+    expect(await refusal(session.batchRead(INBOX, ['m-new', 'm-old', 'm-third']))).toBe('stopped');
+    expect(calls.filter((c) => c.path.startsWith('/me/messages/')).map((c) => c.path).sort()).toEqual(['/me/messages/m-new', '/me/messages/m-old']);
   });
 
   it('signing out everywhere', async () => {

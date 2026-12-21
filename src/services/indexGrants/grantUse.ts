@@ -13,14 +13,24 @@
  * is the refresh token redeemed, and only for `Mail.Read`. A grant that fails
  * one of the checks is ended, not just refused.
  *
- * The session it returns offers three operations, each on one folder of the
- * owner's mailbox: the change feed, the batch read and the batch check. Before
- * each one it reads the stop record and the grant again, reserves the
- * operation against the person's daily cap and writes its audit row; any of
- * those failing refuses it. Each runs with the grant's own bounds (the window
- * and the excluded folders) and through a Graph client that sends only GET
- * requests, only for the owner's mail. The raw client and the token never
- * leave this module.
+ * The session it returns offers the folder list and three operations, each
+ * on one folder of the owner's mailbox: the change feed, the batch read and
+ * the batch check. Before each one it reads the stop record and the grant
+ * again, reserves the operation against the person's daily cap and writes its
+ * audit row; any of those failing refuses it. Each runs with the grant's own
+ * bounds (the window and the excluded folders) and through a Graph client that
+ * sends only GET requests, only for the owner's mail.
+ *
+ * That client also reads the stop record and the grant again before every
+ * request it sends, the opening lookups included, so a grant ended part way
+ * through an operation (page 2 of the folder list, item 7 of a batch read, the
+ * next page of the feed) stops before its next request, not only before its
+ * next operation. The check sits on the client rather than on the operations
+ * because the operations send many requests each, and a new one would
+ * otherwise need someone to remember it. Once a check refuses, the session
+ * stays refused: every later request and operation throws the same refusal,
+ * and the operation it ended throws it too, rather than a failed item. The raw
+ * client and the token never leave this module.
  */
 
 import { Client } from '@microsoft/microsoft-graph-client';
@@ -129,16 +139,17 @@ function mailPath(path: string, ownerId: string): { ok: true; folder?: string } 
  * names an excluded folder. A request that breaks the rule throws before it
  * is built, so nothing reaches Graph.
  */
-export function restrictToOwnMail(graph: GraphLike, ownerId: string, excluded: ReadonlySet<string> = new Set()): GraphLike {
-  return guard(graph, ownerId, excluded);
+export function restrictToOwnMail(graph: GraphLike, ownerId: string, excluded: ReadonlySet<string> = new Set(), authorize?: () => Promise<void>): GraphLike {
+  return guard(graph, ownerId, excluded, authorize);
 }
 
 /**
  * The guard itself. `excluded` null skips the folder check, for the one
  * lookup that finds the excluded folders' ids (excludedFolderIds) and reads
- * nothing but each folder's id.
+ * nothing but each folder's id. `authorize`, when given, runs before every
+ * read is sent; what it throws refuses the read before it reaches Graph.
  */
-function guard(graph: GraphLike, ownerId: string, excluded: ReadonlySet<string> | null): GraphLike {
+function guard(graph: GraphLike, ownerId: string, excluded: ReadonlySet<string> | null, authorize?: () => Promise<void>): GraphLike {
   return {
     api(path: string) {
       const checked = mailPath(path, ownerId);
@@ -156,6 +167,10 @@ function guard(graph: GraphLike, ownerId: string, excluded: ReadonlySet<string> 
           }
           const value = Reflect.get(target, prop, receiver) as unknown;
           if (typeof value !== 'function') return value;
+          if (authorize && typeof prop === 'string' && READ_METHODS.has(prop)) {
+            // The read is built only once the grant is confirmed still live, as of sending.
+            return (...args: unknown[]) => authorize().then(() => (value as (...a: unknown[]) => unknown).apply(target, args));
+          }
           return (...args: unknown[]) => {
             const out = (value as (...a: unknown[]) => unknown).apply(target, args);
             // Builder methods return the request itself; keep returning the guard.
@@ -340,20 +355,55 @@ export async function openGrantForSync(input: { tenantId?: string; ownerId: stri
     await storeRotatedToken(tenantId, view.ownerId, view.grantId, loaded.etag, refreshed.refreshToken);
   }
 
+  /** What ended this session, once something has. Every later request and operation throws it. */
+  let ended: { err: unknown } | null = null;
+
+  /**
+   * The grant is still this one and nothing has ended it, as of now. Run
+   * before every operation and before every Graph request the session sends.
+   */
+  const live = async (): Promise<void> => {
+    if (ended) throw ended.err;
+    try {
+      const current = await loadGrantSecret(tenantId, view.ownerId);
+      if (!current || current.view.grantId !== view.grantId) throw new GrantRefused('stopped', 'the grant has ended');
+      await judge(current.view, input.optInNumber, clock());
+    } catch (err) {
+      // A record that can't be read is not a live grant either: the session ends on it too.
+      ended ??= { err };
+      throw ended.err;
+    }
+  };
+
+  /**
+   * `run`'s result, unless the session ended while it ran. The batch read turns
+   * a refused request into a failed item and the opening lookups into
+   * `try-again`, so the refusal that ended the session is thrown here instead.
+   */
+  const settle = async <T>(run: () => Promise<T>): Promise<T> => {
+    let out: T;
+    try {
+      out = await run();
+    } catch (err) {
+      if (ended) throw ended.err;
+      throw err;
+    }
+    if (ended) throw ended.err;
+    return out;
+  };
+
   const raw = graphFactory(refreshed.accessToken);
   // The opening lookups are an operation like any other: counted against the day's cap,
   // and sent holding the grant's lease, through its two shared slots (threat model 19.4).
   await reserveGrantOperation(tenantId, view.ownerId, clock());
-  const excluded = await underLease(view.grantId, (fence) => excludedFolderIds(limitToGrant(guard(raw, view.ownerId, null), view.grantId, fence)));
-  const graph = restrictToOwnMail(raw, view.ownerId, excluded);
+  const excluded = await settle(() => underLease(view.grantId, (fence) => excludedFolderIds(limitToGrant(guard(raw, view.ownerId, null, live), view.grantId, fence))));
+  const graph = restrictToOwnMail(raw, view.ownerId, excluded, live);
   const owner = { userId: view.ownerId, email: view.ownerEmail };
 
   /** The checks every operation passes, in order, before it reads anything. */
   const before = async (operation: string, folderId: string): Promise<MailBounds> => {
+    await live();
     const now = clock();
-    const current = await loadGrantSecret(tenantId, view.ownerId);
-    if (!current || current.view.grantId !== view.grantId) throw new GrantRefused('stopped', 'the grant has ended');
-    await judge(current.view, input.optInNumber, now);
     await reserveGrantOperation(tenantId, view.ownerId, now);
     await audit(view, operation, `mail:${folderId}`);
     return { excludedFolderIds: excluded, receivedOnOrAfter: new Date(now - windowDays * DAY_MS).toISOString() };
@@ -370,7 +420,7 @@ export async function openGrantForSync(input: { tenantId?: string; ownerId: stri
   const limited = async <T>(work: (g: GraphLike) => Promise<T>): Promise<T> => {
     const { fence, release } = await holdGrant(view.grantId);
     try {
-      const out = await work(limitToGrant(graph, view.grantId, fence));
+      const out = await settle(() => work(limitToGrant(graph, view.grantId, fence)));
       // A request the fence held back reads as a failed item; refuse the whole call instead.
       fence.assertCanSend();
       return out;
@@ -391,7 +441,7 @@ export async function openGrantForSync(input: { tenantId?: string; ownerId: stri
     async readChanges(folder: GrantFolder, cursor?: string, pageSize?: number) {
       const folderId = validFolder(folder, excluded);
       const bounds = await before('index.grant_changes', folderId);
-      return readChanges(feedGrant(bounds), { kind: 'mailFolder', folderId }, cursor, clock(), pageSize === undefined ? {} : { pageSize });
+      return settle(() => readChanges(feedGrant(bounds), { kind: 'mailFolder', folderId }, cursor, clock(), pageSize === undefined ? {} : { pageSize }));
     },
     async batchRead(folder: GrantFolder, itemIds: readonly string[]) {
       const folderId = validFolder(folder, excluded);
