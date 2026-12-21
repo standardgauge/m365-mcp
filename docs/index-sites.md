@@ -262,7 +262,13 @@ pages) refuses the site,
 because the pick said everything in it would be indexed. Before every change feed page, batch read and
 batch check, the cycle, the tripwire record and the chosen list are checked
 again, and an audit row naming the site and drive is written. If the row can't
-be written, the read is refused.
+be written, the read is refused. A cycle that started with no label blocked
+proved nothing about label support, so it also reads the blocked-label policy
+again before opening a site and before every operation; once a label is
+blocked, it refuses every read until a new cycle proves label support. The
+operation itself reads the policy through that same check, before its first
+Graph call, and judges labels by what that read returned, so a label blocked
+between the check and the operation refuses the operation too.
 
 ## The tripwire
 

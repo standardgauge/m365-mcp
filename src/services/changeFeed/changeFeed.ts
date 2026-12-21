@@ -63,6 +63,13 @@ export interface FeedGrant {
    * (indexGrants/grantUse.ts), never by what the index sent.
    */
   bounds?: MailBounds;
+  /**
+   * Reads the blocked-label policy for this page in place of the feed's own
+   * read, and may refuse the page by throwing. The site identity's cycle sets
+   * it (siteIndex/siteUse.ts) so that its decision about the labels and the
+   * page's label gate rest on the one read.
+   */
+  labelPolicy?: () => Promise<ReadonlySet<string>>;
 }
 
 export type FeedSource =
@@ -322,13 +329,15 @@ export async function readChanges(grant: FeedGrant, source: FeedSource, cursor?:
     // goes only while this process holds the grant's lease.
     const limited = limitToGrant(grant.graph, grant.grantId, fence);
     const graph = withImmutableIds(limited);
+    // The label policy is read once up front, before any Graph call, and
+    // handed to the gate, so an unreadable policy refuses the page instead of
+    // turning every changed item into a removal.
+    const blocked = grant.labelPolicy
+      ? await grant.labelPolicy()
+      : await policy('the blocked-label policy', () => loadBlockedLabelIds(grant.tenantId, grant.ownerId));
     const bound = source.kind === 'mailFolder'
       ? await bindMailFolder(grant, graph, source.folderId)
       : await bindDrive(grant, graph, source.siteId, source.driveId);
-    // The label policy is read once up front and handed to the gate, so an
-    // unreadable policy refuses the page instead of turning every changed item
-    // into a removal.
-    const blocked = await policy('the blocked-label policy', () => loadBlockedLabelIds(grant.tenantId, grant.ownerId));
     const gate = labelGate(grant, blocked);
 
     const raw = stored ? stored.link : initialFeedLink(bound, source.kind === 'mailFolder' ? MAIL_SELECT : DRIVE_SELECT);

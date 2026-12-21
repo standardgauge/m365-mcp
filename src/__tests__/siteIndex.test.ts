@@ -56,7 +56,7 @@ import { INDEX_GRANTS_ENV, type GrantLifetime } from '../services/indexGrants/co
 import { restrictToSite, setSiteGraphFactoryForTests } from '../services/siteIndex/siteGraph.js';
 import { resetTripwireForTests } from '../services/siteIndex/tripwire.js';
 import { querySource, setArmGetForTests } from '../services/siteIndex/alertGate.js';
-import { MAX_DRIVE_PAGES, startSiteCycle } from '../services/siteIndex/siteUse.js';
+import { MAX_DRIVE_PAGES, startSiteCycle, type SiteSession } from '../services/siteIndex/siteUse.js';
 import { setAllowedSites } from '../services/serviceSettings.js';
 import { addGlobalDenyEntry } from '../services/denyList.js';
 
@@ -345,6 +345,7 @@ beforeEach(async () => {
   memoryTables.createTables([...SYNC_READ_TABLES, ...SYNC_READ_WRITE_TABLES]);
   memoryTables.beforeWrite = null;
   memoryTables.beforeGet = null;
+  memoryTables.beforeList = null;
   resetChosenSitesForTests();
   resetTripwireForTests();
   clockMs = T0;
@@ -678,6 +679,84 @@ describe('label support', () => {
     await asAnsweringCopy(() => setAllowedSites(TENANT, [{ id: CHOSEN, name: 'Deals' }]));
     await pick();
     await startSiteCycle({ tenantId: TENANT, now });
+  });
+
+  describe('a label blocked during a cycle that proved nothing', () => {
+    async function unblockedCycle() {
+      memoryTables.clear();
+      memoryTables.createTables([...SYNC_READ_TABLES, ...SYNC_READ_WRITE_TABLES]);
+      resetChosenSitesForTests();
+      resetTripwireForTests();
+      await asAnsweringCopy(() => setAllowedSites(TENANT, [{ id: CHOSEN, name: 'Deals' }]));
+      await pick();
+      return startSiteCycle({ tenantId: TENANT, now });
+    }
+
+    it('stops a site already open before its next Graph read, for every operation', async () => {
+      const cycle = await unblockedCycle();
+      const site = await cycle.openSite(CHOSEN);
+      expect((await site.readChanges({ driveId: DRIVE })).changes.map((c) => c.id)).toEqual(['f1']);
+      await asAnsweringCopy(() => addGlobalDenyEntry(TENANT, 'label', LABEL, 'admin@fabrikam.com'));
+      const before = graphCalls().length;
+      expect(await refusal(site.readChanges({ driveId: DRIVE }))).toBe('label-proof-missing');
+      expect(await refusal(site.batchRead({ driveId: DRIVE }, ['f1']))).toBe('label-proof-missing');
+      expect(await refusal(site.batchCheck({ driveId: DRIVE }, ['f1']))).toBe('label-proof-missing');
+      expect(await refusal(cycle.openSite(CHOSEN))).toBe('label-proof-missing');
+      expect(graphCalls().length).toBe(before);
+    });
+
+    // The check before an operation and the operation's own read of the label
+    // policy are two reads; the first label is blocked between them.
+    async function blockAfterCheck(op: () => Promise<unknown>): Promise<string> {
+      let reads = 0;
+      memoryTables.beforeList = async (table) => {
+        if (table !== 'GlobalDenyList' || ++reads !== 2) return;
+        memoryTables.beforeList = null;
+        await asAnsweringCopy(() => addGlobalDenyEntry(TENANT, 'label', LABEL, 'admin@fabrikam.com'));
+      };
+      try {
+        return await refusal(op());
+      } finally {
+        memoryTables.beforeList = null;
+      }
+    }
+
+    it.each([
+      ['readChanges', (site: SiteSession) => site.readChanges({ driveId: DRIVE })],
+      ['batchRead', (site: SiteSession) => site.batchRead({ driveId: DRIVE }, ['f1'])],
+      ['batchCheck', (site: SiteSession) => site.batchCheck({ driveId: DRIVE }, ['f1'])],
+    ])('%s refuses a label blocked between its check and its own label read, before any Graph call', async (_name, op) => {
+      const cycle = await unblockedCycle();
+      const site = await cycle.openSite(CHOSEN);
+      const before = graphCalls().length;
+      expect(await blockAfterCheck(() => op(site))).toBe('label-proof-missing');
+      expect(graphCalls().length).toBe(before);
+    });
+
+    it('refuses when the label policy can\'t be read mid-cycle', async () => {
+      const cycle = await unblockedCycle();
+      const site = await cycle.openSite(CHOSEN);
+      memoryTables.beforeList = (table) => {
+        if (table === 'GlobalDenyList') throw new Error('storage down');
+      };
+      const before = graphCalls().length;
+      expect(await refusal(site.batchRead({ driveId: DRIVE }, ['f1']))).toBe('record-unavailable');
+      expect(graphCalls().length).toBe(before);
+    });
+
+    it('a new cycle reads again once it proves support', async () => {
+      const cycle = await unblockedCycle();
+      const site = await cycle.openSite(CHOSEN);
+      await asAnsweringCopy(() => addGlobalDenyEntry(TENANT, 'label', LABEL, 'admin@fabrikam.com'));
+      expect(await refusal(site.batchRead({ driveId: DRIVE }, ['f1']))).toBe('label-proof-missing');
+      expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('label-proof-missing');
+      proofEnv();
+      tenant.graphLabels.set('proof-docx', [LABEL]);
+      tenant.graphLabels.set('proof-pdf', [LABEL]);
+      const next = await startSiteCycle({ tenantId: TENANT, now });
+      const reopened = await next.openSite(CHOSEN);
+      expect((await reopened.batchRead({ driveId: DRIVE }, ['f1']))[0]).toMatchObject({ outcome: 'changed' });
+    });
   });
 });
 

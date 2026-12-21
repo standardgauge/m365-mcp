@@ -144,8 +144,9 @@ forward on its image alone.
   site, mailbox and OneDrive; if any opens it stops every read and records the
   trip until an administrator clears it. While any label is blocked, it reads
   a known label back from a Word file and a PDF first, and an empty answer
-  refuses every shared site. An audit row naming the site is written before
-  every Graph read of a chosen site or the proof site, the drive list and each
+  refuses every shared site; a cycle that started with no label blocked
+  refuses every read once one is, until a new cycle proves support. An audit
+  row naming the site is written before every Graph read of a chosen site or the proof site, the drive list and each
   proof file included, and a row that can't be written refuses the read.
   A picked site's drive list is followed through every Graph page, and a list
   that can't be proved complete refuses the site.
