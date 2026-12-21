@@ -94,7 +94,9 @@ when they renew or change it.
 - **Only the person, signed in to the console, can renew.** `renewGrant` takes
   their console session and refuses anyone else and any agent key. A renewal
   carries a newer opt-in number, because it is a new entry in the index's
-  record.
+  record. A sync session opened for the older number before the renewal is
+  refused at its next request and ends nothing: the renewed grant stays, with
+  no stop written for it, and opens with its own number.
 - **Renewing is consenting again.** The answering copy never decrypts a stored
   grant, so it can't carry the old refresh token over. The person consents to
   the grant registration again, as at opt-in, and `renewGrant` seals the new
