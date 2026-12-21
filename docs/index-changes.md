@@ -60,7 +60,9 @@ at once, one claims it and carries on from what the failed try noted; the
 other answers `503 unavailable` and, retried, finds the same call. A request
 whose call was claimed from under it writes nothing more to it and gives back
 a rebuild slot it took and hadn't noted, so a call is never cleared twice or
-set back from kept.
+set back from kept. A call is answered only once it is kept: if reading it
+back for the answer fails, the request answers `503 unavailable`, the call
+stays kept, and a retry answers it without doing anything again.
 
 ### Answers
 

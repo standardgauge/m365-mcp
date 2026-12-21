@@ -599,6 +599,58 @@ describe('a retried call', () => {
     expect(index.sent('rebuild')).toHaveLength(2);
     expect((await look(s, joiner.body.changeId as string)).body.state).toBe('under_way');
   });
+
+  it('kept, then not read back for its answer: stays kept, and a retry answers it and does nothing more', async () => {
+    const s = await issue(ALL);
+    const payload = { requestId: 'reorg-0080', action: 'rebuild', targets: [MAILBOX] };
+    const changeId = changeIdFor(s.id, 'reorg-0080');
+    const row = () => memoryTables.rows('IndexChangeRequests').find((r) => r.rowKey === changeId)!;
+
+    // The call is kept; one read of it for the answer then fails, and later reads recover.
+    let failed = 0;
+    memoryTables.beforeGet = (table, entity) => {
+      if (table !== 'IndexChangeRequests' || entity.rowKey !== changeId || failed > 0 || row()?.state !== 'kept') return;
+      failed++;
+      throw Object.assign(new Error('down'), { statusCode: 503 });
+    };
+    const first = await post(s, payload);
+    memoryTables.beforeGet = null;
+    expect(failed).toBe(1);
+    expect([first.status, first.body.error]).toEqual([503, 'unavailable']);
+    expect(row().state).toBe('kept');
+    const kept = row().results;
+
+    const again = await post(s, payload);
+    expect([again.status, again.body.state]).toEqual([200, 'under_way']);
+    expect([row().state, row().results]).toEqual(['kept', kept]);
+    expect(index.sent('rebuild')).toHaveLength(1);
+    expect(memoryTables.rows('IndexRequests')).toHaveLength(1);
+  });
+
+  it('kept by a write whose answer was lost: stays kept, and a retry answers it and does nothing more', async () => {
+    const s = await issue(ALL);
+    const payload = { requestId: 'reorg-0081', action: 'rebuild', targets: [MAILBOX] };
+    const changeId = changeIdFor(s.id, 'reorg-0081');
+    const row = () => memoryTables.rows('IndexChangeRequests').find((r) => r.rowKey === changeId)!;
+
+    // The write that keeps the call is stored, and its answer lost.
+    memoryTables.afterWrite = (table, op, entity) => {
+      if (table === 'IndexChangeRequests' && op !== 'create' && entity.rowKey === changeId && row().state === 'kept') {
+        memoryTables.afterWrite = null;
+        throw Object.assign(new Error('timeout'), { statusCode: 500 });
+      }
+    };
+    const first = await post(s, payload);
+    memoryTables.afterWrite = null;
+    expect([first.status, first.body.error]).toEqual([503, 'unavailable']);
+    expect(row().state).toBe('kept');
+
+    const again = await post(s, payload);
+    expect([again.status, again.body.state]).toEqual([200, 'under_way']);
+    expect(row().state).toBe('kept');
+    expect(index.sent('rebuild')).toHaveLength(1);
+    expect(memoryTables.rows('IndexRequests')).toHaveLength(1);
+  });
 });
 
 describe('the rebuild cap', () => {

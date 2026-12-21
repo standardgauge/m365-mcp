@@ -309,9 +309,10 @@ class ChangeOwner {
   /**
    * Merge `fields` into the row while this request still owns it. Throws
    * ChangeRefused(`unavailable`) when another request has taken it over, or
-   * the row can't be read or written.
+   * the row can't be read or written. Writes nothing, and answers, when
+   * `unless` holds for the row as read.
    */
-  async write(fields: Record<string, unknown>): Promise<void> {
+  async write(fields: Record<string, unknown>, unless?: (row: ChangeEntity) => boolean): Promise<void> {
     for (let attempt = 0; attempt < CLAIM_ATTEMPTS; attempt++) {
       let row: ChangeEntity;
       try {
@@ -320,6 +321,7 @@ class ChangeOwner {
         throw new ChangeRefused('unavailable', 'the call could not be recorded');
       }
       if (row.owner !== this.token) throw lostClaim();
+      if (unless?.(row)) return;
       try {
         await this.client.updateEntity({ partitionKey: this.tenantId, rowKey: this.changeId, ...fields }, 'Merge', { etag: row.etag });
         return;
@@ -382,13 +384,16 @@ export async function takeChange(system: SystemCredential, call: ChangeCall, now
   }
 
   try {
-    return await doChange(owner, tenantId, changeId, system, call, prior, now);
+    await doChange(owner, tenantId, changeId, system, call, prior, now);
   } catch (err) {
     // Nobody is working on it any more: a retry carries on from what was noted. Not
-    // written once another request owns the call, so a state it moved on to stays.
-    await owner.write({ state: 'retry' }).catch(() => undefined);
+    // written once another request owns the call, so a state it moved on to stays, nor
+    // over kept, which a write whose answer was lost may still have left.
+    await owner.write({ state: 'retry' }, (row) => row.state === 'kept').catch(() => undefined);
     throw err;
   }
+  // Answered once the call is kept: failing to read it back leaves it kept, for a retry to read.
+  return viewChange(system, changeId, now);
 }
 
 /**
@@ -440,7 +445,7 @@ async function doChange(
   call: ChangeCall,
   prior: Array<TargetResult | null>,
   now: number,
-): Promise<ChangeView> {
+): Promise<void> {
   logAccess({
     tenantId,
     userId: system.systemId,
@@ -460,7 +465,7 @@ async function doChange(
       throw new ChangeRefused('unavailable', 'the check could not be kept');
     }
     await owner.write({ state: 'kept' });
-    return viewChange(system, changeId, now);
+    return;
   }
 
   const results: Array<TargetResult | null> = call.targets.map((_t, i) => prior.at(i) ?? null);
@@ -510,7 +515,6 @@ async function doChange(
     }
   }
   await note('kept');
-  return viewChange(system, changeId, now);
 }
 
 /**
