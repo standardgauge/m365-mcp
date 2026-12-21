@@ -112,7 +112,9 @@ every call, `due`, `sources`, `write` and `check_results` alike:
   twice: at once when it was unavailable with no wait named, after the wait
   when one was named and still leaves time to finish the list, and not at all
   when it was throttled with no wait named or the wait runs past the list's
-  deadline. Then the work ends and the worker backs off.
+  deadline. Then the work ends and the worker backs off. Stopping the loop
+  during that wait ends the work: the part isn't sent again, and nothing more
+  is read or written.
 - **A stale tag list refusal** is answered by sending the list again at once
   only when it names no wait. With a wait named, the work ends and the worker
   backs off; the index's newest version is kept, so the next work's first

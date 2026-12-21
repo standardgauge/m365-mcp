@@ -275,6 +275,7 @@ function rig(): Rig {
     async sleep(ms) {
       sleeps.push(ms);
       clock.now += ms;
+      return true;
     },
   };
   return { clock, index, boxes, deps, switchState, enabled, walks, walkVerdict, tags, stopsRecorded, succeeded, sleeps };
@@ -686,6 +687,35 @@ describe('the index\'s word on when to come back', () => {
     expect(result).toEqual({ outcome: 'done', written: 1, checked: 0 });
     expect(r.sleeps).toEqual([5_000]);
     expect(r.index.callsFor(o, 'sources')).toHaveLength(2);
+  });
+
+  it('stopping the loop during a wait for a source part ends the work: nothing more is sent or read', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { a: ['m1'] });
+    r.index.intercept = (c) => (c === 'sources' ? busy('unavailable', 30) : undefined);
+    const results: WorkResult[] = [];
+    const waits: number[] = [];
+    let loop!: SyncLoop;
+    let stopping!: Promise<void>;
+    const hooks: LoopHooks = {
+      async sleep(ms, stopped) {
+        waits.push(ms);
+        // The first wait is the one inside the work: stop the loop while it runs.
+        if (waits.length === 1) stopping = loop.stop();
+        while (!stopped()) await new Promise((res) => setImmediate(res));
+      },
+      random: () => 0.5,
+      onWork: (res) => results.push(res),
+    };
+    loop = new SyncLoop(r.deps, 1, hooks);
+    loop.start();
+    while (!stopping) await new Promise((res) => setImmediate(res));
+    await stopping;
+    expect(waits[0]).toBe(30_000);
+    expect(results).toEqual([{ outcome: 'halted', why: 'stopping' }]);
+    expect(r.index.calls.map((c) => c.call)).toEqual(['due', 'sources']);
+    expect(box.reads).toEqual(['folders']);
   });
 
   it('a wait past the source list\'s deadline isn\'t waited in the work: the loop backs off instead', async () => {

@@ -85,14 +85,14 @@ export interface SyncDeps {
   /** The loop setting, read on every step. */
   enabled(): boolean;
   now(): number;
-  /** Waits `ms`, or less when the loop is stopping. */
-  sleep(ms: number): Promise<void>;
+  /** Waits `ms`. Resolves false when the loop stopped before the wait was over. */
+  sleep(ms: number): Promise<boolean>;
 }
 
 export type WorkResult =
   | { outcome: 'done'; written: number; checked: number }
-  /** The switch, the setting or the hold stopped it part way. Nothing more was read. */
-  | { outcome: 'halted'; why: 'switch' | 'disabled' | 'hold' }
+  /** The switch, the setting, the hold or the loop stopping ended it part way. Nothing more was read. */
+  | { outcome: 'halted'; why: 'switch' | 'disabled' | 'hold' | 'stopping' }
   /** Nothing was read: no live grant with the same number, or a site. */
   | { outcome: 'not_read'; why: string }
   /**
@@ -252,7 +252,8 @@ class WorkRun {
           const wait = retryAfterMs(sent);
           const busy = !sent.ok && 'refusal' in sent && sent.refusal.code === 'throttled';
           if (wait !== null ? this.deps.now() + wait < this.sourcesDeadline : !busy) {
-            if (wait) await this.deps.sleep(wait);
+            // A wait the loop's stop cut short ends the work: the part isn't sent before the wait is over.
+            if (wait && !(await this.deps.sleep(wait))) throw new Halt({ outcome: 'halted', why: 'stopping' });
             continue;
           }
         }

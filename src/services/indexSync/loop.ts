@@ -109,8 +109,14 @@ export class SyncLoop {
     if (!due.ok) return { backOffMs: retryAfterMs(due) ?? 0 };
     if (!due.result.work) return IDLE_WAIT_MS;
     const work = due.result.work;
-    // A wait inside a work ends early when the loop stops.
-    const deps: SyncDeps = { ...this.deps, sleep: (ms) => this.hooks.sleep(ms, () => this.stopped) };
+    // A wait inside a work ends early when the loop stops, and says so, so the work ends rather than going on.
+    const deps: SyncDeps = {
+      ...this.deps,
+      sleep: async (ms) => {
+        await this.hooks.sleep(ms, () => this.stopped);
+        return !this.stopped;
+      },
+    };
     const result = await processWork(work, deps, this.tagState);
     this.hooks.onWork?.(result, work.partition);
     if (result.outcome !== 'done') console.log(`[indexSync] work ${result.outcome}: ${'why' in result ? result.why : ''}`);
@@ -163,6 +169,6 @@ export function productionDeps(settings: SyncLoopSettings): SyncDeps {
     enabled: () => syncLoopEnabled(),
     now: () => Date.now(),
     // The loop replaces this with one that ends early when it stops.
-    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    sleep: (ms) => new Promise((r) => setTimeout(() => r(true), ms)),
   };
 }
