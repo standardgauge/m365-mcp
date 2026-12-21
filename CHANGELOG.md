@@ -144,6 +144,16 @@ forward on its image alone.
   either case; `infra/key-checks.bicep`). The sync copy refuses to start
   without a usable grant key, so it never becomes ready unable to open a
   grant. The template check and its snapshots hold all of it.
+  The templates also give the sync copy the rest of what opening a grant
+  needs: `AZURE_TENANT_ID`, the grant registration's `MCP_INDEX_GRANT_CLIENT_ID`
+  and `MCP_INDEX_GRANT_CLIENT_SECRET`, and `MCP_INDEX_MAIL_WINDOW_DAYS`, from
+  the new `mcpIndexGrantClientId`, `mcpIndexGrantClientSecret` and
+  `mcpIndexMailWindowDays` parameters, which `syncCopy` requires, plus an
+  optional `mcpIndexGrantDailyOperations`. The client secret is a second Key
+  Vault secret only the storage identity may read. The deployment refuses a
+  missing client id or secret, a window outside 1 to 3650 days, and a grant
+  client id equal to `azureClientId`, and the sync copy refuses to start
+  without any of them.
 - Automatic settings backup with point-in-time restore
   ([docs/settings-backup.md](docs/settings-backup.md)). After every settings
   change, at startup and hourly, the server writes a full JSON snapshot of the
