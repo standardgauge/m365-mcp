@@ -17,7 +17,9 @@
  *    is refused;
  *  - remove and remove-all take the identity off sites and leave other apps'
  *    grants alone;
- *  - the token comes only from the environment and is never printed.
+ *  - the token comes only from the environment and is never printed;
+ *  - a collection read returns every page or throws, so a present but empty
+ *    next link fails the audit and remove-all rather than end the list.
  */
 import { mkdtempSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -33,6 +35,7 @@ const script = require('../../scripts/site-identity.js') as {
   assignRole: (graph: unknown, opts: Record<string, unknown>) => Promise<string[]>;
   parseChosen: (text: string) => Array<{ siteId: string; expiresAt: number | null }>;
   main: (argv: string[], env: NodeJS.ProcessEnv, fetchImpl: typeof fetch, out: (l: string) => void) => Promise<number>;
+  ScriptError: new (message: string) => Error;
 };
 
 const IDENTITY = '0a0a0a0a-0000-0000-0000-000000000001';
@@ -427,6 +430,78 @@ describe('Graph collections are read in full or not at all', () => {
     const lines = await script.removeAll(graph(), { identity: IDENTITY });
     expect(lines).toContain(`${SITE_B}: could not be checked (GET /sites/${encodeURIComponent(SITE_B)}/permissions: page 1 has no value list; the collection can't be read in full)`);
     expect(lines.at(-1)).toMatch(/1 site\(s\) could not be checked/);
+  });
+});
+
+describe('a present next link must lead somewhere', () => {
+  const G = 'https://graph.microsoft.com/v1.0';
+  const getAll = (path: string) => (graph() as { getAll: (p: string) => Promise<unknown[]> }).getAll(path);
+  const link = (t: string) => `${G}/things?$skiptoken=${t}`;
+  function pages(map: Record<string, unknown>): void {
+    world.intercept = (path, u) => (path === '/things' ? reply(200, map[u.searchParams.get('$skiptoken') ?? '']) : undefined);
+  }
+  /** The site listing answers with `body` on its first page. */
+  function listing(body: unknown): void {
+    world.intercept = (path, u) => (path === '/sites' && u.searchParams.get('search') === '*' ? reply(200, body) : undefined);
+  }
+
+  it.each([['empty', ''], ['whitespace-only', '  \t ']])('refuses a %s next link, first page or later', async (_name, blank) => {
+    pages({ '': { value: [{ id: 1 }], '@odata.nextLink': blank } });
+    await expect(getAll('/things')).rejects.toThrow(/page 1 has a next link that isn't Graph v1\.0/);
+    pages({ '': { value: [{ id: 1 }], '@odata.nextLink': link('2') }, '2': { value: [{ id: 2 }], '@odata.nextLink': blank } });
+    await expect(getAll('/things')).rejects.toThrow(/page 2 has a next link that isn't Graph v1\.0/);
+  });
+
+  it('ends the list on a null next link', async () => {
+    pages({ '': { value: [{ id: 1 }], '@odata.nextLink': link('2') }, '2': { value: [{ id: 2 }], '@odata.nextLink': null } });
+    expect(await getAll('/things')).toEqual([{ id: 1 }, { id: 2 }]);
+  });
+
+  it('reads exactly the page budget when the last page ends the list', async () => {
+    world.intercept = (path, u) => {
+      if (path !== '/things') return undefined;
+      const n = Number(u.searchParams.get('$skiptoken') ?? '0');
+      return reply(200, n === 999 ? { value: [{ id: n }] } : { value: [], '@odata.nextLink': link(String(n + 1)) });
+    };
+    expect(await getAll('/things')).toEqual([{ id: 999 }]);
+    expect(world.requests).toHaveLength(1000);
+  });
+
+  it('the audit fails, never passes, on a site listing with an empty next link', async () => {
+    listing({ value: [{ id: SITE_A }, { id: SITE_B }], '@odata.nextLink': '' });
+    await expect(run()).rejects.toThrow(script.ScriptError);
+  });
+
+  it('remove-all fails, never says done, on a site listing with an empty next link', async () => {
+    listing({ value: [{ id: SITE_A }, { id: SITE_B }], '@odata.nextLink': '' });
+    await expect(script.removeAll(graph(), { identity: IDENTITY })).rejects.toThrow(script.ScriptError);
+  });
+
+  it('the audit reports a site whose permissions carry an empty next link', async () => {
+    world.intercept = (path) => (path === `/sites/${SITE_C}/permissions` ? reply(200, { value: [], '@odata.nextLink': '' }) : undefined);
+    expect((await run()).findings).toEqual([`site ${SITE_C}: grants could not be read (GET /sites/${encodeURIComponent(SITE_C)}/permissions: page 1 has a next link that isn't Graph v1.0)`]);
+  });
+
+  it('remove-all counts a site whose permissions carry an empty next link as not checked', async () => {
+    world.intercept = (path) => (path === `/sites/${SITE_B}/permissions` ? reply(200, { value: [], '@odata.nextLink': '' }) : undefined);
+    const lines = await script.removeAll(graph(), { identity: IDENTITY });
+    expect(lines).not.toContain('done');
+    expect(lines.at(-1)).toMatch(/^1 site\(s\) could not be checked/);
+  });
+
+  it('from the command line, an empty next link on the site listing prints neither verdict', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'site-identity-'));
+    const chosenPath = join(dir, 'chosen.json');
+    writeFileSync(chosenPath, JSON.stringify({ sites: [{ siteId: SITE_A, expiresAt: null }, { siteId: SITE_B, expiresAt: null }] }));
+    const exchangePath = join(dir, 'exchange.json');
+    writeFileSync(exchangePath, exchange());
+    listing({ value: [{ id: SITE_A }, { id: SITE_B }], '@odata.nextLink': '' });
+    const lines: string[] = [];
+    const env = { M365_ADMIN_GRAPH_TOKEN: TOKEN };
+    await expect(script.main(['audit', '--identity', IDENTITY, '--chosen', chosenPath, '--exchange', exchangePath, '--grant-registration', GRANT_REG], env, fakeFetch, (l) => lines.push(l))).rejects.toThrow(/isn't Graph v1\.0/);
+    await expect(script.main(['remove-all', '--identity', IDENTITY], env, fakeFetch, (l) => lines.push(l))).rejects.toThrow(/isn't Graph v1\.0/);
+    expect(lines).not.toContain('audit passed');
+    expect(lines).not.toContain('done');
   });
 });
 

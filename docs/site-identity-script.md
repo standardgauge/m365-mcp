@@ -94,9 +94,10 @@ It checks, and prints `FAIL` with a line for each difference:
   that couldn't look doesn't pass.
 - **Every page.** Graph answers a list in pages, and the script follows each
   page's next link until a page comes without one. A page with no list of
-  records, a next link that leaves the list or comes back to a page already
-  read, or a list still paging after 1,000 pages is an incomplete read, not a
-  short one. On the site list or the identity's permissions the audit stops
+  records, a next link that is present but empty or isn't a Graph v1.0 URL, a
+  next link that leaves the list or comes back to a page already read, or a
+  list still paging after 1,000 pages is an incomplete read, not a short one.
+  On the site list or the identity's permissions the audit stops
   without passing and `remove-all` stops without saying `done`; on one site's
   grants that site fails the audit, and `remove-all` names it as one to check
   by hand.
