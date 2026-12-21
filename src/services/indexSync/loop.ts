@@ -14,6 +14,13 @@
  * call nothing; they look again every few seconds. Stopping the loop ends a
  * work at its next step too, so nothing more is read or sent once stop() is
  * called.
+ *
+ * Before each ask the loop sends the policy revision as a call of its own
+ * when it has risen past the last one the index acknowledged. It remembers
+ * that one in memory only, so after a restart the first ask sends it again.
+ * `due` and every call under a work carry the revision as well, so a
+ * revision the index didn't acknowledge still reaches it there, and the loop
+ * asks anyway.
  */
 
 import { getPolicyRevision } from '../changeFeed/policyRevision.js';
@@ -58,19 +65,30 @@ const realHooks: LoopHooks = {
   random: Math.random,
 };
 
+/** What the loop remembers across asks and works in this process. */
+export interface LoopState extends TagState {
+  /** The highest policy revision the index acknowledged from this process, or null before the first. */
+  revisionAcked: number | null;
+}
+
+export function newLoopState(): LoopState {
+  return { ...newTagState(), revisionAcked: null };
+}
+
 export class SyncLoop {
   private stopped = false;
   private running: Promise<void>[] = [];
   private ended: { at: number; list: PartitionRef[] } | null = null;
   /**
-   * `tagState` is what the loop remembers of the tag list across works, in
-   * memory only. A test that builds a loop per step hands the same one to each.
+   * `state` is what the loop remembers across works, the tag list and the
+   * acknowledged revision, in memory only. A test that builds a loop per step
+   * hands the same one to each.
    */
   constructor(
     private readonly deps: SyncDeps,
     private readonly workers: number,
     private readonly hooks: LoopHooks = realHooks,
-    private readonly tagState: TagState = newTagState(),
+    private readonly state: LoopState = newLoopState(),
   ) {}
 
   start(): void {
@@ -119,8 +137,9 @@ export class SyncLoop {
     } catch {
       return UNAVAILABLE_WAIT_MS;
     }
-    // Checked again just before the call: reading the lists above takes time.
+    // Checked again just before the calls: reading the lists above takes time.
     if (!(await this.mayAsk())) return SWITCHED_OFF_WAIT_MS;
+    await this.sendRevision(revision);
     const due = await this.deps.writer.due(revision, ended);
     if (!due.ok) return { backOffMs: retryAfterMs(due) ?? 0 };
     if (!due.result.work) return IDLE_WAIT_MS;
@@ -134,12 +153,25 @@ export class SyncLoop {
         return !this.stopped;
       },
     };
-    const result = await processWork(work, deps, this.tagState);
+    const result = await processWork(work, deps, this.state);
     this.hooks.onWork?.(result, work.partition);
     if (result.outcome !== 'done') console.log(`[indexSync] work ${result.outcome}: ${'why' in result ? result.why : ''}`);
     // The index was busy or named a wait part way through: don't ask for the next work at once.
     if (result.outcome === 'dropped' && result.backOffMs !== undefined) return { backOffMs: result.backOffMs };
     return 0;
+  }
+
+  /** Send the revision when it rose past the last one the index acknowledged. Due carries it whatever comes of this. */
+  private async sendRevision(revision: number): Promise<void> {
+    const acked = this.state.revisionAcked;
+    if (acked !== null && revision <= acked) return;
+    const sent = await this.deps.writer.policyRevision(revision);
+    if (!sent.ok) {
+      console.warn(`[indexSync] policy_revision ${'refusal' in sent ? `refused: ${sent.refusal.code}` : 'unavailable'}; due carries it`);
+      return;
+    }
+    // The answer names the highest the index has been sent: never below this one, and never lower what's remembered.
+    this.state.revisionAcked = Math.max(acked ?? 0, revision, sent.result.revision);
   }
 
   private async worker(): Promise<void> {

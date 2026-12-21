@@ -21,6 +21,17 @@ function loader starts it in the sync copy only.
 
 Code: [`src/services/indexSync/`](../src/services/indexSync/).
 
+## Before each ask
+
+The policy revision rises whenever the allow-list, the deny-list, the blocked
+labels or a grant owner's own rules change. Before it asks what is due, the
+loop sends the revision as a `policy_revision` call of its own when it has
+risen past the last one the index acknowledged from this process, and not
+otherwise. It remembers that one in memory only, so after a restart its first
+ask sends the revision again. `due` and every message under a work carry the
+revision too, so when the call is refused or goes unanswered the loop asks
+anyway, and sends the call again before its next ask.
+
 ## What one work does
 
 The index hands out one partition at a time and holds it for that caller for
@@ -392,14 +403,13 @@ The same test runs the kit's m365-mcp conformance cases against this loop:
 `SyncLoop`, `processWork` and the writer client as they are, with only what
 sits behind a grant (the folder list, change feed, batch read and batch
 check, and the presence listing) answered by a double over the kit's
-synthetic fixture. 22 of the 37 cases pass, among them a list of 45 to check
-answered in three calls and the weekly presence check. The other 15 are listed in the test with the reason each fails, and run as
+synthetic fixture. 23 of the 37 cases pass, among them a list of 45 to check
+answered in three calls, the weekly presence check, and the policy revision
+sent before `due`. The other 14 are listed in the test with the reason each fails, and run as
 expected failures, so one that starts passing has to come off the list:
 
 - Ten go on to a shared site, which this build doesn't read. In two of them
   the mailbox half passes first.
-- The loop makes no `policy_revision` call. The revision goes on `due` and on
-  every call after it.
 - A mailbox write carries no tag entries (see Tags). That fails the case on
   the entries a holder can open, the case on reading the list again after a
   stale refusal, which also resends the list read at the start of the work,
@@ -418,8 +428,6 @@ only.
 
 - **Shared sites.** A site's work is dropped. Reading sites needs the sync
   copy's own Graph identity and its tripwire, built separately.
-- **The `policy_revision` call.** A raised revision reaches the index on the
-  next `due` and on every call under the work, not as a call of its own.
 - **Confirming pending stops with the index.** Passing a stop on is the
   answering copy's call, not the sync copy's.
 

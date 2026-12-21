@@ -91,6 +91,9 @@ class FakeIndex {
     return p;
   }
 
+  /** The highest policy revision sent to it. */
+  revision = 0;
+
   private answer(result: Record<string, unknown>): unknown {
     return { contract: INDEX_PROTOCOL_VERSION, ok: true, ...result };
   }
@@ -140,6 +143,10 @@ class FakeIndex {
         });
       }
       return this.answer({ work: null });
+    }
+    if (call === 'policy_revision') {
+      this.revision = Math.max(this.revision, body.revision as number);
+      return this.answer({ revision: this.revision });
     }
     const gated = this.gate(body);
     if (!(gated && typeof gated === 'object' && 'owner' in gated)) return gated;
@@ -562,6 +569,64 @@ describe('the firm-wide switch', () => {
     expect(await loop.once()).toBe(SWITCHED_OFF_WAIT_MS);
     r.switchState.value = 'running';
     r.enabled.value = false;
+    expect(await loop.once()).toBe(SWITCHED_OFF_WAIT_MS);
+    expect(r.index.calls).toEqual([]);
+  });
+});
+
+describe('the policy revision', () => {
+  function revisionRig(): { r: Rig; revision: { value: number }; loop: SyncLoop } {
+    const r = rig();
+    const revision = { value: 3 };
+    const loop = new SyncLoop({ ...r.deps, policyRevision: async () => revision.value }, 1);
+    return { r, revision, loop };
+  }
+
+  it('is sent before the first due, and due carries the same one', async () => {
+    const { r, loop } = revisionRig();
+    await loop.once();
+    expect(r.index.calls.map((c) => c.call)).toEqual(['policy_revision', 'due']);
+    expect(r.index.calls[0].body).toMatchObject({ contract: INDEX_PROTOCOL_VERSION, revision: 3 });
+    expect(r.index.calls[1].body).toMatchObject({ policyRevision: 3 });
+  });
+
+  it('is not sent again while it stays where the index acknowledged it, and is sent once when it rises', async () => {
+    const { r, revision, loop } = revisionRig();
+    await loop.once();
+    await loop.once();
+    expect(r.index.calls.map((c) => c.call)).toEqual(['policy_revision', 'due', 'due']);
+    revision.value = 4;
+    await loop.once();
+    await loop.once();
+    expect(r.index.calls.slice(3).map((c) => c.call)).toEqual(['policy_revision', 'due', 'due']);
+    expect(r.index.calls[3].body).toMatchObject({ revision: 4 });
+  });
+
+  it('is not sent when the index already has a higher one', async () => {
+    const { r, revision, loop } = revisionRig();
+    r.index.revision = 9;
+    await loop.once();
+    revision.value = 8;
+    await loop.once();
+    expect(r.index.calls.map((c) => c.call)).toEqual(['policy_revision', 'due', 'due']);
+  });
+
+  it.each([
+    ['refused', { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'unavailable', kind: 'try_again' } }],
+    ['unanswered', { contract: INDEX_PROTOCOL_VERSION, ok: true }],
+  ])('%s, it still asks what is due, and sends it again before the next ask', async (_, answer) => {
+    const { r, loop } = revisionRig();
+    r.index.intercept = (c) => (c === 'policy_revision' ? answer : undefined);
+    await loop.once();
+    r.index.intercept = undefined;
+    await loop.once();
+    await loop.once();
+    expect(r.index.calls.map((c) => c.call)).toEqual(['policy_revision', 'due', 'policy_revision', 'due', 'due']);
+  });
+
+  it('is not sent while the switch says stop', async () => {
+    const { r, loop } = revisionRig();
+    r.switchState.value = 'stopped';
     expect(await loop.once()).toBe(SWITCHED_OFF_WAIT_MS);
     expect(r.index.calls).toEqual([]);
   });
@@ -1151,7 +1216,7 @@ describe('the index\'s word on when to come back', () => {
     await stopping;
     expect(waits[0]).toBe(30_000);
     expect(results).toEqual([{ outcome: 'halted', why: 'stopping' }]);
-    expect(r.index.calls.map((c) => c.call)).toEqual(['due', 'sources']);
+    expect(r.index.calls.map((c) => c.call)).toEqual(['policy_revision', 'due', 'sources']);
     expect(box.reads).toEqual(['folders']);
   });
 
@@ -1179,7 +1244,7 @@ describe('the index\'s word on when to come back', () => {
     await stopping;
     expect(results).toEqual([{ outcome: 'halted', why: 'stopping' }]);
     // The source list isn't sent and nothing is written; nothing more is read from the mailbox.
-    expect(r.index.calls.map((c) => c.call)).toEqual(['due']);
+    expect(r.index.calls.map((c) => c.call)).toEqual(['policy_revision', 'due']);
     expect(box.reads).toEqual(['folders']);
     expect(r.succeeded).toEqual([]);
   });

@@ -384,6 +384,14 @@ export class WriterClient {
     });
   }
 
+  /**
+   * A raised policy revision, sent before `due`. The answer names the highest
+   * revision the index has been sent, which may be above this one.
+   */
+  policyRevision(revision: number): Promise<Outcome<{ revision: number }>> {
+    return this.call('policy_revision', { revision }, (r) => (isInt(r.revision) ? { revision: r.revision } : null));
+  }
+
   sources(fields: WorkFields, part: number, last: boolean, overLimit: boolean, sources: SourceRef[]): Promise<Outcome<{ part: number }>> {
     return this.call('sources', { ...fields, part, last, overLimit, sources }, (r) => (r.part === part ? { part } : null));
   }
