@@ -58,9 +58,12 @@ way, or that a request started more than two minutes ago and hasn't finished,
 first claims the call's record against the version it read. Of two retries
 at once, one claims it and carries on from what the failed try noted; the
 other answers `503 unavailable` and, retried, finds the same call. A request
-whose call was claimed from under it writes nothing more to it and gives back
-a rebuild slot it took and hadn't noted, so a call is never cleared twice or
-set back from kept. A call is answered only once it is kept: if reading it
+whose call was claimed from under it writes nothing more to it, so a call is
+never cleared twice or set back from kept. A write that fails may still have
+been stored, so a request never gives back a rebuild slot on a failure alone:
+it reads the call, and the clear, again first, and gives the slot back only
+when neither names a clear for it. Anything it can't tell leaves the slot
+counted. A call is answered only once it is kept: if reading it
 back for the answer fails, the request answers `503 unavailable`, the call
 stays kept, and a retry answers it without doing anything again.
 
@@ -189,7 +192,8 @@ index a clear; the index counts nothing.
   retry of a capped call with the same request id goes through after the
   release.
 - A row the cap can't read holds the partition. A slot is counted before
-  anything is kept or sent, and given back if the clear can't be kept. A call
+  anything is kept or sent, and given back only when reading again shows no
+  clear was kept or noted for it. A call
   joining a later slot counts itself in on the row first, and a later slot
   another call has joined is never given back, since that call may already
   have kept the clear; it stays counted.

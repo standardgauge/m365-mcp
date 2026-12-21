@@ -333,6 +333,39 @@ class ChangeOwner {
     }
     throw lostClaim();
   }
+
+  /**
+   * Whether the row, read now, names clear `requestId` among its results;
+   * null when the row or its results can't be read. How a write that failed
+   * is reconciled: it may have been stored all the same, so only a read says
+   * whether it landed.
+   */
+  async names(requestId: string): Promise<boolean | null> {
+    let row: ChangeEntity;
+    try {
+      row = (await this.client.getEntity<ChangeEntity>(this.tenantId, this.changeId)) as ChangeEntity;
+    } catch {
+      return null;
+    }
+    if (typeof row.results !== 'string') return null;
+    try {
+      const parsed = JSON.parse(row.results) as unknown;
+      if (!Array.isArray(parsed)) return null;
+      return parsed.some((r) => isObject(r) && r.requestId === requestId);
+    } catch {
+      return null;
+    }
+  }
+}
+
+/** Whether clear `requestId` is kept, read now; null when that can't be told. */
+async function clearKept(tenantId: string, requestId: string): Promise<boolean | null> {
+  try {
+    await getRequest(tenantId, requestId);
+    return true;
+  } catch (err) {
+    return statusOf(err) === 404 ? false : null;
+  }
 }
 
 function lostClaim(): ChangeRefused {
@@ -494,8 +527,11 @@ async function doChange(
       try {
         await note('open');
       } catch (err) {
-        // Not noted, so nobody will keep a clear for it: give back a slot this call took.
-        if (!('capped' in result) && result.slotAt !== undefined) await abandonSlot(tenantId, target, result.slotAt, result.notBefore !== undefined ? result.requestId : null);
+        // Given back only once the row, read again, shows the note didn't land: a note that
+        // failed may still have been stored, and a retry would keep the clear it names.
+        if (!('capped' in result) && result.slotAt !== undefined && (await owner.names(result.requestId)) === false) {
+          await abandonSlot(tenantId, target, result.slotAt, result.notBefore !== undefined ? result.requestId : null);
+        }
         throw err;
       }
     }
@@ -504,12 +540,23 @@ async function doChange(
     try {
       await requestClear({ tenantId, kind: call.action, target, requestedBy, now, requestId: result.requestId, notBefore: result.notBefore });
     } catch (err) {
-      if (!(err instanceof GrantRefused && err.reason === 'try-again')) {
-        // The clear wasn't kept and its hold was let go, so its id is spent. Give back a slot this call
-        // took for it, and forget it, so a retry starts afresh.
-        if (result.slotAt !== undefined) await abandonSlot(tenantId, target, result.slotAt, result.notBefore !== undefined ? result.requestId : null);
+      // Whether the clear was kept is read, not assumed: a write that failed may still have been
+      // stored. Kept, it stays noted, so a retry answers it; so does a `try-again`, which wrote
+      // nothing and leaves the id good.
+      const kept = err instanceof GrantRefused && err.reason === 'try-again' ? undefined : await clearKept(tenantId, result.requestId);
+      if (kept === false || kept === null) {
+        // Its hold was let go, so its id is spent: forget it, so a retry starts afresh.
+        const spent = result;
         results.splice(i, 1, null);
-        await note('retry').catch(() => undefined);
+        const forgotten = await note('retry').then(
+          () => true,
+          async () => (await owner.names(spent.requestId)) === false,
+        );
+        // The slot is given back only when the clear provably wasn't kept and the call provably
+        // no longer names it. Anything not known leaves it counted: fewer rebuilds, never one uncounted.
+        if (kept === false && forgotten && spent.slotAt !== undefined) {
+          await abandonSlot(tenantId, target, spent.slotAt, spent.notBefore !== undefined ? spent.requestId : null);
+        }
       }
       throw new ChangeRefused('unavailable', 'the clear could not be kept; nothing was ended or asked for it');
     }

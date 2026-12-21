@@ -651,6 +651,75 @@ describe('a retried call', () => {
     expect(index.sent('rebuild')).toHaveLength(1);
     expect(memoryTables.rows('IndexRequests')).toHaveLength(1);
   });
+  // A failed write is reconciled before anything is given back: one stored with its answer lost
+  // still names a clear, and that clear keeps its slot.
+  it('noted its slot by a write whose answer was lost: the slot stays counted, and the retry keeps the clear under it', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    const t0 = Date.parse('2026-12-01T08:00:00Z');
+    jest.setSystemTime(t0);
+    const s = await issue(ALL);
+    const payload = { requestId: 'reorg-0082', action: 'rebuild', targets: [MAILBOX] };
+    const changeId = changeIdFor(s.id, 'reorg-0082');
+    const row = () => memoryTables.rows('IndexChangeRequests').find((r) => r.rowKey === changeId)!;
+
+    // The note naming the clear and its slot is stored, and its answer lost.
+    memoryTables.afterWrite = (table, op, entity) => {
+      if (table === 'IndexChangeRequests' && op !== 'create' && entity.rowKey === changeId && row().state === 'open' && row().results !== '[]') {
+        memoryTables.afterWrite = null;
+        throw Object.assign(new Error('timeout'), { statusCode: 500 });
+      }
+    };
+    const first = await post(s, payload);
+    memoryTables.afterWrite = null;
+    expect([first.status, first.body.error]).toEqual([503, 'unavailable']);
+    const noted = JSON.parse(String(row().results)) as Array<{ requestId: string }>;
+    expect(noted).toHaveLength(1);
+    expect(index.sent('rebuild')).toHaveLength(0);
+    expect(JSON.parse(String(memoryTables.rows('IndexRebuildCap')[0].slots))).toEqual([t0]);
+
+    // The retry carries on from the note: it keeps that clear, counted under that slot.
+    jest.setSystemTime(t0 + 60_000);
+    const again = await post(s, payload);
+    expect([again.status, again.body.state]).toEqual([200, 'under_way']);
+    expect(index.sent('rebuild')).toHaveLength(1);
+    expect(memoryTables.rows('IndexRequests').map((r) => r.rowKey)).toEqual([noted[0].requestId]);
+    expect(JSON.parse(String(memoryTables.rows('IndexRebuildCap')[0].slots))).toEqual([t0]);
+  });
+
+  it('kept its clear by a write whose answer was lost: the clear stays noted and counted, and the retry answers it', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    const t0 = Date.parse('2026-12-01T08:00:00Z');
+    jest.setSystemTime(t0);
+    const s = await issue(ALL);
+    const payload = { requestId: 'reorg-0083', action: 'rebuild', targets: [MAILBOX] };
+    const changeId = changeIdFor(s.id, 'reorg-0083');
+    const row = () => memoryTables.rows('IndexChangeRequests').find((r) => r.rowKey === changeId)!;
+
+    // The clear's request is stored, and its answer lost.
+    memoryTables.afterWrite = (table, op) => {
+      if (table === 'IndexRequests' && op === 'create') {
+        memoryTables.afterWrite = null;
+        throw Object.assign(new Error('timeout'), { statusCode: 500 });
+      }
+    };
+    const first = await post(s, payload);
+    memoryTables.afterWrite = null;
+    expect([first.status, first.body.error]).toEqual([503, 'unavailable']);
+    const kept = memoryTables.rows('IndexRequests');
+    expect(kept).toHaveLength(1);
+    // Still named by the call, and its slot still counted.
+    expect((JSON.parse(String(row().results)) as Array<{ requestId: string }>).map((r) => r.requestId)).toEqual([kept[0].rowKey]);
+    expect(JSON.parse(String(memoryTables.rows('IndexRebuildCap')[0].slots))).toEqual([t0]);
+
+    // The retry finds that clear rather than keeping a second, waiting to be sent, and it goes once, counted once.
+    jest.setSystemTime(t0 + 2 * 60_000);
+    const again = await post(s, payload);
+    expect([again.status, again.body.state]).toEqual([503, 'not_cleared_yet']);
+    expect(memoryTables.rows('IndexRequests')).toHaveLength(1);
+    await retryWaiting(TENANT);
+    expect(index.sent('rebuild')).toHaveLength(1);
+    expect(JSON.parse(String(memoryTables.rows('IndexRebuildCap')[0].slots))).toEqual([t0]);
+  });
 });
 
 describe('the rebuild cap', () => {
