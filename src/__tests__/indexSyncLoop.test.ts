@@ -18,7 +18,9 @@
  *    answered by replacing the index's newest, a pinned walk carrying the
  *    pinned version, and no writes when the list can't be read;
  *  - a page with an item that has no verdict yet is never sent, so its
- *    cursor doesn't move.
+ *    cursor doesn't move;
+ *  - a list to check longer than 20 is checked and answered in groups of at
+ *    most 20, across sources, every item answered once.
  */
 import { randomBytes } from 'crypto';
 import type { ChangePage } from '../services/changeFeed/changeFeed.js';
@@ -526,6 +528,58 @@ describe('the tag list', () => {
     await processWork(await dueWork(r), r.deps, newTagState());
     expect(r.index.callsFor(o, 'write')).toEqual([]);
     expect(r.index.callsFor(o, 'check_results')).toHaveLength(1);
+  });
+});
+
+describe('the check pass', () => {
+  it('checks and answers a list longer than one check result in groups of at most 20, across sources', async () => {
+    const r = rig();
+    const o = owner(1);
+    // 45 items over three sources, interleaved: two folders on the list and one that isn't.
+    const check = Array.from({ length: 45 }, (_, i) => ({ folderId: ['inbox', 'archive', 'gone'][i % 3], itemId: `c${i}` }));
+    const box = add(r, o, { inbox: [], archive: [] }, { check });
+    const realCheck = sessionFor(box).batchCheck;
+    const checkSizes: number[] = [];
+    r.deps.openGrant = async () => ({ ...sessionFor(box), async batchCheck(folder, ids) {
+      checkSizes.push(ids.length);
+      const out = await realCheck(folder, ids);
+      // One item the check can't answer yet.
+      return out.filter((x) => x.itemId !== 'c4');
+    } });
+
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    const sent = r.index.callsFor(o, 'check_results').map((c) => c.body.items as Array<{ source: { folderId: string }; itemId: string; outcome: string }>);
+    expect(sent.map((items) => items.length)).toEqual([20, 20, 5]);
+    // Every item answered once, in the order the index gave them.
+    expect(sent.flat().map((i) => i.itemId)).toEqual(check.map((c) => c.itemId));
+    for (const items of sent) expect(new Set(items.map((i) => i.source.folderId)).size).toBe(Math.min(items.length, 3));
+    const outcome = new Map(sent.flat().map((i) => [i.itemId, i.outcome]));
+    for (const c of check) {
+      const want = c.folderId === 'gone' ? 'removed' : c.itemId === 'c4' ? 'try_again' : 'allowed';
+      expect([c.itemId, outcome.get(c.itemId)]).toEqual([c.itemId, want]);
+    }
+    // The folder that isn't on the list is never read; the others are checked per group, never more than 20 at once.
+    expect(box.reads.filter((x) => x === 'check:gone')).toEqual([]);
+    expect(box.reads.filter((x) => x.startsWith('check:'))).toHaveLength(6);
+    expect(Math.max(...checkSizes)).toBeLessThanOrEqual(20);
+    expect(result).toEqual({ outcome: 'done', written: 0, checked: 44 });
+  });
+
+  it('a hold that runs out part way leaves the groups already answered, and sends nothing more', async () => {
+    const r = rig();
+    const o = owner(1);
+    const check = Array.from({ length: 50 }, (_, i) => ({ folderId: i % 2 ? 'inbox' : 'archive', itemId: `c${i}` }));
+    const box = add(r, o, { inbox: [], archive: [] }, { check });
+    r.index.intercept = (call) => {
+      // The first group's answers land, then the clock passes the loop's own deadline.
+      if (call === 'check_results') r.clock.now += 560_000;
+      return undefined;
+    };
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(result).toEqual({ outcome: 'halted', why: 'hold' });
+    expect(r.index.callsFor(o, 'check_results').map((c) => (c.body.items as unknown[]).length)).toEqual([20]);
+    expect(box.reads.filter((x) => x.startsWith('check:'))).toHaveLength(2);
+    expect(r.index.callsFor(o, 'write')).toEqual([]);
   });
 });
 

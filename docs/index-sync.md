@@ -47,8 +47,12 @@ its newest for the partition, or whose hold has ended. In order, the loop:
    mailbox with more than 50,000 folders sends only the marker that says so.
 4. **Runs the check pass.** For each item the index asked about, the batch
    check answers allowed, removed or try again, as the grant's owner. An item
-   in a folder no longer on the list is removed. The answers go back in one
-   call.
+   in a folder no longer on the list is removed. The list is worked in groups
+   of at most 20, in the order the index gave it, and each group's answers go
+   back in one call before the next group is read, so a hold that runs out
+   part way still leaves the earlier groups confirmed. A due answer may name
+   up to 1,000 items to check; one naming more doesn't fit and counts as the
+   index being unavailable.
 5. **Follows each folder** from the cursor the index holds for it, folders the
    index already follows first. A folder with no cursor, or whose cursor is
    dead, is walked from the start, which counts against the cap below. Each
