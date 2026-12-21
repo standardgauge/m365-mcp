@@ -53,6 +53,8 @@ interface FakePartition {
   whole: string[] | null;
   parts: string[];
   stored: Map<string, string>;
+  /** For each folder, the version the walk from the start that stored its cursor was pinned to. */
+  walkPinned: Map<string, number | null>;
 }
 
 type Call = { call: string; body: Record<string, unknown> };
@@ -67,7 +69,7 @@ class FakeIndex {
   constructor(readonly clock: { now: number }) {}
 
   add(o: string, opts: Partial<FakePartition> = {}): FakePartition {
-    const p: FakePartition = { owner: o, epoch: 1, optIn: 5, stopped: false, lease: null, heldUntil: 0, cursors: new Map(), check: [], pinned: null, whole: null, parts: [], stored: new Map(), ...opts };
+    const p: FakePartition = { owner: o, epoch: 1, optIn: 5, stopped: false, lease: null, heldUntil: 0, cursors: new Map(), check: [], pinned: null, whole: null, parts: [], stored: new Map(), walkPinned: new Map(), ...opts };
     this.partitions.set(o, p);
     return p;
   }
@@ -108,7 +110,10 @@ class FakeIndex {
             partition: { kind: 'mailbox', owner: p.owner },
             epoch: p.epoch,
             optInRecord: p.optIn,
-            cursors: [...p.cursors].map(([folderId, cursor]) => ({ source: { kind: 'mail_folder', folderId }, cursor })),
+            // Pinned work lists only the cursors stored during a walk pinned to the same version.
+            cursors: [...p.cursors]
+              .filter(([folderId]) => !p.pinned || p.walkPinned.get(folderId) === p.pinned.number)
+              .map(([folderId, cursor]) => ({ source: { kind: 'mail_folder', folderId }, cursor })),
             check: p.check.map((c) => ({ source: { kind: 'mail_folder', folderId: c.folderId }, itemId: c.itemId })),
             pinned: p.pinned,
             presenceCheck: false,
@@ -144,6 +149,8 @@ class FakeIndex {
         return this.refuse('tag_list_stale', { newest: this.newest });
       }
       p.cursors.set(folderId, body.cursor as string);
+      // A walk from the start takes the work's pinned version; a page followed from a cursor keeps its walk's.
+      if (body.fromCursor === null) p.walkPinned.set(folderId, p.pinned?.number ?? null);
       for (const item of body.items as Array<{ itemId: string; change: string }>) p.stored.set(item.itemId, item.change);
       return this.answer({ written: (body.items as unknown[]).length, removed: 0, ...(tagList ? { tagList } : {}) });
     }
@@ -580,6 +587,118 @@ describe('the check pass', () => {
     expect(r.index.callsFor(o, 'check_results').map((c) => (c.body.items as unknown[]).length)).toEqual([20]);
     expect(box.reads.filter((x) => x.startsWith('check:'))).toHaveLength(2);
     expect(r.index.callsFor(o, 'write')).toEqual([]);
+  });
+});
+
+describe('a pinned pass', () => {
+  const entries = [{ number: 1, name: 'Project Larch', otherNames: [], type: 'deal', description: '' }];
+  const pinned = { number: 4, digest: 'pinned-version-digest' };
+  /** Each change feed page takes three minutes, so a hold has room for three. */
+  const PAGE_MS = 180_000;
+
+  /** A mailbox whose folders take `pages` change feed pages each, two messages a page. */
+  function paged(r: Rig, o: string, pages: Record<string, number>): Mailbox {
+    const box = add(r, o, Object.fromEntries(Object.keys(pages).map((f) => [f, []])), {
+      pinned,
+      // Cursors stored before the pass: an ordinary walk's, so the pinned work doesn't list them.
+      cursors: new Map(Object.keys(pages).map((f) => [f, `h-${f}-old`])),
+    });
+    const base = sessionFor(box);
+    const session: MailboxSession = {
+      ...base,
+      async readChanges(folder, cursor) {
+        box.reads.push(`changes:${folder.folderId}:${cursor ?? 'start'}`);
+        r.clock.now += PAGE_MS;
+        const at = cursor ? Number(cursor.split('-').pop()) : 0;
+        const n = at + 1;
+        const last = pages[folder.folderId] ?? 1;
+        if (at >= last) return { changes: [], cursor: `h-${folder.folderId}-${at}`, complete: true, policyRevision: 3 };
+        return {
+          changes: [`${folder.folderId}-${n}a`, `${folder.folderId}-${n}b`].map((id) => ({ id, change: 'upsert' as const })),
+          cursor: `h-${folder.folderId}-${n}`,
+          complete: n >= last,
+          policyRevision: 3,
+        };
+      },
+    };
+    const realOpen = r.deps.openGrant;
+    r.deps.openGrant = async (owner, n) => (owner === o ? (await realOpen(owner, n), session) : realOpen(owner, n));
+    return box;
+  }
+
+  /** Hand out and work leases until every folder's pinned walk has ended, or `max` leases. */
+  async function runPass(r: Rig, o: string, folders: string[], max = 10): Promise<{ leases: number; results: WorkResult[] }> {
+    const p = r.index.partitions.get(o)!;
+    const ended = () => folders.every((f) => {
+      const last = r.index.callsFor(o, 'write').filter((w) => (w.body.source as { folderId: string }).folderId === f).at(-1);
+      return last !== undefined && last.body.more === false && p.walkPinned.get(f) === pinned.number;
+    });
+    const results: WorkResult[] = [];
+    while (!ended() && results.length < max) {
+      const work = await dueWork(r);
+      results.push(await processWork(work, r.deps, newTagState()));
+      r.clock.now = Date.parse(work.heldUntil) + 1;
+    }
+    return { leases: results.length, results };
+  }
+
+  it('one longer than a hold carries on across leases from the cursors stored during it', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = paged(r, o, { inbox: 5, archive: 2 });
+    r.index.newest = { number: 6, digest: 'newer-version-digest-x' };
+    r.tags.value = describeRead(entries, KEY);
+
+    const { leases, results } = await runPass(r, o, ['inbox', 'archive']);
+
+    // The pass doesn't fit one hold: it takes several leases, and it finishes.
+    expect(leases).toBeGreaterThan(2);
+    expect(results.slice(0, -1).every((x) => x.outcome === 'halted' && x.why === 'hold')).toBe(true);
+    expect(results.at(-1)).toMatchObject({ outcome: 'done' });
+    // Each folder was walked from the start once, so the cap was asked once each, never again.
+    expect(r.walks.map((w) => w.source).sort()).toEqual(['mail_folder:archive', 'mail_folder:inbox']);
+    expect(box.reads.filter((x) => x.endsWith(':start')).sort()).toEqual(['changes:archive:start', 'changes:inbox:start']);
+    // The cursors stored before the pass were never followed.
+    expect(box.reads.some((x) => x.endsWith('-old'))).toBe(false);
+    // Every write, in every lease, carries exactly the pinned version.
+    const writes = r.index.callsFor(o, 'write').map((w) => w.body);
+    expect(writes.every((w) => (w.tags as { version: TagVersion }).version.number === pinned.number && (w.tags as { version: TagVersion }).version.digest === pinned.digest)).toBe(true);
+    expect(writes.some((w) => w.listUpdate !== undefined)).toBe(false);
+    // A later lease starts each folder where the last accepted page left it.
+    const leaseOrder = [...new Set(writes.map((w) => w.lease as string))];
+    expect(leaseOrder).toHaveLength(leases);
+    for (const folderId of ['inbox', 'archive']) {
+      let stored: string | null = null;
+      for (const lease of leaseOrder) {
+        const mine = writes.filter((w) => w.lease === lease && (w.source as { folderId: string }).folderId === folderId);
+        if (mine.length === 0) continue;
+        expect(mine[0].fromCursor).toBe(stored);
+        stored = mine.at(-1)!.cursor as string;
+      }
+    }
+    // Every page of both folders reached the index.
+    expect([...r.index.partitions.get(o)!.stored.keys()].filter((k) => /^inbox-[1-5][ab]$/.test(k))).toHaveLength(10);
+    expect([...r.index.partitions.get(o)!.stored.keys()].filter((k) => /^archive-[12][ab]$/.test(k))).toHaveLength(4);
+  });
+
+  it('a work the index hands out with no cursors asks the cap again, and a folder made to wait isn\'t read', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = paged(r, o, { inbox: 5 });
+    const first = await dueWork(r);
+    await processWork(first, r.deps, newTagState());
+    expect(r.walks).toHaveLength(1);
+
+    // An index that doesn't hand back the pass's cursors would restart the walk on every lease.
+    r.index.partitions.get(o)!.walkPinned.clear();
+    r.clock.now = Date.parse(first.heldUntil) + 1;
+    r.walkVerdict.value = 'wait';
+    box.reads.length = 0;
+    const writesBefore = r.index.callsFor(o, 'write').length;
+    await processWork(await dueWork(r), r.deps, newTagState());
+    expect(r.walks).toHaveLength(2);
+    expect(box.reads.filter((x) => x.startsWith('changes:'))).toEqual([]);
+    expect(r.index.callsFor(o, 'write')).toHaveLength(writesBefore);
   });
 });
 

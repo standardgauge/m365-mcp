@@ -381,6 +381,11 @@ export class WriterClient {
     return this.call('check_results', { ...fields, confirmedAt, items }, (r) => (isInt(r.confirmed) && isInt(r.removed) ? { confirmed: r.confirmed, removed: r.removed } : null));
   }
 
+  /**
+   * The pinned version's list is gone and can't be read back. No caller in this build: a mailbox
+   * write carries no entries, so the pinned version's entries are always at hand (work.ts,
+   * prepareTags). Kept for site work, whose writes carry the entries read from the list.
+   */
   pinnedListLost(fields: WorkFields, pinned: TagVersion): Promise<Outcome<Record<string, never>>> {
     return this.call('pinned_list_lost', { ...fields, pinned }, () => ({}));
   }
