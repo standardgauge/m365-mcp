@@ -117,7 +117,14 @@ step reads it first: before each ask, and before every read and every call in
 a work. Setting it stops the loop at its next step, not at its next restart.
 While it says stopped, workers read nothing and call nothing and look again
 every ten seconds. No row means running; a row that can't be read, or says
-anything but `running`, means stopped.
+anything but `running`, or a missing table, means stopped.
+
+The switch is the only thing in its table, and the sync copy can only read
+it: its storage identity holds Storage Table Data Reader on `IndexSyncControl`,
+not Contributor, and in sync mode the code refuses a write to a table it only
+reads before the request is built. So the workload the switch stops can't
+delete or overwrite it, even if it misbehaves. The counts it does write are in
+a separate table (below).
 
 ```bash
 # Stop the loop now
@@ -144,11 +151,12 @@ everything again and again. So each folder may be walked from the start at
 most once an hour and three times in 24 hours, the way a rebuild is capped. A
 fourth inside 24 hours holds the folder and logs
 `ALERT index full resync held`. The folder stays held until an operator
-releases it by deleting its row:
+releases it by deleting its row in table `IndexSyncResyncCap`, which holds the
+counts and nothing else:
 
 ```bash
-az storage entity query --auth-mode login --account-name <storage> --table-name IndexSyncControl --filter "held eq true"
-az storage entity delete --auth-mode login --account-name <storage> --table-name IndexSyncControl \
+az storage entity query --auth-mode login --account-name <storage> --table-name IndexSyncResyncCap --filter "held eq true"
+az storage entity delete --auth-mode login --account-name <storage> --table-name IndexSyncResyncCap \
   --partition-key <PartitionKey> --row-key <RowKey>
 ```
 
@@ -226,10 +234,11 @@ person's entries is decided.
 
 The templates don't set these yet, as they don't yet set the grant
 registration's settings ([sync-only copy](sync-copy.md#deploying-it)). The
-templates do create `IndexSyncControl` and give the sync copy's storage
-identity Contributor on it alone; an existing install gets it by applying its
-template again with `syncCopy=true`. Without the table the switch reads as
-stopped, so the loop does nothing.
+templates do create `IndexSyncControl` and `IndexSyncResyncCap`, and give the
+sync copy's storage identity Reader on the first and Contributor on the
+second, each on that table alone; an existing install gets them by applying
+its template again with `syncCopy=true`. Without the switch table the switch
+reads as stopped, so the loop does nothing.
 
 ## What it doesn't do
 

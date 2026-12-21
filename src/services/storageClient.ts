@@ -1,7 +1,7 @@
 import { TableClient, TableServiceClient } from '@azure/data-tables';
 import type { TokenCredential } from '@azure/core-auth';
 import { CachedTokenCredential, ContainerAppManagedIdentityCredential } from './managedIdentity.js';
-import { isSyncMode, isSyncTable, SyncTableRefused } from './syncTables.js';
+import { isSyncMode, isSyncReadOnlyTable, isSyncTable, SyncTableReadOnly, SyncTableRefused } from './syncTables.js';
 
 /**
  * One place that decides how the server reaches Table Storage.
@@ -23,7 +23,9 @@ import { isSyncMode, isSyncTable, SyncTableRefused } from './syncTables.js';
  * tables only, so a table not on the sync list (syncTables.ts) is refused
  * before a client is built, the service client is refused outright, and
  * createTable sends nothing: the template creates the sync tables, and a
- * table-scoped role would answer 403 to it.
+ * table-scoped role would answer 403 to it. A table the identity only reads
+ * gets a client whose writes are refused before they are sent, so the code
+ * holds the same line as the role (the sync loop's off switch is one).
  */
 
 export const AZURITE_CONNECTION_STRING = 'UseDevelopmentStorage=true';
@@ -68,6 +70,16 @@ export function getTableClient(tableName: string): TableClient {
     // The callers treat a resolved createTable as "the table is there", which
     // in sync mode the template guarantees.
     client.createTable = () => Promise.resolve();
+    if (isSyncReadOnlyTable(tableName)) {
+      const refuse = (): Promise<never> => Promise.reject(new SyncTableReadOnly(tableName));
+      client.createEntity = refuse;
+      client.upsertEntity = refuse;
+      client.updateEntity = refuse;
+      client.deleteEntity = refuse;
+      client.submitTransaction = refuse;
+      client.deleteTable = refuse;
+      client.setAccessPolicy = refuse;
+    }
   }
   return client;
 }

@@ -148,6 +148,8 @@ const READ_TABLES = [
   'UserDenyList',
   'UserMailConfig',
   'UserServiceOverrides',
+  // The sync loop's firm-wide switch: the workload it stops can't rewrite it.
+  'IndexSyncControl',
 ];
 const READ_WRITE_TABLES = [
   'IndexGrants',
@@ -158,7 +160,7 @@ const READ_WRITE_TABLES = [
   'IndexGrantLeases',
   'IndexGrantUsage',
   'auditLog',
-  'IndexSyncControl',
+  'IndexSyncResyncCap',
 ];
 /** Tables that hold people's sessions and sign-in state. Named so a role on one gets its own message. */
 const SESSION_TABLES = ['mcpSessions', 'mcpMsalCache', 'mcpInstallNonces'];
