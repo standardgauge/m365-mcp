@@ -63,7 +63,7 @@ param companionDatabaseSubnetPrefix string = '10.40.2.0/24'
 @description('The companion service\'s private endpoint subnet, inside vnetAddressPrefix. Used only when companionSubnets is true.')
 param companionPrivateEndpointSubnetPrefix string = '10.40.3.0/24'
 
-@description('Also deploy the sync-only copy: the same image as a second Container App with MCP_RUN_MODE=sync, no address, only the index grant key, and managed identities of its own, which this app never gets (docs/sync-copy.md). Off by default; with it off nothing here changes.')
+@description('Also deploy the sync-only copy: the same image as a second Container App with MCP_RUN_MODE=sync, no address, only the index grant settings, and managed identities of its own, which this app never gets (docs/sync-copy.md). Off by default; with it off nothing here changes.')
 param syncCopy bool = false
 
 // ── Secrets (passed in at deploy time — never hard-code) ──────────────────────
@@ -93,6 +93,19 @@ param mcpDataEncryptionKey string
 @description('64-hex-char key for index grants and the change feed\'s cursors (MCP_INDEX_GRANT_KEY). Needed only with syncCopy, which writes it to Key Vault for the sync copy alone. Must not be either key above.')
 param mcpIndexGrantKey string = ''
 
+// The separate grant registration a grant's refresh token is redeemed with,
+// and the mail window (docs/index-grants.md, Settings). Needed only with
+// syncCopy, which refuses the deployment without them.
+@description('Client id of the separate grant registration (MCP_INDEX_GRANT_CLIENT_ID). Needed only with syncCopy. Must not be azureClientId.')
+param mcpIndexGrantClientId string = ''
+@secure()
+@description('Client secret of the grant registration (MCP_INDEX_GRANT_CLIENT_SECRET). Needed only with syncCopy, which writes it to Key Vault for the sync copy alone.')
+param mcpIndexGrantClientSecret string = ''
+@description('How many days of mail a grant may read, 1 to 3650 (MCP_INDEX_MAIL_WINDOW_DAYS). Needed only with syncCopy; there is no default.')
+param mcpIndexMailWindowDays int = 0
+@description('Sync operations one grant may run in a UTC day (MCP_INDEX_GRANT_DAILY_OPERATIONS). 0 leaves the code\'s default of 10,000.')
+param mcpIndexGrantDailyOperations int = 0
+
 // ── Derived names ──────────────────────────────────────────────────────────────
 var acrName = replace('${appName}acr', '-', '')          // ACR names: alphanumeric only
 
@@ -119,6 +132,18 @@ var companionNsgName = '${appName}-companion-nsg'
 // converges the same definition onto apps that were never deployed from Bicep;
 // src/__tests__/containerPortInvariant.test.ts holds its port to the image's.
 var probes = loadJsonContent('probes.json')
+
+// Server-side default deny entries (src/services/denyList.ts), enforced on top
+// of the admin-managed tables: unreachable before an admin seeds them, and
+// clearing a table can't un-deny them. This template sets
+// none, so a fresh install denies nothing until an admin configures it.
+// The answering app and the sync copy both take this one value. The change
+// feed reads through grants in the sync copy and applies the sync copy's own
+// defaults, so a default the answering app enforced and the sync copy lacked
+// would be readable through a grant, and the two copies' policy revision
+// digests would differ (docs/sync-copy.md). syncCopyDefaultsInvariant.test.ts
+// holds the two equal in the snapshots.
+var defaultDenyEnv = []
 
 // Storage Table Data Contributor: read and write entities and create tables.
 // The runtime identity's only role on the storage account.
@@ -476,7 +501,7 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
             memory: '1Gi'
           }
           probes: probes
-          env: [
+          env: concat([
             { name: 'AZURE_CLIENT_ID',                 secretRef: 'azure-client-id' }
             { name: 'AZURE_CLIENT_SECRET',              secretRef: 'azure-client-secret' }
             { name: 'AZURE_TENANT_ID',                  secretRef: 'azure-tenant-id' }
@@ -502,7 +527,7 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
             { name: 'SETTINGS_BACKUP_RETENTION_DAYS',   value: string(settingsBackup.outputs.retentionDays) }
             { name: 'FUNCTIONS_EXTENSION_VERSION',      value: '~4' }
             { name: 'WEBSITE_NODE_DEFAULT_VERSION',     value: '~22' }
-          ]
+          ], defaultDenyEnv)
         }
       ]
       scale: {
@@ -544,10 +569,19 @@ module syncCopyApp 'sync-copy.bicep' = if (syncCopy) {
     storageAccountName: storageAccount.name
     tablesCreatedByCaller: []
     keyVaultName: keyVault.outputs.vaultName
+    defaultDenyEnv: defaultDenyEnv
     // The sync copy holds neither session store key, so it can't check this
     // itself; refuse the deployment instead. sameKey compares the keys as the
     // code decodes them, so `AA…` and `aa…` count as the same key.
     indexGrantKey: (sameKey(mcpIndexGrantKey, mcpSessionHmacKey) || sameKey(mcpIndexGrantKey, mcpDataEncryptionKey)) ? fail('mcpIndexGrantKey must not be either session store key') : mcpIndexGrantKey
+    tenantId: azureTenantId
+    // The code refuses the registration people sign in through as a grant
+    // registration (grantRegistration in src/services/indexGrants/config.ts);
+    // the sync copy doesn't hold azureClientId, so refuse it here.
+    grantClientId: toLower(trim(mcpIndexGrantClientId)) == toLower(trim(azureClientId)) ? fail('mcpIndexGrantClientId must be a separate registration, not azureClientId') : mcpIndexGrantClientId
+    grantClientSecret: mcpIndexGrantClientSecret
+    mailWindowDays: mcpIndexMailWindowDays
+    dailyOperations: mcpIndexGrantDailyOperations
   }
 }
 

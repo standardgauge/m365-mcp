@@ -63,6 +63,11 @@ An agent connected through this server can never:
    read after they opt out, sign out everywhere, leave, or reach the end of the
    lifetime they chose. Only the person, signed in, can renew it, and using it
    never extends it. See [index grants](index-grants.md).
+11. **Opt anyone into the search index, clear it, or pause it.** Where the index
+   is on, opting in, picking sites, clearing and the suspend and end-all
+   switches are in the console only, behind its browser session. No tool
+   offers them and an agent key can't reach them. See [search index
+   console](index-console.md).
 
 ## What gets recorded
 

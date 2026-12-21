@@ -380,11 +380,14 @@ jobs:
         run: |
           set -euo pipefail
           SYNC=m365-mcp-sync
-          # The settings infra/sync-copy.bicep gives the sync app: the grant key
-          # and no session store key. Its storage endpoint is left out; /health
-          # doesn't reach storage.
+          # The settings infra/sync-copy.bicep gives the sync app: the grant key,
+          # the grant registration and mail window, and no session store key.
+          # The registration values are placeholders. Its storage endpoint is
+          # left out; /health doesn't reach storage.
           docker run -d --name "$SYNC" -p 8081:8080 -e MCP_RUN_MODE=sync -e MCP_INDEX_GRANTS_ENABLED=true -e AzureWebJobsDisableHomepage=true \
-            -e MCP_INDEX_GRANT_KEY="$(openssl rand -hex 32)" "$IMAGE"
+            -e MCP_INDEX_GRANT_KEY="$(openssl rand -hex 32)" \
+            -e AZURE_TENANT_ID=00000000-0000-0000-0000-000000007e17 -e MCP_INDEX_GRANT_CLIENT_ID=00000000-0000-0000-0000-00000000960e \
+            -e MCP_INDEX_GRANT_CLIENT_SECRET=placeholder-not-a-secret -e MCP_INDEX_MAIL_WINDOW_DAYS=365 "$IMAGE"
           trap 'docker logs "$SYNC" 2>&1 | tail -n 50; docker rm -f "$SYNC" >/dev/null' EXIT
           for i in $(seq 1 60); do
             if body=$(curl -fsS --max-time 5 http://localhost:8081/health 2>/dev/null); then break; fi

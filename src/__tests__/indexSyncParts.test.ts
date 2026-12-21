@@ -35,6 +35,7 @@ import { claimFullWalk, readSwitch, resetControlForTests, RESYNC_CAP_TABLE, RESY
 import { getTableClient } from '../services/storageClient.js';
 import { SYNC_READ_TABLES, SYNC_READ_WRITE_TABLES, SyncTableReadOnly } from '../services/syncTables.js';
 import { isTryLater, parseWork, RETRY_AFTER_MAX_MS, retryAfterMs, WriterClient } from '../services/indexSync/writer.js';
+import { INDEX_PROTOCOL_VERSION, majorOf } from '../services/meaningBackend.js';
 
 const TENANT = 'tenant-a';
 const OWNER = '11111111-1111-1111-1111-111111111111';
@@ -593,8 +594,8 @@ describe('answers from the index', () => {
   it('another major version, an unknown refusal or a shape that doesn\'t fit is the index being unavailable', async () => {
     const answers: unknown[] = [
       { contract: '3.0.0', ok: true, work: null },
-      { contract: '4.0.0', ok: false, refusal: { code: 'something_new', kind: 'refused' } },
-      { contract: '4.0.0', ok: true, work: { ...base, epoch: 'two' } },
+      { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'something_new', kind: 'refused' } },
+      { contract: INDEX_PROTOCOL_VERSION, ok: true, work: { ...base, epoch: 'two' } },
       'not json at all',
     ];
     for (const answer of answers) {
@@ -609,7 +610,7 @@ describe('answers from the index', () => {
   });
 
   it('a wait the index names is read, and bounded', async () => {
-    const refusal = (extra: Record<string, unknown>) => new WriterClient(async () => ({ contract: '4.0.0', ok: false, refusal: { code: 'throttled', kind: 'try_again', ...extra } })).due(1, []);
+    const refusal = (extra: Record<string, unknown>) => new WriterClient(async () => ({ contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'throttled', kind: 'try_again', ...extra } })).due(1, []);
     expect(retryAfterMs(await refusal({ retryAfterSeconds: 30 }))).toBe(30_000);
     expect(retryAfterMs(await refusal({ retryAfterSeconds: 0 }))).toBe(0);
     // A day is a legal answer; the loop waits at most the bound.
@@ -624,7 +625,7 @@ describe('answers from the index', () => {
   });
 
   it('busy, unavailable and no answer mean try later; a refusal that ends the work doesn\'t', async () => {
-    const answer = (code: string) => new WriterClient(async () => ({ contract: '4.0.0', ok: false, refusal: { code, kind: code === 'lease_lost' ? 'refused' : 'try_again' } })).due(1, []);
+    const answer = (code: string) => new WriterClient(async () => ({ contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code, kind: code === 'lease_lost' ? 'refused' : 'try_again' } })).due(1, []);
     expect(isTryLater(await answer('throttled'))).toBe(true);
     expect(isTryLater(await answer('unavailable'))).toBe(true);
     expect(isTryLater(await answer('lease_lost'))).toBe(false);
@@ -633,7 +634,7 @@ describe('answers from the index', () => {
   });
 
   it('a stale refusal carries the index\'s newest version', async () => {
-    const client = new WriterClient(async () => ({ contract: '4.1.0', ok: false, refusal: { code: 'tag_list_stale', kind: 'refused', newest: { number: 3, digest: 'abcdefghijklmnop' } } }));
+    const client = new WriterClient(async () => ({ contract: `${majorOf(INDEX_PROTOCOL_VERSION)}.1.0`, ok: false, refusal: { code: 'tag_list_stale', kind: 'refused', newest: { number: 3, digest: 'abcdefghijklmnop' } } }));
     const fields = { partition: { kind: 'mailbox' as const, owner: OWNER }, epoch: 1, optInRecord: 1, lease: 'l', policyRevision: 0 };
     expect(await client.write(fields, { source: { kind: 'mail_folder', folderId: 'f' }, fromCursor: null, cursor: 'c', more: false, tags: null, items: [] }))
       .toEqual({ ok: false, refusal: { code: 'tag_list_stale', kind: 'refused', newest: { number: 3, digest: 'abcdefghijklmnop' } } });

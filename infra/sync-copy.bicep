@@ -23,11 +23,20 @@
 //     Its roles are on single tables, never the account: read on the tables
 //     the copy only reads, read and write on the ones it writes, and none on
 //     the session, MSAL cache or install nonce tables (sync-tables.json). On
-//     the vault it reads one secret, the grant key, and not the vault.
+//     the vault it reads two secrets, the grant key and the grant
+//     registration's client secret, and not the vault.
 //   - No ingress, so no address, public or internal. The probes reach the
 //     container port directly.
-//   - One secret, the index grant key, as a Key Vault reference. No client
-//     secret and neither session store key.
+//   - Two secrets, as Key Vault references: the index grant key, and the
+//     client secret of the separate grant registration, which redeems a
+//     grant's refresh token for a Mail.Read token. Not the answering app's
+//     client secret and neither session store key.
+//
+// What it shares with the answering app: the image, the registry identity,
+// and the default deny entries (src/services/denyList.ts), which
+// the caller passes both apps from one value. The change feed reads through
+// grants here, so this app's defaults are the ones that decide what a grant
+// may read.
 
 import { isHexKey } from 'key-checks.bicep'
 
@@ -64,6 +73,25 @@ param keyVaultName string
 @secure()
 @description('MCP_INDEX_GRANT_KEY: 64 hex characters, not either session store key. Encrypts the grant store and the change feed\'s cursors.')
 param indexGrantKey string
+
+@description('AZURE_TENANT_ID: the tenant grants are kept under and redeemed in.')
+param tenantId string
+
+@description('MCP_INDEX_GRANT_CLIENT_ID: the separate grant registration (docs/index-grants.md). The caller refuses the one people sign in through.')
+param grantClientId string
+
+@secure()
+@description('MCP_INDEX_GRANT_CLIENT_SECRET: the grant registration\'s client secret. Written to Key Vault; only the storage identity may read it.')
+param grantClientSecret string
+
+@description('MCP_INDEX_MAIL_WINDOW_DAYS: how many days of mail a grant may read, 1 to 3650. No default (docs/index-grants.md).')
+param mailWindowDays int
+
+@description('MCP_INDEX_GRANT_DAILY_OPERATIONS: sync operations one grant may run in a UTC day. 0 leaves it unset, so the code\'s default applies.')
+param dailyOperations int = 0
+
+@description('The default deny entries the answering app carries, as Container App env entries (name and value), from the settings src/services/denyList.ts reads its defaults from. Pass the same value the answering app gets; src/__tests__/syncCopyDefaultsInvariant.test.ts holds the two equal.')
+param defaultDenyEnv array
 
 // Same probes as the answering app: GET /health on the container port.
 var probes = loadJsonContent('probes.json')
@@ -163,6 +191,16 @@ resource grantKeySecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
   }
 }
 
+resource grantClientSecretSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+  // checkov:skip=CKV_AZURE_41: the expiry is the registration's, set in Entra; rotate it there and redeploy (docs/index-grants.md).
+  parent: vault
+  name: 'mcp-index-grant-client-secret'
+  properties: {
+    value: empty(trim(grantClientSecret)) ? fail('syncCopy needs mcpIndexGrantClientSecret: the grant registration\'s client secret') : grantClientSecret
+    contentType: 'text/plain'
+  }
+}
+
 resource grantKeyReaderRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   scope: grantKeySecret
   name: guid(grantKeySecret.id, syncStorageIdentity.id, keyVaultSecretsUserRoleId)
@@ -172,6 +210,25 @@ resource grantKeyReaderRole 'Microsoft.Authorization/roleAssignments@2022-04-01'
     principalType: 'ServicePrincipal'
   }
 }
+
+resource grantClientSecretReaderRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: grantClientSecretSecret
+  name: guid(grantClientSecretSecret.id, syncStorageIdentity.id, keyVaultSecretsUserRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
+    principalId: syncStorageIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// The grant settings that aren't secrets. openGrantForSync refuses every open
+// as `misconfigured` without them, and the image refuses to start without
+// them (src/startup/checkKeys.ts), so the deployment refuses them first.
+var grantClientIdValue = empty(trim(grantClientId)) ? fail('syncCopy needs mcpIndexGrantClientId: the grant registration\'s client id') : trim(grantClientId)
+var mailWindowValue = (mailWindowDays >= 1 && mailWindowDays <= 3650) ? string(mailWindowDays) : fail('syncCopy needs mcpIndexMailWindowDays: a whole number of days from 1 to 3650')
+var dailyOperationsEnv = dailyOperations > 0 ? [
+  { name: 'MCP_INDEX_GRANT_DAILY_OPERATIONS', value: string(dailyOperations) }
+] : []
 
 // ── The sync copy ──────────────────────────────────────────────────────────────
 resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
@@ -183,6 +240,7 @@ resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
     readRoles
     readWriteRoles
     grantKeyReaderRole
+    grantClientSecretReaderRole
   ]
   identity: {
     type: 'UserAssigned'
@@ -203,12 +261,18 @@ resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
           identity: acrPullIdentityId
         }
       ]
-      // The grant key and nothing else. A reference, read with the storage
-      // identity, so the value is not a Container App secret.
+      // The grant key and the grant registration's client secret, nothing
+      // else. References, read with the storage identity, so the values are
+      // not Container App secrets.
       secrets: [
         {
           name: 'mcp-index-grant-key'
           keyVaultUrl: grantKeySecret.properties.secretUriWithVersion
+          identity: syncStorageIdentity.id
+        }
+        {
+          name: 'mcp-index-grant-client-secret'
+          keyVaultUrl: grantClientSecretSecret.properties.secretUriWithVersion
           identity: syncStorageIdentity.id
         }
       ]
@@ -223,7 +287,7 @@ resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
             memory: '1Gi'
           }
           probes: probes
-          env: [
+          env: concat([
             { name: 'MCP_RUN_MODE',                value: 'sync' }
             // The image refuses to start in sync mode with index grants off
             // (threat review C10). This app exists only to fill the index from
@@ -238,13 +302,19 @@ resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
             // Not a secret: names an identity only this app can get tokens for.
             { name: 'SYNC_IDENTITY_CLIENT_ID',     value: syncIdentity.properties.clientId }
             { name: 'MCP_INDEX_GRANT_KEY',         secretRef: 'mcp-index-grant-key' }
+            // The grant registration a grant's refresh token is redeemed with
+            // (docs/index-grants.md), and how far back a grant may read.
+            { name: 'AZURE_TENANT_ID',             value: tenantId }
+            { name: 'MCP_INDEX_GRANT_CLIENT_ID',   value: grantClientIdValue }
+            { name: 'MCP_INDEX_GRANT_CLIENT_SECRET', secretRef: 'mcp-index-grant-client-secret' }
+            { name: 'MCP_INDEX_MAIL_WINDOW_DAYS',  value: mailWindowValue }
             // Table Storage over Entra auth, as the storage identity, which
             // holds roles on single tables only (src/services/storageClient.ts).
             { name: 'AZURE_STORAGE_TABLE_ENDPOINT', value: storageAccount.properties.primaryEndpoints.table }
             { name: 'AZURE_STORAGE_IDENTITY_CLIENT_ID', value: syncStorageIdentity.properties.clientId }
             { name: 'FUNCTIONS_EXTENSION_VERSION', value: '~4' }
             { name: 'WEBSITE_NODE_DEFAULT_VERSION', value: '~22' }
-          ]
+          ], dailyOperationsEnv, defaultDenyEnv)
         }
       ]
       // Exactly one replica, always running. With no ingress there is no

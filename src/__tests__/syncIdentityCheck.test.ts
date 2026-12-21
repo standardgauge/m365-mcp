@@ -415,28 +415,57 @@ resource nested '${type}@2022-09-01' = {
       expect(checkTemplates(files)).toEqual([expect.stringMatching(/has an ingress/)]);
     });
 
-    it('fails with a secret beside the grant key', () => {
+    it('fails with a secret beside the grant settings', () => {
       const files = withEdit(file, "      secrets: [\n", "      secrets: [\n        { name: 'azure-client-secret', value: 'x' }\n");
       expect(checkTemplates(files)).toEqual(
-        expect.arrayContaining([expect.stringMatching(/carries 2 secrets; it may carry only mcp-index-grant-key/), expect.stringMatching(/carries a secret value/)]),
+        expect.arrayContaining([
+          expect.stringMatching(/carries 3 secrets; it may carry only mcp-index-grant-key, mcp-index-grant-client-secret/),
+          expect.stringMatching(/carries a secret value/),
+          expect.stringMatching(/secret 'azure-client-secret' is not one of/),
+        ]),
       );
+    });
+
+    it('fails without the grant client secret', () => {
+      const files = withEdit(file, /\n\s*\{\n\s*name: 'mcp-index-grant-client-secret'[\s\S]*?\n\s*\}/, '');
+      expect(checkTemplates(files)).toEqual(expect.arrayContaining([expect.stringMatching(/carries 1 secrets; it may carry only mcp-index-grant-key, mcp-index-grant-client-secret/)]));
+    });
+
+    it('fails when the grant client secret is read with the Graph identity', () => {
+      const files = withEdit(file, /(name: 'mcp-index-grant-client-secret'\n[^\n]*\n\s*identity: )syncStorageIdentity\.id/, '$1syncIdentity.id');
+      expect(checkTemplates(files)).toEqual(expect.arrayContaining([expect.stringMatching(/secret 'mcp-index-grant-client-secret' is not read with syncStorageIdentity/)]));
+    });
+
+    it('fails when the grant client secret reference points at another secret', () => {
+      const files = withEdit(file, 'keyVaultUrl: grantClientSecretSecret.properties.secretUriWithVersion', 'keyVaultUrl: grantKeySecret.properties.secretUriWithVersion');
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/'mcp-index-grant-client-secret' does not reference grantClientSecretSecret\.properties\.secretUriWithVersion/)]);
+    });
+
+    it('fails when the grant client secret is bound to another setting', () => {
+      const files = withEdit(file, "{ name: 'MCP_INDEX_GRANT_CLIENT_SECRET', secretRef", "{ name: 'AZURE_CLIENT_SECRET', secretRef");
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/does not bind MCP_INDEX_GRANT_CLIENT_SECRET to 'mcp-index-grant-client-secret'/)]);
+    });
+
+    it('fails when the grant client secret is named for the answering app\'s secret', () => {
+      const files = withEdit(file, "  name: 'mcp-index-grant-client-secret'\n  properties", "  name: 'azure-client-secret'\n  properties");
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/'grantClientSecretSecret' must be named exactly 'mcp-index-grant-client-secret'/)]);
     });
 
     it('fails with a second secrets list', () => {
       const files = withEdit(file, "activeRevisionsMode: 'Single'", "activeRevisionsMode: 'Single'\n      secrets: [\n        { name: 'other', value: 'x' }\n      ]");
-      expect(checkTemplates(files)).toEqual(expect.arrayContaining([expect.stringMatching(/must declare one secrets list holding only mcp-index-grant-key/)]));
+      expect(checkTemplates(files)).toEqual(expect.arrayContaining([expect.stringMatching(/must declare one secrets list holding only mcp-index-grant-key, mcp-index-grant-client-secret/)]));
     });
 
     it('fails when the grant key is read with the Graph identity', () => {
       const files = withEdit(file, 'identity: syncStorageIdentity.id', 'identity: syncIdentity.id');
       expect(checkTemplates(files)).toEqual(
-        expect.arrayContaining([expect.stringMatching(/secret is not read with syncStorageIdentity/), expect.stringMatching(/the sync app uses identity 'syncIdentity\.id'/)]),
+        expect.arrayContaining([expect.stringMatching(/secret 'mcp-index-grant-key' is not read with syncStorageIdentity/), expect.stringMatching(/the sync app uses identity 'syncIdentity\.id'/)]),
       );
     });
 
     it('fails when the grant key reference points at another secret', () => {
       const files = withEdit(file, 'keyVaultUrl: grantKeySecret.properties.secretUriWithVersion', "keyVaultUrl: 'https://vault.example.com/secrets/mcp-session-hmac-key'");
-      expect(checkTemplates(files)).toEqual([expect.stringMatching(/does not reference grantKeySecret\.properties\.secretUriWithVersion/)]);
+      expect(checkTemplates(files)).toEqual([expect.stringMatching(/'mcp-index-grant-key' does not reference grantKeySecret\.properties\.secretUriWithVersion/)]);
     });
 
     it('fails when the grant key secret is renamed', () => {
@@ -609,7 +638,7 @@ resource nested '${type}@2022-09-01' = {
         const snaps = copy();
         const app = snaps[name].predictedResources.find((r) => isApp(r, 'm365-mcp-sync'))!;
         app.properties.configuration.Ingress = { external: false, targetPort: 80 };
-        app.properties.configuration.secrets = [{ name: 's', value: 'x' }];
+        app.properties.configuration.secrets[0] = { ...app.properties.configuration.secrets[0], name: 's', value: 'x' };
         const problems = checkSnapshots(snaps);
         expect(problems).toEqual(expect.arrayContaining([expect.stringMatching(/has an ingress/), expect.stringMatching(/the sync app's secret is 's'/), expect.stringMatching(/carries a secret value/)]));
       });
@@ -618,7 +647,33 @@ resource nested '${type}@2022-09-01' = {
         const snaps = copy();
         const app = snaps[name].predictedResources.find((r) => isApp(r, 'm365-mcp-sync'))!;
         app.properties.configuration.secrets.push({ name: 'mcp-session-hmac-key', value: 'x' });
-        expect(checkSnapshots(snaps)).toEqual(expect.arrayContaining([expect.stringMatching(/carries 2 secrets; it may carry only mcp-index-grant-key/)]));
+        expect(checkSnapshots(snaps)).toEqual(expect.arrayContaining([expect.stringMatching(/carries 3 secrets; it may carry only mcp-index-grant-key, mcp-index-grant-client-secret/)]));
+      });
+
+      it('reads the grant client secret with the Graph identity', () => {
+        const snaps = copy();
+        const app = snaps[name].predictedResources.find((r) => isApp(r, 'm365-mcp-sync'))!;
+        app.properties.configuration.secrets[1].identity = syncIdOf(snaps[name]);
+        expect(checkSnapshots(snaps)).toEqual(expect.arrayContaining([expect.stringMatching(/secret 'mcp-index-grant-client-secret' is read with '.*-sync', not the one identity/)]));
+      });
+
+      it('binds the grant client secret to another setting', () => {
+        const snaps = copy();
+        const app = snaps[name].predictedResources.find((r) => isApp(r, 'm365-mcp-sync'))!;
+        app.properties.template.containers[0].env.find((e: { name: string }) => e.name === 'MCP_INDEX_GRANT_CLIENT_SECRET').name = 'AZURE_CLIENT_SECRET';
+        expect(checkSnapshots(snaps)).toEqual([expect.stringMatching(/binds AZURE_CLIENT_SECRET to secret 'mcp-index-grant-client-secret'/)]);
+      });
+
+      it('does not deploy the grant client secret to the vault', () => {
+        const snaps = copy();
+        snaps[name].predictedResources = snaps[name].predictedResources.filter((r) => !(/vaults\/secrets$/i.test(r.type) && /mcp-index-grant-client-secret$/.test(r.id)));
+        expect(checkSnapshots(snaps)).toEqual(expect.arrayContaining([expect.stringMatching(/must deploy exactly one Key Vault secret 'mcp-index-grant-client-secret', found 0/)]));
+      });
+
+      it('drops the storage identity\'s role on the grant client secret', () => {
+        const snaps = copy();
+        snaps[name].predictedResources = snaps[name].predictedResources.filter((r) => !(/roleAssignments$/i.test(r.type) && /secrets\/mcp-index-grant-client-secret\/providers\//.test(r.id)));
+        expect(checkSnapshots(snaps)).toEqual([expect.stringMatching(/holds 0 roles on '.*\/secrets\/mcp-index-grant-client-secret', expected exactly one/)]);
       });
 
       it('binds another setting to a secret', () => {

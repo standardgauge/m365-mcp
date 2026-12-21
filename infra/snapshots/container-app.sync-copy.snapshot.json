@@ -1070,9 +1070,30 @@
       "type": "Microsoft.KeyVault/vaults/secrets"
     },
     {
+      "apiVersion": "2023-07-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je/secrets/mcp-index-grant-client-secret",
+      "name": "kv-zbmxb4rzbw3je/mcp-index-grant-client-secret",
+      "properties": {
+        "contentType": "text/plain",
+        "value": "[if(empty(trim(parameters('mcpIndexGrantClientSecret'))), fail('syncCopy needs mcpIndexGrantClientSecret: the grant registration''s client secret'), parameters('grantClientSecret'))]"
+      },
+      "type": "Microsoft.KeyVault/vaults/secrets"
+    },
+    {
       "apiVersion": "2022-04-01",
       "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je/secrets/mcp-index-grant-key/providers/Microsoft.Authorization/roleAssignments/17709ab3-907a-5e50-a43c-a2b3c9c615aa",
       "name": "17709ab3-907a-5e50-a43c-a2b3c9c615aa",
+      "properties": {
+        "principalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-sync-storage', '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal",
+        "roleDefinitionId": "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/4633458b-17de-408a-b874-0445c86b69e6"
+      },
+      "type": "Microsoft.Authorization/roleAssignments"
+    },
+    {
+      "apiVersion": "2022-04-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je/secrets/mcp-index-grant-client-secret/providers/Microsoft.Authorization/roleAssignments/170288c2-8bf3-533e-afa2-de4a7e90229d",
+      "name": "170288c2-8bf3-533e-afa2-de4a7e90229d",
       "properties": {
         "principalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-sync-storage', '2023-01-31').principalId]",
         "principalType": "ServicePrincipal",
@@ -1107,6 +1128,11 @@
               "identity": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-sync-storage",
               "keyVaultUrl": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je/secrets/mcp-index-grant-key', '2023-07-01').secretUriWithVersion]",
               "name": "mcp-index-grant-key"
+            },
+            {
+              "identity": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-sync-storage",
+              "keyVaultUrl": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.KeyVault/vaults/kv-zbmxb4rzbw3je/secrets/mcp-index-grant-client-secret', '2023-07-01').secretUriWithVersion]",
+              "name": "mcp-index-grant-client-secret"
             }
           ]
         },
@@ -1134,6 +1160,22 @@
                 {
                   "name": "MCP_INDEX_GRANT_KEY",
                   "secretRef": "mcp-index-grant-key"
+                },
+                {
+                  "name": "AZURE_TENANT_ID",
+                  "value": "[parameters('azureTenantId')]"
+                },
+                {
+                  "name": "MCP_INDEX_GRANT_CLIENT_ID",
+                  "value": "[if(empty(trim(unknown())), fail('syncCopy needs mcpIndexGrantClientId: the grant registration''s client id'), trim(parameters('grantClientId')))]"
+                },
+                {
+                  "name": "MCP_INDEX_GRANT_CLIENT_SECRET",
+                  "secretRef": "mcp-index-grant-client-secret"
+                },
+                {
+                  "name": "MCP_INDEX_MAIL_WINDOW_DAYS",
+                  "value": "365"
                 },
                 {
                   "name": "AZURE_STORAGE_TABLE_ENDPOINT",

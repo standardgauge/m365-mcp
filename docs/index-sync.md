@@ -109,7 +109,7 @@ How far a stop reaches depends on where it was made.
   stop cut short is refused whole rather than reported as failed items.
 - **A stop the index makes on its own can cost one folder-list read.**
   This server hears of it only as `target_stopped` on its next call to the
-  index. Contract 4.0.0 has no call that asks whether a target is still live
+  index. The contract has no call that asks whether a target is still live
   before a read, and the source list has to be read before it can be sent.
   So a stop that lands on the index between `due` and `sources` lets the
   folder list be read once. That read is folder ids and names, no message,
@@ -330,4 +330,4 @@ reads as stopped, so the loop does nothing.
 - **Confirming pending stops with the index.** Passing a stop on is the
   answering copy's call, not the sync copy's.
 
-The threat analysis is [threat model section 19](threat-model.md#19-the-index-sync-loop).
+The threat analysis is [threat model section 20](threat-model.md#20-the-index-sync-loop).

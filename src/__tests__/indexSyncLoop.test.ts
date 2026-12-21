@@ -41,6 +41,7 @@ import { SyncLoop, SWITCHED_OFF_WAIT_MS, UNAVAILABLE_WAIT_MS, type LoopHooks } f
 import { describeRead, newTagState, type SyncTagRead } from '../services/indexSync/tags.js';
 import { processWork, type MailboxSession, type SyncDeps, type WorkResult } from '../services/indexSync/work.js';
 import { RETRY_AFTER_MAX_MS, WriterClient, type PartitionRef, type TagVersion, type Work } from '../services/indexSync/writer.js';
+import { INDEX_PROTOCOL_VERSION } from '../services/meaningBackend.js';
 
 const T0 = Date.parse('2026-12-21T09:00:00Z');
 const owner = (n: number): string => `${String(n).padStart(8, '0')}-0000-0000-0000-000000000000`;
@@ -84,11 +85,11 @@ class FakeIndex {
   }
 
   private answer(result: Record<string, unknown>): unknown {
-    return { contract: '4.0.0', ok: true, ...result };
+    return { contract: INDEX_PROTOCOL_VERSION, ok: true, ...result };
   }
 
   private refuse(code: string, extra: Record<string, unknown> = {}): unknown {
-    return { contract: '4.0.0', ok: false, refusal: { code, kind: code === 'unavailable' ? 'try_again' : 'refused', ...extra } };
+    return { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code, kind: code === 'unavailable' ? 'try_again' : 'refused', ...extra } };
   }
 
   /** The checks every message after due passes, in the protocol's order. */
@@ -463,7 +464,7 @@ describe('a target stopped on this server is never read', () => {
 
 /**
  * A stop the index makes on its own reaches this server only as a
- * `target_stopped` refusal: contract 4.0.0 has no call that asks whether a
+ * `target_stopped` refusal: the contract has no call that asks whether a
  * target is still live before a read, and the source list has to be read
  * before it can be sent. So these tests hold the narrower guarantee
  * docs/index-sync.md states, not zero reads.
@@ -698,7 +699,7 @@ describe('a hold that ends before the source list\'s own deadline', () => {
     const r = rig();
     const o = owner(1);
     const box = add(r, o, { a: ['m1'] });
-    r.index.intercept = (call) => (call === 'sources' ? { contract: '4.0.0', ok: false, refusal: { code: 'unavailable', kind: 'try_again', retryAfterSeconds: 60 } } : undefined);
+    r.index.intercept = (call) => (call === 'sources' ? { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'unavailable', kind: 'try_again', retryAfterSeconds: 60 } } : undefined);
     const result = await processWork(await shortHold(r, o), r.deps, newTagState());
     expect(result).toEqual({ outcome: 'dropped', why: 'sources:unavailable', backOffMs: 60_000 });
     expect(r.sleeps).toEqual([]);
@@ -983,7 +984,7 @@ describe('two copies running together', () => {
 
 describe('the index\'s word on when to come back', () => {
   const busy = (code: string, retryAfterSeconds?: number): unknown => ({
-    contract: '4.0.0',
+    contract: INDEX_PROTOCOL_VERSION,
     ok: false,
     refusal: { code, kind: 'try_again', ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) },
   });
@@ -1037,7 +1038,7 @@ describe('the index\'s word on when to come back', () => {
     const r = rig();
     const o = owner(1);
     add(r, o);
-    r.index.intercept = (c) => (c === 'sources' ? { contract: '4.0.0', ok: false, refusal: { code: 'lease_lost', kind: 'refused', retryAfterSeconds: 45 } } : undefined);
+    r.index.intercept = (c) => (c === 'sources' ? { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'lease_lost', kind: 'refused', retryAfterSeconds: 45 } } : undefined);
     expect(await processWork(await dueWork(r), r.deps, newTagState())).toEqual({ outcome: 'dropped', why: 'sources:lease_lost', backOffMs: 45_000 });
   });
 
@@ -1174,7 +1175,7 @@ describe('the index\'s word on when to come back', () => {
     add(r, o, { a: ['m1'] });
     r.index.newest = { number: 7, digest: 'older-list-digest-aaaa' };
     r.tags.value = describeRead([{ number: 1, name: 'Project Larch', otherNames: [], type: 'deal', description: '' }], KEY);
-    r.index.intercept = (c) => (c === 'write' ? { contract: '4.0.0', ok: false, refusal: { code: 'tag_list_stale', kind: 'refused', newest: r.index.newest, retryAfterSeconds: 30 } } : undefined);
+    r.index.intercept = (c) => (c === 'write' ? { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'tag_list_stale', kind: 'refused', newest: r.index.newest, retryAfterSeconds: 30 } } : undefined);
     const state = newTagState();
     expect(await processWork(await dueWork(r), r.deps, state)).toEqual({ outcome: 'dropped', why: 'write:tag_list_stale', backOffMs: 30_000 });
     expect(r.index.callsFor(o, 'write')).toHaveLength(1);

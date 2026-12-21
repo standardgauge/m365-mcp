@@ -98,6 +98,8 @@ export function requireGrantsEnabled(env: NodeJS.ProcessEnv = process.env): void
  *  - `write-refused`: a write was attempted through the grant.
  *  - `service-refused`: something other than the owner's mail was asked for.
  *  - `folder-refused`: an excluded folder (Junk, Deleted Items, Drafts) was asked for.
+ *  - `suspended`: an administrator has suspended the sync copy; grants are kept.
+ *  - `held`: a clear covering the grant is waiting for the index; the grant is kept.
  *  - `try-again`: a passing failure (Entra or storage); try later.
  */
 export type GrantRefusal =
@@ -120,6 +122,8 @@ export type GrantRefusal =
   | 'write-refused'
   | 'service-refused'
   | 'folder-refused'
+  | 'suspended'
+  | 'held'
   | 'try-again';
 
 export class GrantRefused extends Error {

@@ -78,6 +78,15 @@ describe('no route or tool reaches the change feed', () => {
       jest.doMock('../services/authMiddleware.js', () => ({
         authenticateRequest: async () => ({ userId: 'u', session: { userId: 'u', tenantId: 't', email: 'u@fabrikam.com' } }),
       }));
+      // functions/index/indexConsole starts the console's retry loop when it
+      // loads. With grants off its first sweep reaches for storage and logs
+      // after this file has finished, and run in band (one worker, as on a
+      // two-core runner) that late log fails the whole run with every test
+      // passing. The loop is not what this file checks.
+      jest.doMock('../services/indexConsole/retryLoop.js', () => ({
+        ...jest.requireActual<object>('../services/indexConsole/retryLoop.js'),
+        startIndexConsole: () => undefined,
+      }));
       for (const f of walk(join(SRC, 'functions'))) await import(f);
     });
     if (!mcpHandler) throw new Error('mcpEndpoint was not registered');

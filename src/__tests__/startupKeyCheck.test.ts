@@ -141,8 +141,15 @@ describe('the image runs the key check before the host', () => {
 });
 
 describe('run mode at startup', () => {
+  // What infra/sync-copy.bicep gives the sync app besides the grant key.
+  const grantSettings: NodeJS.ProcessEnv = {
+    AZURE_TENANT_ID: '00000000-0000-0000-0000-000000007e17',
+    MCP_INDEX_GRANT_CLIENT_ID: '00000000-0000-0000-0000-00000000960e',
+    MCP_INDEX_GRANT_CLIENT_SECRET: 'placeholder-not-a-secret',
+    MCP_INDEX_MAIL_WINDOW_DAYS: '365',
+  };
   const syncEnv = (grantKey: string | undefined): NodeJS.ProcessEnv => {
-    const env: NodeJS.ProcessEnv = { MCP_RUN_MODE: 'sync', MCP_INDEX_GRANTS_ENABLED: 'true' };
+    const env: NodeJS.ProcessEnv = { MCP_RUN_MODE: 'sync', MCP_INDEX_GRANTS_ENABLED: 'true', ...grantSettings };
     if (grantKey !== undefined) env.MCP_INDEX_GRANT_KEY = grantKey;
     return env;
   };
@@ -150,7 +157,7 @@ describe('run mode at startup', () => {
   it('lets the sync copy start with the grant key and no session store key', () => {
     const { code, output } = check(syncEnv(goodKey()));
     expect(code).toBe(0);
-    expect(output).toMatch(/MCP_RUN_MODE is sync: grant key validated/);
+    expect(output).toMatch(/MCP_RUN_MODE is sync: grant key and grant settings validated/);
   });
 
   it('accepts the grant key in upper case with surrounding whitespace, as grantKey() does', () => {
@@ -179,6 +186,38 @@ describe('run mode at startup', () => {
     const { code, output } = check({ ...syncEnv(key.toUpperCase()), [DEK]: key });
     expect(code).toBe(1);
     expect(output).toMatch(/must not be the same key as MCP_DATA_ENCRYPTION_KEY/);
+  });
+
+  // openGrantForSync refuses every open as `misconfigured` without these, so a
+  // copy missing one must not become ready either.
+  it.each([
+    ['AZURE_TENANT_ID', undefined, /AZURE_TENANT_ID, MCP_INDEX_GRANT_CLIENT_ID and MCP_INDEX_GRANT_CLIENT_SECRET are required/],
+    ['MCP_INDEX_GRANT_CLIENT_ID', undefined, /AZURE_TENANT_ID, MCP_INDEX_GRANT_CLIENT_ID and MCP_INDEX_GRANT_CLIENT_SECRET are required/],
+    ['MCP_INDEX_GRANT_CLIENT_SECRET', '  ', /AZURE_TENANT_ID, MCP_INDEX_GRANT_CLIENT_ID and MCP_INDEX_GRANT_CLIENT_SECRET are required/],
+    ['MCP_INDEX_MAIL_WINDOW_DAYS', undefined, /MCP_INDEX_MAIL_WINDOW_DAYS must be a whole number of days from 1 to 3650/],
+    ['MCP_INDEX_MAIL_WINDOW_DAYS', '0', /MCP_INDEX_MAIL_WINDOW_DAYS must be a whole number of days from 1 to 3650/],
+    ['MCP_INDEX_MAIL_WINDOW_DAYS', '3651', /MCP_INDEX_MAIL_WINDOW_DAYS must be a whole number of days from 1 to 3650/],
+    ['MCP_INDEX_GRANT_DAILY_OPERATIONS', '0', /MCP_INDEX_GRANT_DAILY_OPERATIONS must be a positive whole number/],
+  ])('refuses the sync copy with %s set to %p', (name, value, message) => {
+    const env = syncEnv(goodKey());
+    if (value === undefined) delete env[name];
+    else env[name] = value;
+    const { code, output } = check(env);
+    expect(code).toBe(1);
+    expect(output).toMatch(message);
+    expect(output).toMatch(/Refusing to start/);
+  });
+
+  it('refuses the sync copy when the grant registration is the sign-in registration', () => {
+    const { code, output } = check({ ...syncEnv(goodKey()), AZURE_CLIENT_ID: grantSettings.MCP_INDEX_GRANT_CLIENT_ID!.toUpperCase() });
+    expect(code).toBe(1);
+    expect(output).toMatch(/must be a separate registration/);
+  });
+
+  it('never echoes the grant client secret in the refusal', () => {
+    const env = syncEnv(goodKey());
+    delete env.MCP_INDEX_MAIL_WINDOW_DAYS;
+    expect(check(env).output).not.toContain('placeholder-not-a-secret');
   });
 
   it('never echoes the grant key in the refusal', () => {
