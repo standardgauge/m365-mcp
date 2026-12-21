@@ -78,8 +78,11 @@ forward on its image alone.
   releases it. `check` is passed to the sync copy, which sends it to the
   index as `check_now`. Unusual volume, a capped partition and an ask the
   sync copy hasn't sent each alert. `GET /api/index/changes/{changeId}` looks
-  a call up. With either setting off, the routes answer 404 and the tool list
-  is unchanged.
+  a call up. Both routes share a per-address limit,
+  `RATE_LIMIT_INDEX_CHANGES_PER_MINUTE` (60 by default); a request that
+  proves no credential writes no audit row; and concurrent calls share one
+  fetch of Entra's key set. With either setting off, the routes answer 404 and
+  the tool list is unchanged.
 - The sync loop sends other systems' asks to check items now as `check_now`
   before it asks what is due, only for a partition it holds a live grant for
   and only while `MCP_INDEX_CHANGES_ENABLED` is on in the sync copy

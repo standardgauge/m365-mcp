@@ -22,12 +22,15 @@
  *    aren't sent;
  *  - unusual volume alerts, once, and a concurrent burst over the threshold
  *    is counted in full and alerts once;
+ *  - a request that proves no credential is refused without an audit row,
+ *    both routes share one per-address limiter, and a concurrent burst of
+ *    bearer tokens on a cold key cache fetches Entra's key set once;
  *  - with the feature off, both routes answer 404 and nothing is written;
  *    and the sync copy, which reads the setting itself, neither reads nor
  *    settles an ask already waiting and sends the index nothing.
  */
 import { jest } from '@jest/globals';
-import { generateKeyPairSync, randomBytes, sign as signData, type KeyObject } from 'crypto';
+import { createPublicKey, generateKeyPairSync, randomBytes, sign as signData, type JsonWebKey, type KeyObject } from 'crypto';
 import type { HttpRequest, HttpResponseInit, InvocationContext } from '@azure/functions';
 
 jest.mock('@azure/data-tables', () => jest.requireActual<{ dataTablesModule: unknown }>('./fixtures/memoryTables').dataTablesModule);
@@ -62,6 +65,8 @@ import { productionDeps } from '../services/indexSync/loop.js';
 import { WriterClient } from '../services/indexSync/writer.js';
 import { INDEX_PROTOCOL_VERSION } from '../services/meaningBackend.js';
 import type { UserSession } from '../services/tokenCache.js';
+import * as auditLog from '../services/auditLog.js';
+import { DEFAULT_LIMITS, resetRateLimits } from '../services/rateLimit.js';
 
 const TENANT = '99999999-9999-4999-8999-999999999999';
 const OWNER = '11111111-1111-4111-8111-111111111111';
@@ -134,6 +139,7 @@ require('../functions/index/indexChanges');
 interface Call {
   status: number;
   body: Record<string, unknown>;
+  headers: Record<string, string>;
 }
 
 function request(method: 'POST' | 'GET', path: string, headers: Record<string, string>, body: string): HttpRequest {
@@ -148,8 +154,8 @@ function request(method: 'POST' | 'GET', path: string, headers: Record<string, s
 }
 
 async function invoke(name: string, req: HttpRequest): Promise<Call> {
-  const res = await handlers.get(name)!(req, { error: () => undefined } as unknown as InvocationContext);
-  return { status: res.status ?? 200, body: (res.jsonBody ?? {}) as Record<string, unknown> };
+  const res = await handlers.get(name)!(req, { error: () => undefined, warn: () => undefined } as unknown as InvocationContext);
+  return { status: res.status ?? 200, body: (res.jsonBody ?? {}) as Record<string, unknown>, headers: (res.headers ?? {}) as Record<string, string> };
 }
 
 interface Signer {
@@ -208,6 +214,8 @@ beforeEach(() => {
   resetChangesForTests();
   resetCheckAsksForTests();
   stopIndexConsoleForTests();
+  resetRateLimits();
+  delete process.env.RATE_LIMIT_INDEX_CHANGES_PER_MINUTE;
   delete process.env.MCP_RUN_MODE;
   delete process.env[VOLUME_ALERT_ENV];
   process.env[INDEX_GRANTS_ENV] = 'true';
@@ -393,6 +401,132 @@ describe('an Entra app-only token', () => {
 
   it('can\'t be issued twice for one identity', async () => {
     expect(await issueSystem({ name: 'again', limits: ALL, auth: { kind: 'entra', objectId: WORKLOAD }, createdBy: 'a' })).toBeNull();
+  });
+
+  /** A key-set fetch that waits until released, counting the times it is called. */
+  function gatedKeySet(answer: () => Promise<JsonWebKey[]>): { fetches: () => number; release: () => void } {
+    let fetches = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    setKeySetFetchForTests(async () => {
+      fetches++;
+      await gate;
+      return answer();
+    });
+    return { fetches: () => fetches, release };
+  }
+
+  it('in a concurrent burst on a cold key cache, fetches the key set once for all of them', async () => {
+    const jwk = { ...createPublicKey(key).export({ format: 'jwk' }), kid: 'k1' } as JsonWebKey;
+    const keySet = gatedKeySet(async () => [jwk]);
+    const burst = Array.from({ length: 25 }, (_, i) => bearer(token({}), { requestId: `relabel-03${String(i).padStart(2, '0')}`, action: 'check', targets: [MAILBOX] }));
+    // Let every call reach the key cache before the one fetch answers.
+    await new Promise((r) => setImmediate(r));
+    keySet.release();
+    const answers = await Promise.all(burst);
+    expect(answers.map((a) => a.status)).toEqual(Array(25).fill(202));
+    expect(keySet.fetches()).toBe(1);
+  });
+
+  it('in a burst naming a key the set lacks, refetches once, and a failed fetch is not kept', async () => {
+    const jwk = { ...createPublicKey(key).export({ format: 'jwk' }), kid: 'k1' } as JsonWebKey;
+    let down = true;
+    const keySet = gatedKeySet(async () => {
+      if (down) throw new Error('key set answered HTTP 503');
+      return [jwk];
+    });
+    const payload = { requestId: 'relabel-0330', action: 'check', targets: [MAILBOX] };
+    const failing = Array.from({ length: 10 }, () => bearer(token({}), payload));
+    await new Promise((r) => setImmediate(r));
+    keySet.release();
+    expect((await Promise.all(failing)).map((a) => a.status)).toEqual(Array(10).fill(401));
+    expect(keySet.fetches()).toBe(1);
+
+    down = false;
+    const unknownKid = Array.from({ length: 10 }, () => bearer(token({}, 'k9'), payload));
+    expect((await Promise.all(unknownKid)).map((a) => a.status)).toEqual(Array(10).fill(401));
+    // One fetch after the failure, and the unknown key's refetch finds that set fresh.
+    expect(keySet.fetches()).toBe(2);
+    expect((await bearer(token({}), payload)).status).toBe(202);
+    expect(keySet.fetches()).toBe(2);
+  });
+});
+
+// ── Before a credential is proved ──
+
+describe('a request that proves no credential', () => {
+  const PATH = '/api/index/changes';
+
+  function from(address: string, headers: Record<string, string>): Record<string, string> {
+    return { ...headers, 'x-forwarded-for': address };
+  }
+
+  it('is refused on both routes without writing an audit row, while a proved refusal writes one', async () => {
+    const audit = jest.spyOn(auditLog, 'logAccess');
+    const s = await issue({ actions: ['stop'], mailboxes: [OWNER], sites: [] });
+    const body = JSON.stringify({ requestId: 'leaver-0070', action: 'stop', targets: [MAILBOX] });
+    const status = `${PATH}/${changeIdFor(s.id, 'leaver-0070')}`;
+    const anonymous: Array<[string, HttpRequest]> = [
+      ['indexChanges', request('POST', PATH, { 'content-type': 'application/json' }, body)],
+      ['indexChanges', request('POST', PATH, signedHeaders({ id: s.id, secret: 'not-the-secret' }, 'POST', PATH, body), body)],
+      ['indexChanges', request('POST', PATH, signedHeaders({ id: `sys_${'x'.repeat(24)}`, secret: s.secret }, 'POST', PATH, body), body)],
+      ['indexChanges', request('POST', PATH, signedHeaders(s, 'POST', PATH, body, { at: Date.now() - 6 * 60_000 }), body)],
+      ['indexChanges', request('POST', PATH, { authorization: 'Bearer a.b.c', 'content-type': 'application/json' }, body)],
+      ['indexChangesStatus', request('GET', status, {}, '')],
+      ['indexChangesStatus', request('GET', status, signedHeaders({ id: s.id, secret: 'not-the-secret' }, 'GET', status, ''), '')],
+      ['indexChangesStatus', request('GET', status, { authorization: 'Bearer a.b.c' }, '')],
+    ];
+    for (const [name, req] of anonymous) expect([(await invoke(name, req)).body.error]).toEqual(['unauthenticated']);
+    expect(audit).not.toHaveBeenCalled();
+    expect(memoryTables.rows('IndexChangeNonces')).toHaveLength(0);
+
+    // A refusal after the signature matched is the system's, and is audited.
+    const outside = await post(s, { requestId: 'leaver-0071', action: 'stop', targets: [{ kind: 'mailbox', owner: OTHER }] });
+    expect([outside.status, outside.body.error]).toEqual([403, 'outside_limits']);
+    expect(audit).toHaveBeenCalledTimes(1);
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ operation: 'index.change', result: 'denied', reason: 'outside_limits' }));
+  });
+
+  it('counts against one per-address limit shared by both routes, and the limit answers 429 before any work', async () => {
+    expect(DEFAULT_LIMITS['index-changes']).toBe(60);
+    process.env.RATE_LIMIT_INDEX_CHANGES_PER_MINUTE = '3';
+    const audit = jest.spyOn(auditLog, 'logAccess');
+    const s = await issue(ALL);
+    const body = JSON.stringify({ requestId: 'leaver-0072', action: 'stop', targets: [MAILBOX] });
+    const status = `${PATH}/${changeIdFor(s.id, 'leaver-0072')}`;
+    const anon = (address: string) => invoke('indexChanges', request('POST', PATH, from(address, { 'content-type': 'application/json' }), body));
+
+    expect((await anon('203.0.113.7')).status).toBe(401);
+    expect((await anon('203.0.113.7')).status).toBe(401);
+    expect((await invoke('indexChangesStatus', request('GET', status, from('203.0.113.7', {}), ''))).status).toBe(401);
+    // The fourth from that address, on either route, is refused before it is read.
+    const over = await anon('203.0.113.7');
+    expect(over.status).toBe(429);
+    expect(Number(over.headers['Retry-After'])).toBeGreaterThan(0);
+    expect((await invoke('indexChangesStatus', request('GET', status, from('203.0.113.7', {}), ''))).status).toBe(429);
+    // Even a properly signed call from that address waits out the window.
+    const signed = await invoke('indexChanges', request('POST', PATH, from('203.0.113.7', signedHeaders(s, 'POST', PATH, body)), body));
+    expect(signed.status).toBe(429);
+    expect(memoryTables.rows('IndexChangeNonces')).toHaveLength(0);
+    expect(index.calls).toEqual([]);
+    expect(audit).not.toHaveBeenCalled();
+
+    // Another address has its own window.
+    const other = await invoke('indexChanges', request('POST', PATH, from('198.51.100.4', signedHeaders(s, 'POST', PATH, body)), body));
+    expect(other.status).toBe(200);
+    expect(index.sent('stop')).toHaveLength(1);
+  });
+
+  it('with the feature off, is never counted, so the route answers 404 and never 429', async () => {
+    process.env.RATE_LIMIT_INDEX_CHANGES_PER_MINUTE = '2';
+    delete process.env[INDEX_CHANGES_ENV];
+    for (let i = 0; i < 10; i++) {
+      expect((await invoke('indexChanges', request('POST', PATH, from('203.0.113.8', {}), '{}'))).status).toBe(404);
+      expect((await invoke('indexChangesStatus', request('GET', `${PATH}/x`, from('203.0.113.8', {}), ''))).status).toBe(404);
+    }
+    // Turned on, the same address starts with a fresh window.
+    process.env[INDEX_CHANGES_ENV] = 'true';
+    expect((await invoke('indexChanges', request('POST', PATH, from('203.0.113.8', {}), '{}'))).status).toBe(401);
   });
 });
 

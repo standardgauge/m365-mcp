@@ -1,6 +1,7 @@
 import { app, HttpRequest, HttpResponseInit, InvocationContext } from '@azure/functions';
 import { withSecurity } from '../../services/securityHeaders.js';
 import { logAccess } from '../../services/auditLog.js';
+import { withRateLimit } from '../../services/rateLimit.js';
 import { authenticateSystem } from '../../services/indexChanges/auth.js';
 import { parseChangeCall, takeChange, viewChange, type ChangeView } from '../../services/indexChanges/changes.js';
 import { ChangeRefused, indexChangesEnabled, MAX_BODY_BYTES, type ChangeRefusal } from '../../services/indexChanges/config.js';
@@ -17,6 +18,12 @@ import { ChangeRefused, indexChangesEnabled, MAX_BODY_BYTES, type ChangeRefusal 
  * console cookie is taken, and no other route takes these credentials. Both
  * routes answer 404 unless MCP_INDEX_GRANTS_ENABLED and
  * MCP_INDEX_CHANGES_ENABLED are both on, as if they didn't exist.
+ *
+ * Both answer anyone, so both sit behind the `index-changes` per-address
+ * limiter (rateLimit.ts), one window for the two, counted only while the
+ * webhook is on. A refusal is audited only once a credential is proved:
+ * `unauthenticated` writes nothing, as for any anonymous request (threat
+ * model row 8.2), or anyone could fill the audit table and Log Analytics.
  */
 
 const NOT_FOUND: HttpResponseInit = { status: 404, jsonBody: { error: 'Not found' } };
@@ -71,7 +78,17 @@ function pathOf(request: HttpRequest): string {
   return new URL(request.url).pathname;
 }
 
+/**
+ * Every refusal but `unauthenticated` comes after the request proved its
+ * credential: `secret_expired` and `replayed` only once the signature
+ * matched. `unavailable` is ours, not the caller's.
+ */
+function audited(err: ChangeRefused): boolean {
+  return err.code !== 'unauthenticated' && err.code !== 'unavailable';
+}
+
 function auditRefusal(err: ChangeRefused, operation: string): void {
+  if (!audited(err)) return;
   try {
     logAccess({ tenantId: process.env.AZURE_TENANT_ID ?? '', userId: 'system', userEmail: '', operation, resource: 'index changes', result: 'denied', reason: err.code, source: 'http' });
   } catch {
@@ -94,7 +111,7 @@ async function post(request: HttpRequest, context: InvocationContext): Promise<H
     return answer(await takeChange(system, parseChangeCall(parsed)));
   } catch (err) {
     if (err instanceof ChangeRefused) {
-      if (err.code !== 'unavailable') auditRefusal(err, 'index.change');
+      auditRefusal(err, 'index.change');
       return refused(err);
     }
     context.error('index changes error:', err instanceof Error ? err.message : String(err));
@@ -114,5 +131,5 @@ async function get(request: HttpRequest, context: InvocationContext): Promise<Ht
   }
 }
 
-app.http('indexChanges', { methods: ['POST'], authLevel: 'anonymous', route: 'api/index/changes', handler: withSecurity(post) });
-app.http('indexChangesStatus', { methods: ['GET'], authLevel: 'anonymous', route: 'api/index/changes/{changeId}', handler: withSecurity(get) });
+app.http('indexChanges', { methods: ['POST'], authLevel: 'anonymous', route: 'api/index/changes', handler: withSecurity(withRateLimit('index-changes', post, indexChangesEnabled)) });
+app.http('indexChangesStatus', { methods: ['GET'], authLevel: 'anonymous', route: 'api/index/changes/{changeId}', handler: withSecurity(withRateLimit('index-changes', get, indexChangesEnabled)) });
