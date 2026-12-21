@@ -23,10 +23,12 @@
  * answer is read the same way: a page with no `value` array, or a folder with
  * no id, no name or an unreadable child count, refuses the whole list
  * (`graph-malformed`) rather than leave that folder off it. So does a
- * continuation that is there but unusable (null, not a string, empty, or one
- * the walk was already given), or a walk that runs past its page bound: a list
- * cut short by a bad link is as wrong as one with a bad row, and a link that
- * repeats would otherwise be followed for ever.
+ * continuation that is there but unusable (null, not a string, empty, one the
+ * walk was already given, or one that leads to any listing but the one being
+ * paged), or a walk that runs past its page bound: a list cut short by a bad
+ * link is as wrong as one with a bad row, a link that repeats would otherwise
+ * be followed for ever, and a link into another listing would read that
+ * listing's folders as the rest of this one.
  *
  * `beforePage`, when given, runs before every page is requested, the first
  * and each continuation alike, so a caller's deadline or stop ends the walk
@@ -46,7 +48,8 @@ import type { GraphLike } from './immutableIds.js';
 /** Folders per Graph page. */
 const PAGE_SIZE = 100;
 
-const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
+const GRAPH_ORIGIN = 'https://graph.microsoft.com';
+const GRAPH_BASE = `${GRAPH_ORIGIN}/v1.0`;
 
 export type MailSourceList =
   | { overLimit: false; folderIds: string[] }
@@ -109,15 +112,50 @@ async function readPage(walk: Walk, read: () => Promise<unknown>): Promise<unkno
   return read();
 }
 
+/** Which listing a folder path names: the top-level list, or one folder's children. */
+type Listing = { folder: null } | { folder: string };
+
+/**
+ * The listing a Graph URL names, or null when it names anything else. The
+ * mailbox may be `/me` or the owner's own `/users/{id}`, and a folder
+ * `mailFolders/{id}` or `mailFolders('{id}')`, the form Graph writes in its own
+ * links. The query (Graph's paging state) is not judged here.
+ */
+function listingOf(link: string, ownerId: string): Listing | null {
+  let segments: string[];
+  try {
+    const u = new URL(link);
+    if (u.origin !== GRAPH_ORIGIN || u.username || u.password || u.port || u.hash) return null;
+    if (!u.pathname.startsWith('/v1.0/')) return null;
+    segments = u.pathname.slice('/v1.0/'.length).split('/').map((x) => decodeURIComponent(x));
+  } catch {
+    return null;
+  }
+  let rest: string[];
+  if (segments[0] === 'me') rest = segments.slice(1);
+  else if (segments[0] === 'users' && segments[1] === ownerId) rest = segments.slice(2);
+  else return null;
+  const keyed = /^mailFolders\('(.+)'\)$/.exec(rest[0] ?? '');
+  const parts = keyed ? ['mailFolders', keyed[1].replace(/''/g, "'"), ...rest.slice(1)] : rest;
+  if (parts.length === 1 && parts[0] === 'mailFolders') return { folder: null };
+  if (parts.length === 3 && parts[0] === 'mailFolders' && parts[1] !== '' && parts[2] === 'childFolders') return { folder: parts[1] };
+  return null;
+}
+
 /**
  * Every page of a folder listing. Only Graph's own continuation is followed,
- * and never to a page the walk already asked for, its own first page included:
- * a link that repeats or cycles would otherwise read until the walk's page
- * bound, so it refuses the list at once. A page is checked whole, its next
- * link included, before any of its rows is used.
+ * only back into the listing being paged, and never to a page the walk already
+ * asked for, its own first page included: a link into another listing would
+ * read its folders as this one's, and a link that repeats or cycles would read
+ * until the walk's page bound, so either refuses the list at once. A page is
+ * checked whole, its next link included, before any of its rows is used.
  */
-async function* pages(graph: GraphLike, path: string, walk: Walk): AsyncGenerator<FolderRow[]> {
-  walk.links.add(`${GRAPH_BASE}${path}`);
+async function* pages(graph: GraphLike, path: string, ownerId: string, walk: Walk): AsyncGenerator<FolderRow[]> {
+  const first = `${GRAPH_BASE}${path}`;
+  const listing = listingOf(first, ownerId);
+  if (!listing) throw new Error(`not a folder listing: ${path}`);
+  if (walk.links.has(first)) throw malformed('Graph listed a folder the list had already read');
+  walk.links.add(first);
   let page = await readPage(walk, () => graph.api(path).select('id,displayName,childFolderCount').top(PAGE_SIZE).get());
   for (;;) {
     if (!isObject(page)) throw malformed('Graph returned a folder page that is not an object');
@@ -125,10 +163,14 @@ async function* pages(graph: GraphLike, path: string, walk: Walk): AsyncGenerato
     // is not that, so it can't be read as the last page.
     const next = page['@odata.nextLink'];
     if (next !== undefined && (typeof next !== 'string' || next === '')) throw malformed('Graph returned a folder page with a next link that is not a link');
+    if (typeof next === 'string') {
+      if (!next.startsWith(`${GRAPH_BASE}/`)) throw new ChangeFeedRefused('link-refused', 'Graph returned a folder link off its own host');
+      const to = listingOf(next, ownerId);
+      if (!to || to.folder !== listing.folder) throw malformed('Graph returned a folder link to a different listing');
+      if (walk.links.has(next)) throw malformed('Graph returned a folder link the list had already followed');
+    }
     yield rowsOf(page);
     if (typeof next !== 'string') return;
-    if (!next.startsWith(`${GRAPH_BASE}/`)) throw new ChangeFeedRefused('link-refused', 'Graph returned a folder link off its own host');
-    if (walk.links.has(next)) throw malformed('Graph returned a folder link the list had already followed');
     walk.links.add(next);
     page = await readPage(walk, () => graph.api(next).get());
   }
@@ -160,7 +202,7 @@ export async function listMailSources(
   while (queue.length > 0) {
     const path = queue.shift() as string;
     try {
-      for await (const rows of pages(graph, path, walk)) {
+      for await (const rows of pages(graph, path, ownerId, walk)) {
         for (const row of rows) {
           if (seen.has(row.id)) continue;
           seen.add(row.id);

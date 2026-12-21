@@ -374,6 +374,49 @@ describe('a folder page Graph answered with but this server can\'t read whole', 
     expect(paths).toEqual(['/me/mailFolders', NEXT, other]);
   });
 
+  // A link into another listing would read that listing's folders as the rest of this one,
+  // and the walk would finish with this listing's later folders missing.
+  it('refuses a top-level page that links into a child folder\'s listing', async () => {
+    const child = 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/childFolders';
+    const { graph, paths } = recording((path) => (path === '/me/mailFolders'
+      ? { value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 1 }], '@odata.nextLink': child }
+      : { value: [{ id: 'inbox-clients', displayName: 'Clients', childFolderCount: 0 }] }));
+    await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
+    expect(paths).toEqual(['/me/mailFolders']);
+  });
+
+  it('refuses a child listing that links into another child\'s listing', async () => {
+    const { graph, paths } = recording((path) => {
+      if (path === '/me/mailFolders') return { value: [{ id: 'a', displayName: 'A', childFolderCount: 1 }, { id: 'b', displayName: 'B', childFolderCount: 1 }] };
+      if (path === '/me/mailFolders/a/childFolders') return { value: [{ id: 'a1', displayName: 'A1', childFolderCount: 0 }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/b/childFolders?skip=1' };
+      return { value: [{ id: 'b1', displayName: 'B1', childFolderCount: 0 }] };
+    });
+    await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
+    expect(paths).toEqual(['/me/mailFolders', '/me/mailFolders/a/childFolders']);
+  });
+
+  it.each([
+    ['another person\'s folders', 'https://graph.microsoft.com/v1.0/users/someone-else/mailFolders?skip=1'],
+    ['a folder rather than a listing', 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox?skip=1'],
+    ['a folder\'s messages', 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?skip=1'],
+  ])('refuses a top-level page that links to %s', async (_what, link) => {
+    const { graph, paths } = recording(() => ({ value: [good], '@odata.nextLink': link }));
+    await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
+    expect(paths).toEqual(['/me/mailFolders']);
+  });
+
+  it('follows a link to the same listing in the form Graph writes, by the owner\'s id', async () => {
+    const root = `https://graph.microsoft.com/v1.0/users/${OWNER}/mailFolders?$skip=1`;
+    const child = `https://graph.microsoft.com/v1.0/users/${OWNER}/mailFolders('a')/childFolders?$skip=1`;
+    const { graph } = recording((path) => {
+      if (path === '/me/mailFolders') return { value: [{ id: 'a', displayName: 'A', childFolderCount: 2 }], '@odata.nextLink': root };
+      if (path === root) return { value: [{ id: 'b', displayName: 'B', childFolderCount: 0 }] };
+      if (path === '/me/mailFolders/a/childFolders') return { value: [{ id: 'a1', displayName: 'A1', childFolderCount: 0 }], '@odata.nextLink': child };
+      return { value: [{ id: 'a2', displayName: 'A2', childFolderCount: 0 }] };
+    });
+    expect(await listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).toEqual({ overLimit: false, folderIds: ['a', 'b', 'a1', 'a2'] });
+  });
+
   it('refuses a walk past its page bound, even when every link is new', async () => {
     const { graph, paths } = recording((_path, n) => ({ value: [], '@odata.nextLink': `https://graph.microsoft.com/v1.0/me/mailFolders?skip=${n}` }));
     await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 1 })).rejects.toMatchObject({ reason: 'graph-malformed' });

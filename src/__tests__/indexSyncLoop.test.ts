@@ -398,6 +398,8 @@ describe('one work', () => {
     ['a null next link', 'Graph returned a folder page with a next link that is not a link'],
     // And for a next link that repeats or cycles, or a walk past its page bound.
     ['a repeated next link', 'Graph returned a folder link the list had already followed'],
+    // And for a next link into any listing but the one being paged.
+    ['a next link to another listing', 'Graph returned a folder link to a different listing'],
     ['a walk past its page bound', 'Graph returned more folder pages than the list can need'],
   ])('a folder list Graph answered malformed (%s) sends no source list and writes nothing', async (_, message) => {
     const r = rig();
