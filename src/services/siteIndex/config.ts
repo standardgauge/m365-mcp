@@ -84,8 +84,6 @@ export function siteIndexEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
  *  - `path-refused`: something other than the chosen site's files was asked for.
  *  - `audit-unavailable`: the audit row couldn't be written.
  *  - `record-unavailable`: the chosen list or the tripwire record couldn't be read.
- *  - `not-acknowledged`: the administrator didn't confirm that everything in
- *    the site will be indexed.
  */
 export type SiteRefusal =
   | 'disabled'
@@ -104,8 +102,7 @@ export type SiteRefusal =
   | 'write-refused'
   | 'path-refused'
   | 'audit-unavailable'
-  | 'record-unavailable'
-  | 'not-acknowledged';
+  | 'record-unavailable';
 
 export class SiteRefused extends Error {
   constructor(readonly reason: SiteRefusal, detail: string) {

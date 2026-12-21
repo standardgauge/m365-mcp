@@ -16,10 +16,12 @@
  *  - a site that wasn't chosen, has run out, isn't on the allow-list or wasn't
  *    granted is refused, and so is every write and every path outside the
  *    chosen site's own drives;
- *  - picking a site needs the confirmation that everything in it is indexed.
+ *  - the chosen list is the one the search index console writes and clears:
+ *    the sync copy reads the console's rows, and a row in any other shape, or
+ *    under a key that isn't its site's, chooses nothing.
  */
 import { jest } from '@jest/globals';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { Readable } from 'stream';
 
 jest.mock('@azure/data-tables', () => jest.requireActual<{ dataTablesModule: unknown }>('./fixtures/memoryTables').dataTablesModule);
@@ -48,7 +50,9 @@ import {
   TRIPWIRE_SITE_ENV,
 } from '../services/siteIndex/config.js';
 import { SYNC_READ_TABLES, SYNC_READ_WRITE_TABLES } from '../services/syncTables.js';
-import { CHOSEN_SITE_NOTICE, chooseSite, listChosenSites, removeChosenSite, resetChosenSitesForTests } from '../services/siteIndex/chosenSites.js';
+import { listChosenSites } from '../services/siteIndex/chosenSites.js';
+import { listChosenSites as listConsoleChosenSites, putChosenSite, removeChosenSites, resetChosenSitesForTests } from '../services/indexConsole/chosenSites.js';
+import { INDEX_GRANTS_ENV, type GrantLifetime } from '../services/indexGrants/config.js';
 import { restrictToSite, setSiteGraphFactoryForTests } from '../services/siteIndex/siteGraph.js';
 import { resetTripwireForTests } from '../services/siteIndex/tripwire.js';
 import { querySource, setArmGetForTests } from '../services/siteIndex/alertGate.js';
@@ -85,6 +89,8 @@ function syncEnv(): void {
   delete process.env.MCP_SESSION_HMAC_KEY;
   delete process.env.MCP_DATA_ENCRYPTION_KEY;
   process.env[SITE_INDEX_ENV] = 'true';
+  // The console that picks sites is on with index grants; with them off no site is chosen.
+  process.env[INDEX_GRANTS_ENV] = 'true';
   process.env[SYNC_IDENTITY_CLIENT_ID_ENV] = CLIENT_ID;
   process.env[SYNC_IDENTITY_PRINCIPAL_ID_ENV] = PRINCIPAL_ID;
   process.env[TRIPWIRE_SITE_ENV] = TRIP_SITE;
@@ -294,8 +300,23 @@ async function asAnsweringCopy<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-async function pick(siteId = CHOSEN, lifetime = '90d'): Promise<void> {
-  await asAnsweringCopy(() => chooseSite({ tenantId: TENANT, siteId, lifetime, acknowledged: true, chosenBy: 'admin@fabrikam.com', now: clockMs }));
+const SITE_NAMES = new Map([[CHOSEN, 'Deals'], [OTHER, 'Other']]);
+let optInNumber = 0;
+
+/**
+ * Pick a site the way the search index console does once the index has
+ * recorded it (consoleService.adminAgreeSite): the console's own writer, with
+ * a newer opt-in number each time.
+ */
+async function pick(siteId = CHOSEN, lifetime: GrantLifetime = '90d'): Promise<void> {
+  optInNumber += 1;
+  const record = optInNumber;
+  await asAnsweringCopy(() => putChosenSite(TENANT, { siteId, name: SITE_NAMES.get(siteId) ?? siteId, lifetime, optInNumber: record, addedBy: 'admin@fabrikam.com' }, clockMs));
+}
+
+/** Clear a site in the console: the stop deletes its chosen row (indexConsole/requests.ts, stopHere). */
+async function clearInConsole(siteId: string | null = CHOSEN): Promise<void> {
+  await asAnsweringCopy(() => removeChosenSites(TENANT, siteId));
 }
 
 function graphCalls(): Array<{ method: string; path: string }> {
@@ -353,8 +374,6 @@ describe('with chosen sites off', () => {
     setArmGetForTests(async (url) => { armCalls.push(url); return { status: 500, json: {} }; });
     expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('disabled');
     expect(await refusal(listChosenSites(TENANT))).toBe('disabled');
-    expect(await refusal(chooseSite({ tenantId: TENANT, siteId: CHOSEN, lifetime: '90d', acknowledged: true, chosenBy: 'a' }))).toBe('disabled');
-    expect(await refusal(removeChosenSite(CHOSEN, TENANT))).toBe('disabled');
     expect(graphCalls()).toEqual([]);
     expect(armCalls).toEqual([]);
     expect([...memoryTables.tables.keys()].filter((t) => t !== 'auditLog')).toEqual([]);
@@ -685,7 +704,7 @@ describe('only the chosen site, and only reads', () => {
   it('refuses a chosen site taken off the allow-list, and one taken off the chosen list mid-cycle', async () => {
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
     const site = await cycle.openSite(CHOSEN);
-    await asAnsweringCopy(() => removeChosenSite(CHOSEN, TENANT));
+    await clearInConsole();
     expect(await refusal(site.readChanges({ driveId: DRIVE }))).toBe('site-not-chosen');
     await pick();
     await asAnsweringCopy(() => setAllowedSites(TENANT, []));
@@ -921,30 +940,75 @@ describe('the site identity\'s Graph client', () => {
   });
 });
 
-// ── Picking a site ──
+// ── The chosen list is the console's ──
 
-describe('picking a site', () => {
-  it('needs the confirmation that everything in the site is indexed', async () => {
-    await asAnsweringCopy(() => removeChosenSite(CHOSEN, TENANT));
-    for (const acknowledged of [undefined, false, 'true', 1]) {
-      expect(await refusal(chooseSite({ tenantId: TENANT, siteId: CHOSEN, lifetime: '90d', acknowledged, chosenBy: 'a' }))).toBe('not-acknowledged');
-    }
-    expect(await listChosenSites(TENANT)).toEqual([]);
-    expect(CHOSEN_SITE_NOTICE).toMatch(/Everything in this site will be indexed/);
-    expect(CHOSEN_SITE_NOTICE).toMatch(/cannot open/);
+describe('the chosen list is the one the search index console keeps', () => {
+  it('reads every site the console picked, with the console\'s expiry', async () => {
+    await pick(OTHER, 'always');
+    const fromConsole = await asAnsweringCopy(() => listConsoleChosenSites(TENANT));
+    const read = await listChosenSites(TENANT);
+    expect(read).toEqual(fromConsole);
+    expect(read.map((s) => s.siteId).sort()).toEqual([CHOSEN, OTHER].sort());
+    expect(read.find((s) => s.siteId === OTHER)).toMatchObject({ name: 'Other', lifetime: 'always', expiresAt: null });
+    tenant.granted.add(OTHER);
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    await expect(cycle.openSite(OTHER)).resolves.toBeDefined();
   });
 
-  it('only from the allow-list, and only with a lifetime from the menu', async () => {
-    expect(await refusal(chooseSite({ tenantId: TENANT, siteId: TRIP_SITE, lifetime: '90d', acknowledged: true, chosenBy: 'a' }))).toBe('site-not-allowed');
-    expect(await refusal(chooseSite({ tenantId: TENANT, siteId: OTHER, lifetime: '7d', acknowledged: true, chosenBy: 'a' }))).toBe('misconfigured');
-    const site = await asAnsweringCopy(() => chooseSite({ tenantId: TENANT, siteId: OTHER, lifetime: 'always', acknowledged: true, chosenBy: 'a', now: T0 }));
-    expect(site).toMatchObject({ siteId: OTHER, name: 'Other', lifetime: 'always', expiresAt: null });
-    expect((await listChosenSites(TENANT)).map((s) => s.siteId).sort()).toEqual([CHOSEN, OTHER].sort());
+  it('a site cleared in the console is not read, and nothing of it is left behind', async () => {
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    await clearInConsole();
+    expect(memoryTables.rows('IndexChosenSites')).toEqual([]);
+    expect(await listChosenSites(TENANT)).toEqual([]);
+    const before = graphCalls().length;
+    expect(await refusal(cycle.openSite(CHOSEN))).toBe('site-not-chosen');
+    expect(graphCalls().length).toBe(before);
+  });
+
+  it('a firm-wide clear in the console stops every site', async () => {
+    await pick(OTHER);
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    await clearInConsole(null);
+    expect(await refusal(cycle.openSite(CHOSEN))).toBe('site-not-chosen');
+    expect(await refusal(cycle.openSite(OTHER))).toBe('site-not-chosen');
+  });
+
+  it('a row in any other shape chooses nothing, here or in the console', async () => {
+    await clearInConsole();
+    // The shape an earlier build of this feature wrote: a SHA-256 key, chosenAt and chosenBy.
+    const sha = createHash('sha256').update(CHOSEN).digest('hex');
+    memoryTables.table('IndexChosenSites').set(`${TENANT}\u0000${sha}`, {
+      partitionKey: TENANT, rowKey: sha, siteId: CHOSEN, name: 'Deals', lifetime: '90d', chosenAt: new Date(T0).toISOString(), chosenBy: 'a',
+    } as never);
+    expect(await listChosenSites(TENANT)).toEqual([]);
+    expect(await asAnsweringCopy(() => listConsoleChosenSites(TENANT))).toEqual([]);
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    expect(await refusal(cycle.openSite(CHOSEN))).toBe('site-not-chosen');
+  });
+
+  it('a row moved under another site\'s key chooses nothing, so a per-site clear leaves nothing readable', async () => {
+    const row = memoryTables.rows('IndexChosenSites')[0];
+    const otherKey = Buffer.from(OTHER, 'utf8').toString('base64url');
+    memoryTables.table('IndexChosenSites').set(`${row.partitionKey}\u0000${otherKey}`, { ...row, rowKey: otherKey });
+    await clearInConsole();
+    expect(memoryTables.rows('IndexChosenSites').length).toBe(1);
+    expect(await listChosenSites(TENANT)).toEqual([]);
+    expect(await asAnsweringCopy(() => listConsoleChosenSites(TENANT))).toEqual([]);
   });
 
   it('a row edited to name another site chooses nothing', async () => {
     const row = memoryTables.rows('IndexChosenSites')[0];
     memoryTables.table('IndexChosenSites').set(`${row.partitionKey}\u0000${row.rowKey}`, { ...row, siteId: OTHER });
     expect(await listChosenSites(TENANT)).toEqual([]);
+  });
+
+  it('with index grants off no site is chosen, and the sync copy reads none', async () => {
+    delete process.env[INDEX_GRANTS_ENV];
+    expect(await refusal(listChosenSites(TENANT))).toBe('disabled');
+  });
+
+  it('the sync copy writes nothing to the chosen list', () => {
+    expect(SYNC_READ_TABLES).toContain('IndexChosenSites');
+    expect(SYNC_READ_WRITE_TABLES).not.toContain('IndexChosenSites');
   });
 });

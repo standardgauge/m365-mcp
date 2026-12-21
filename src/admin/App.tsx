@@ -5,7 +5,6 @@ import DenyListManager from './components/DenyListManager';
 import UserSettings from './components/UserSettings';
 import ConnectedServices from './components/ConnectedServices';
 import AllowedSites from './components/AllowedSites';
-import IndexedSites from './components/IndexedSites';
 import CollapsibleSection from './components/CollapsibleSection';
 import UserManagement from './components/UserManagement';
 import EmailOutputPolicy from './components/EmailOutputPolicy';
@@ -65,8 +64,6 @@ function AppContent() {
   const [isGlobalAdmin, setIsGlobalAdmin] = useState<boolean>(false);
   const [enabledServices, setEnabledServices] = useState<string[]>(['mail', 'sharepoint']);
   const [allowedSites, setAllowedSites] = useState<Array<{ id: string; name: string }> | undefined>(undefined);
-  // True only when the server has chosen sites for the index turned on; the route answers 404 otherwise.
-  const [siteIndexOn, setSiteIndexOn] = useState(false);
   const [adminRefreshKey, setAdminRefreshKey] = useState(0);
 
   // Establish the server session. The mcp_session cookie and, for
@@ -148,15 +145,6 @@ function AppContent() {
       .catch(() => {});
   }, [authState]);
 
-  // Only a Global Administrator can see the chosen sites; asking as anyone
-  // else would only write a refused row to the audit log.
-  useEffect(() => {
-    if (authState !== 'authed' || !isGlobalAdmin) return;
-    fetch('/api/manage/indexed-sites', { credentials: 'same-origin' })
-      .then((r) => setSiteIndexOn(r.ok))
-      .catch(() => {});
-  }, [authState, isGlobalAdmin]);
-
   if (authState === 'checking') {
     return <div className="loading">Signing in to Microsoft 365…</div>;
   }
@@ -234,11 +222,6 @@ function AppContent() {
                 isGlobalAdmin={isGlobalAdmin}
               />
             </CollapsibleSection>
-            {siteIndexOn && isGlobalAdmin && (
-              <CollapsibleSection storageKey="indexed-sites" title="Indexed Sites">
-                <IndexedSites allowedSites={allowedSites ?? []} />
-              </CollapsibleSection>
-            )}
             {isGlobalAdmin && <IndexAdmin userId={userId} />}
             <CollapsibleSection storageKey="global-deny-list" title="Global Deny List" defaultCollapsed>
               <DenyListManager key={adminRefreshKey} scope="global" userId={userId} readOnly={!isGlobalAdmin} addedByName={accountName} bare />

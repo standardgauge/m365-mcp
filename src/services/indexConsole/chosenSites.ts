@@ -71,6 +71,10 @@ export function resetChosenSitesForTests(): void {
 
 function viewOf(e: SiteEntity): ChosenSite | null {
   if (typeof e.siteId !== 'string' || !isGrantLifetime(e.lifetime) || typeof e.anchorAt !== 'string') return null;
+  // A row whose key isn't its own site id's was moved or edited. Clearing the
+  // site deletes the row under the site's key, so this one would outlive the
+  // clear: it chooses nothing, here or in the sync copy (siteIndex/chosenSites.ts).
+  if (e.rowKey !== rowKeyOf(e.siteId)) return null;
   const optInNumber = Number(e.optInNumber);
   if (!Number.isSafeInteger(optInNumber) || optInNumber < 1) return null;
   const expiry = grantExpiryMs(e.lifetime, Date.parse(e.anchorAt));

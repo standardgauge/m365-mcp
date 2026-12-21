@@ -132,8 +132,10 @@ forward on its image alone.
 - Chosen sites for an outside retrieval index
   ([docs/index-sites.md](docs/index-sites.md)), off unless
   `MCP_SITE_INDEX_ENABLED=true`. An administrator picks shared sites from the
-  allow-list in the console, confirming that everything in each will be
-  indexed, and the sync-only copy reads their files, change feed and labels
+  allow-list in the search index console, confirming that everything in each
+  will be indexed, and the sync-only copy reads the console's own chosen list
+  and nothing else to decide which sites it may read, so a site cleared there,
+  alone or with the firm, is not read again. It reads their files, change feed and labels
   with its own managed identity under Graph's `Sites.Selected`, through a
   client that reads only the picked site's own drives and never writes. Before
   every sync cycle it checks that both permission alert rules exist, are two

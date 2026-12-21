@@ -4,14 +4,13 @@
  *
  *  1. No function module, and nothing they import, reaches the code that holds
  *     or uses the identity (siteUse, siteGraph, the tripwire, the alert gate,
- *     the label proof), followed through every relative import. The console
- *     route reaches the chosen list and the settings, and nothing more.
+ *     the label proof), followed through every relative import. Nor does it
+ *     reach anything else in services/siteIndex: sites are picked in the
+ *     search index console, which owns the chosen list.
  *  2. The code that uses the identity never loads the session store, its MSAL
  *     cache or the sign-in registration's client.
  *  3. Every function registers the same names, routes and methods with chosen
  *     sites on as with them off, and tools/list advertises the same tools.
- *  4. With chosen sites off the console route answers 404 before it reads
- *     anything, the same as a route that doesn't exist.
  */
 import { jest } from '@jest/globals';
 import type { HttpRequest, InvocationContext } from '@azure/functions';
@@ -75,10 +74,10 @@ describe('no route or tool reaches the site identity', () => {
     const reached = reachedFrom(entries);
     expect(reached.length).toBeGreaterThan(entries.length);
     for (const m of USE_MODULES) expect(reached).not.toContain(m);
-    expect(reached.filter((f) => f.startsWith('services/siteIndex/')).sort()).toEqual([
-      'services/siteIndex/chosenSites.ts',
-      'services/siteIndex/config.ts',
-    ]);
+    // Sites are picked in the search index console, which owns the chosen
+    // list (services/indexConsole/chosenSites.ts); no route reaches any of
+    // services/siteIndex, the sync copy's reader of that list included.
+    expect(reached.filter((f) => f.startsWith('services/siteIndex/'))).toEqual([]);
   });
 
   it('the code that uses the identity never loads the session store', () => {
@@ -130,24 +129,4 @@ describe('no route or tool reaches the site identity', () => {
     expect(on.routes).toEqual(off.routes);
     for (const t of on.tools) expect(t).not.toMatch(/site.?identity|indexed.?site/i);
   }, 120_000);
-
-  it('with chosen sites off, the console route answers 404 and reads nothing', async () => {
-    delete process.env[SITE_INDEX_ENV];
-    let handler: ((req: HttpRequest, ctx: InvocationContext) => Promise<{ status?: number; jsonBody?: unknown }>) | undefined;
-    const authenticate = jest.fn();
-    await jest.isolateModulesAsync(async () => {
-      const app = { http: (_name: string, opts: { handler: typeof handler }) => { handler = opts.handler; } };
-      jest.doMock('@azure/functions', () => ({ app }));
-      jest.doMock('../services/telemetry.js', () => ({}));
-      jest.doMock('../services/authMiddleware.js', () => ({ authenticateConsoleRequest: authenticate, authorizeAdmin: authenticate }));
-      await import('../functions/admin/manageIndexedSites.js');
-    });
-    for (const method of ['GET', 'POST', 'DELETE']) {
-      const req = { method, headers: new Map<string, string>(), query: new URLSearchParams(), json: () => Promise.resolve({}) } as unknown as HttpRequest;
-      const res = await handler!(req, { error: jest.fn() } as unknown as InvocationContext);
-      expect(res.status).toBe(404);
-      expect(res.jsonBody).toBeUndefined();
-    }
-    expect(authenticate).not.toHaveBeenCalled();
-  });
 });

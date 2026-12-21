@@ -38,9 +38,10 @@ when you're done. It lasts about an hour.
 ## The chosen list
 
 `grant` and `audit` compare against the sites picked in the console. Pass them
-as `--chosen <file>`, where the file is the JSON the console's Indexed Sites
-route returns (`GET /api/manage/indexed-sites`, signed in to the console), or
-its `sites` array on its own. Save it as it comes.
+as `--chosen <file>`, where the file is the JSON the
+[search index console](index-console.md)'s administrator view returns
+(`GET /api/manage/index/admin`, signed in to the console as a Global
+Administrator), or its `sites` array on its own. Save it as it comes.
 
 Every row carries `expiresAt`, when the pick's lifetime runs out (`null` for
 always). A pick past its `expiresAt` counts as not chosen: `grant` refuses it,

@@ -22,6 +22,7 @@
 import { mkdtempSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import type { AdminView } from '../services/indexConsole/consoleService.js';
 
 const script = require('../../scripts/site-identity.js') as {
   createGraph: (token: string, fetchImpl: typeof fetch) => unknown;
@@ -430,9 +431,15 @@ describe('Graph collections are read in full or not at all', () => {
 });
 
 describe('the command line', () => {
-  it('reads the console\'s JSON with each pick\'s lifetime', () => {
+  it('reads the search index console\'s administrator view with each pick\'s lifetime', () => {
     const expiresAt = '2027-01-19T12:00:00.000Z';
-    const body = { enabled: true, sites: [{ siteId: SITE_A, name: 'A', lifetime: '30d', expiresAt }, { siteId: SITE_B, name: 'B', lifetime: 'always', expiresAt: null }] };
+    const site = { reminderAt: null, lastSuccess: null, lastError: null, coverage: null, firstPass: null };
+    // Typed as the console's own view (consoleService.adminView), so a change to its shape fails here.
+    const sites: AdminView['sites'] = [
+      { siteId: SITE_A, name: 'A', lifetime: '30d', expiresAt, expired: false, ...site },
+      { siteId: SITE_B, name: 'B', lifetime: 'always', expiresAt: null, expired: false, ...site },
+    ];
+    const body = { indexAvailable: true, mailboxes: [], sites, pickable: [], signals: [], clears: [] };
     const rows = [{ siteId: SITE_A, expiresAt: Date.parse(expiresAt) }, { siteId: SITE_B, expiresAt: null }];
     expect(script.parseChosen(JSON.stringify(body))).toEqual(rows);
     expect(script.parseChosen(JSON.stringify(body.sites))).toEqual(rows);
@@ -440,7 +447,7 @@ describe('the command line', () => {
 
   it('refuses a chosen list that drops a pick\'s lifetime', () => {
     expect(() => script.parseChosen(JSON.stringify([SITE_A]))).toThrow(/no siteId/);
-    expect(() => script.parseChosen(`${SITE_A}\n${SITE_B}\n`)).toThrow(/Indexed Sites route/);
+    expect(() => script.parseChosen(`${SITE_A}\n${SITE_B}\n`)).toThrow(/administrator view/);
     expect(() => script.parseChosen(JSON.stringify({ sites: [{ siteId: SITE_A }] }))).toThrow(/has no expiresAt/);
     expect(() => script.parseChosen(JSON.stringify({ sites: [{ siteId: SITE_A, expiresAt: 'soon' }] }))).toThrow(/isn't a time/);
     expect(() => script.parseChosen(JSON.stringify({ sites: [{ siteId: SITE_A, expiresAt: 1 }] }))).toThrow(/isn't a time/);
