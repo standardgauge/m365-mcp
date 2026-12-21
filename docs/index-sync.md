@@ -163,7 +163,9 @@ never longer than 15 minutes, more than one hold. The protocol allows a wait
 of up to a day; one odd answer can't park a worker that long.
 
 Stopping the loop (a shutdown or a restart) ends a work at its next step,
-whether or not it is waiting: nothing more is read or sent in that work.
+whether or not it is waiting: nothing more is read or sent in that work,
+and no new work is asked for. A stop that lands while the switch is being
+read counts before the call that read was guarding.
 Cursors only move with a write the index accepted, so the next holder picks
 the partition up where it was.
 

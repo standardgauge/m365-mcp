@@ -94,9 +94,16 @@ export class SyncLoop {
     }
   }
 
+  /** The setting and the switch allow an ask, and the loop wasn't stopped while the switch was read. */
+  private async mayAsk(): Promise<boolean> {
+    if (this.stopped || !this.deps.enabled()) return false;
+    const state = await this.deps.readSwitch();
+    return !this.stopped && state === 'running';
+  }
+
   /** One ask and, if work came back, the work. Returns how long to wait before the next ask. */
   async once(): Promise<NextAsk> {
-    if (!this.deps.enabled() || (await this.deps.readSwitch()) !== 'running') return SWITCHED_OFF_WAIT_MS;
+    if (!(await this.mayAsk())) return SWITCHED_OFF_WAIT_MS;
     const ended = await this.endedGrants();
     if (!ended) return UNAVAILABLE_WAIT_MS;
     let revision: number;
@@ -106,7 +113,7 @@ export class SyncLoop {
       return UNAVAILABLE_WAIT_MS;
     }
     // Checked again just before the call: reading the lists above takes time.
-    if (!this.deps.enabled() || (await this.deps.readSwitch()) !== 'running') return SWITCHED_OFF_WAIT_MS;
+    if (!(await this.mayAsk())) return SWITCHED_OFF_WAIT_MS;
     const due = await this.deps.writer.due(revision, ended);
     if (!due.ok) return { backOffMs: retryAfterMs(due) ?? 0 };
     if (!due.result.work) return IDLE_WAIT_MS;

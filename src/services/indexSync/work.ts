@@ -164,7 +164,10 @@ class WorkRun {
   private async step(by: number = this.deadline): Promise<void> {
     if (this.deps.stopped()) throw new Halt({ outcome: 'halted', why: 'stopping' });
     if (!this.deps.enabled()) throw new Halt({ outcome: 'halted', why: 'disabled' });
-    if ((await this.deps.readSwitch()) !== 'running') throw new Halt({ outcome: 'halted', why: 'switch' });
+    const state = await this.deps.readSwitch();
+    // A stop that lands while the switch read is pending still ends the work before the next call.
+    if (this.deps.stopped()) throw new Halt({ outcome: 'halted', why: 'stopping' });
+    if (state !== 'running') throw new Halt({ outcome: 'halted', why: 'switch' });
     if (this.deps.now() >= by) throw new Halt({ outcome: 'halted', why: 'hold' });
   }
 
