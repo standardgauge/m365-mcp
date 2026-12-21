@@ -28,6 +28,12 @@
 //     container port directly.
 //   - One secret, the index grant key, as a Key Vault reference. No client
 //     secret and neither session store key.
+//
+// What it shares with the answering app: the image, the registry identity,
+// and the default deny entries (src/services/denyList.ts), which
+// the caller passes both apps from one value. The change feed reads through
+// grants here, so this app's defaults are the ones that decide what a grant
+// may read.
 
 import { isHexKey } from 'key-checks.bicep'
 
@@ -64,6 +70,9 @@ param keyVaultName string
 @secure()
 @description('MCP_INDEX_GRANT_KEY: 64 hex characters, not either session store key. Encrypts the grant store and the change feed\'s cursors.')
 param indexGrantKey string
+
+@description('The default deny entries the answering app carries, as Container App env entries (name and value), from the settings src/services/denyList.ts reads its defaults from. Pass the same value the answering app gets; src/__tests__/syncCopyDefaultsInvariant.test.ts holds the two equal.')
+param defaultDenyEnv array
 
 // Same probes as the answering app: GET /health on the container port.
 var probes = loadJsonContent('probes.json')
@@ -223,7 +232,7 @@ resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
             memory: '1Gi'
           }
           probes: probes
-          env: [
+          env: concat([
             { name: 'MCP_RUN_MODE',                value: 'sync' }
             // The image refuses to start in sync mode with index grants off
             // (threat review C10). This app exists only to fill the index from
@@ -244,7 +253,7 @@ resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
             { name: 'AZURE_STORAGE_IDENTITY_CLIENT_ID', value: syncStorageIdentity.properties.clientId }
             { name: 'FUNCTIONS_EXTENSION_VERSION', value: '~4' }
             { name: 'WEBSITE_NODE_DEFAULT_VERSION', value: '~22' }
-          ]
+          ], defaultDenyEnv)
         }
       ]
       // Exactly one replica, always running. With no ingress there is no

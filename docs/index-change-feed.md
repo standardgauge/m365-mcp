@@ -157,7 +157,11 @@ what is readable:
 
 The deployment's default deny folders, paths and blocked labels come from the
 environment, so the counter also holds a digest of them and goes up when a
-restart brings different defaults. An edit made directly in storage, around
+restart brings different defaults. The feed runs in the sync copy, so these
+are the sync copy's settings; the templates give it the answering app's own
+([sync copy: default deny entries](sync-copy.md#default-deny-entries)), so a
+grant is held to the same defaults and both copies compute the same digest.
+An edit made directly in storage, around
 the server, does not raise it. The index's own deadline for rechecking what it
 holds covers that case.
 

@@ -25,6 +25,12 @@ forward on its image alone.
   retention policy ([runbook: settings
   backup](docs/operations-runbook.md#settings-backup)). New installs from
   `infra/main.bicep` or `infra/container-app.bicep` get it by default.
+- A deployment running the sync copy gives it the same default deny settings
+  as its answering app (`DEFAULT_MAIL_DENY_FOLDERS`,
+  `DEFAULT_SHAREPOINT_DENY_PATHS`, `DEFAULT_BLOCKED_SENSITIVITY_LABELS`). The
+  templates now do this; a deployment that changed them by hand on the
+  answering app sets the same values on `<containerAppName>-sync`
+  ([docs/sync-copy.md](docs/sync-copy.md#default-deny-entries)).
 
 ### Added
 
@@ -333,6 +339,15 @@ forward on its image alone.
 
 ### Security
 
+- The sync copy deployed by `infra/main.bicep` carried none of the answering
+  app's default deny entries, so the change feed, which reads through index
+  grants in the sync copy, applied no defaults: a mail folder the answering app
+  denies by default (`Finance`, `HR`, `Legal`, `IR`, `Management`) was readable
+  through a grant. Each template now passes both apps one `defaultDenyEnv`
+  value, and `syncCopyDefaultsInvariant.test.ts` holds the two equal in the
+  evaluated templates. The policy revision's defaults digest is now the same in
+  both copies, so an answering-copy restart no longer draws a second raise from
+  the sync copy.
 - Search hits and the index's checks no longer take an empty answer from
   Microsoft's label lookup on its own. `extractSensitivityLabels` can answer
   with no label for hours after a file is labelled, so with a label blocked a
