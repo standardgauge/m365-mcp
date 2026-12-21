@@ -1,4 +1,4 @@
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { getTableClient } from '../storageClient.js';
 import { logAccess } from '../auditLog.js';
 import { GrantRefused, grantTenant } from '../indexGrants/config.js';
@@ -46,6 +46,8 @@ const OBJECT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 const CHANGE_ID = /^chg_[A-Za-z0-9_-]{32}$/;
 /** A call found still being worked on by another request this long after it started is taken over. */
 const OPEN_TAKEOVER_MS = 2 * 60_000;
+/** How many times a claim lost to another write is read and decided again. */
+const CLAIM_ATTEMPTS = 3;
 export const VOLUME_ALERT_MARKER = 'ALERT index changes unusual volume';
 
 export type ChangeTarget = { kind: 'mailbox'; owner: string } | { kind: 'site'; site: string } | { kind: 'item'; partition: PartitionRef; source: SourceRef; itemId: string };
@@ -290,10 +292,98 @@ async function noteVolume(tenantId: string, system: SystemCredential, changeId: 
 // ── Doing it ──
 
 /**
+ * The request that owns a call's row: the token it wrote there when it
+ * claimed it. Every later write to the row is made only while the row still
+ * carries the token, and against the ETag it was read with, so a request
+ * whose claim was taken over writes nothing more: it can't note a second
+ * clear, nor turn a call another request has kept back into `retry`.
+ */
+class ChangeOwner {
+  constructor(
+    private readonly client: Awaited<ReturnType<typeof table>>,
+    private readonly tenantId: string,
+    private readonly changeId: string,
+    readonly token: string,
+  ) {}
+
+  /**
+   * Merge `fields` into the row while this request still owns it. Throws
+   * ChangeRefused(`unavailable`) when another request has taken it over, or
+   * the row can't be read or written. Writes nothing, and answers, when
+   * `unless` holds for the row as read.
+   */
+  async write(fields: Record<string, unknown>, unless?: (row: ChangeEntity) => boolean): Promise<void> {
+    for (let attempt = 0; attempt < CLAIM_ATTEMPTS; attempt++) {
+      let row: ChangeEntity;
+      try {
+        row = (await this.client.getEntity<ChangeEntity>(this.tenantId, this.changeId)) as ChangeEntity;
+      } catch {
+        throw new ChangeRefused('unavailable', 'the call could not be recorded');
+      }
+      if (row.owner !== this.token) throw lostClaim();
+      if (unless?.(row)) return;
+      try {
+        await this.client.updateEntity({ partitionKey: this.tenantId, rowKey: this.changeId, ...fields }, 'Merge', { etag: row.etag });
+        return;
+      } catch (err) {
+        // Changed since it was read: read again, and stop if it is no longer this request's.
+        if (statusOf(err) === 412) continue;
+        throw new ChangeRefused('unavailable', 'the call could not be recorded');
+      }
+    }
+    throw lostClaim();
+  }
+
+  /**
+   * Whether the row, read now, names clear `requestId` among its results;
+   * null when the row or its results can't be read. How a write that failed
+   * is reconciled: it may have been stored all the same, so only a read says
+   * whether it landed.
+   */
+  async names(requestId: string): Promise<boolean | null> {
+    let row: ChangeEntity;
+    try {
+      row = (await this.client.getEntity<ChangeEntity>(this.tenantId, this.changeId)) as ChangeEntity;
+    } catch {
+      return null;
+    }
+    if (typeof row.results !== 'string') return null;
+    try {
+      const parsed = JSON.parse(row.results) as unknown;
+      if (!Array.isArray(parsed)) return null;
+      return parsed.some((r) => isObject(r) && r.requestId === requestId);
+    } catch {
+      return null;
+    }
+  }
+}
+
+/** Whether clear `requestId` is kept, read now; null when that can't be told. A voided id never can be. */
+async function clearKept(tenantId: string, requestId: string): Promise<boolean | null> {
+  try {
+    await getRequest(tenantId, requestId);
+    return true;
+  } catch (err) {
+    return statusOf(err) === 404 || (err instanceof GrantRefused && err.reason === 'released') ? false : null;
+  }
+}
+
+function lostClaim(): ChangeRefused {
+  return new ChangeRefused('unavailable', 'this request is being worked on; try again shortly');
+}
+
+/**
  * Take a call: record it, then do it, once. Answers its view. Throws
  * ChangeRefused for `request_id_reused`, for `unavailable` when the call
  * can't be recorded, a clear can't be kept, or another request is working on
  * it right now, and for anything the targets or limits refuse.
+ *
+ * A call is worked on by one request at a time. The first request creates
+ * its row as the owner. A retry of a call left `retry`, still `open` past
+ * OPEN_TAKEOVER_MS, or kept with a capped target to try again, claims the row
+ * before it does anything: it writes its own token against the ETag it read
+ * the row with. Of two retries that read the same row, one claim lands and
+ * the other is refused 412, reads the row again and is asked to come back.
  */
 export async function takeChange(system: SystemCredential, call: ChangeCall, now: number = Date.now()): Promise<ChangeView> {
   checkLimits(system, call);
@@ -301,6 +391,7 @@ export async function takeChange(system: SystemCredential, call: ChangeCall, now
   const changeId = changeIdFor(system.systemId, call.requestId);
   const digest = digestOf(call);
   const client = await table();
+  const owner = new ChangeOwner(client, tenantId, changeId, randomBytes(16).toString('base64url'));
 
   let prior: Array<TargetResult | null> = [];
   try {
@@ -314,11 +405,46 @@ export async function takeChange(system: SystemCredential, call: ChangeCall, now
       digest,
       createdAt: new Date(now).toISOString(),
       state: 'open',
+      owner: owner.token,
       results: '[]',
     });
     await noteVolume(tenantId, system, changeId, now);
   } catch (err) {
     if (statusOf(err) !== 409) throw new ChangeRefused('unavailable', 'the call could not be recorded');
+    const claimed = await claimChange(client, tenantId, changeId, system, digest, owner.token, now);
+    if (claimed === 'kept') return viewChange(system, changeId, now);
+    prior = claimed;
+  }
+
+  try {
+    await doChange(owner, tenantId, changeId, system, call, prior, now);
+  } catch (err) {
+    // Nobody is working on it any more: a retry carries on from what was noted. Not
+    // written once another request owns the call, so a state it moved on to stays, nor
+    // over kept, which a write whose answer was lost may still have left.
+    await owner.write({ state: 'retry' }, (row) => row.state === 'kept').catch(() => undefined);
+    throw err;
+  }
+  // Answered once the call is kept: failing to read it back leaves it kept, for a retry to read.
+  return viewChange(system, changeId, now);
+}
+
+/**
+ * Claim an existing call's row for this request, or answer `kept` when there
+ * is nothing left to do. Answers what earlier requests noted. Throws
+ * ChangeRefused when the request id was used for another call, another
+ * request is working on it, or the row can't be read.
+ */
+async function claimChange(
+  client: Awaited<ReturnType<typeof table>>,
+  tenantId: string,
+  changeId: string,
+  system: SystemCredential,
+  digest: string,
+  token: string,
+  now: number,
+): Promise<Array<TargetResult | null> | 'kept'> {
+  for (let attempt = 0; attempt < CLAIM_ATTEMPTS; attempt++) {
     let row: ChangeEntity;
     try {
       row = (await client.getEntity<ChangeEntity>(tenantId, changeId)) as ChangeEntity;
@@ -326,33 +452,33 @@ export async function takeChange(system: SystemCredential, call: ChangeCall, now
       throw new ChangeRefused('unavailable', 'the call could not be read');
     }
     if (row.digest !== digest || row.systemId !== system.systemId) throw new ChangeRefused('request_id_reused', 'this request id was used for a different call');
-    prior = readResults(row.results);
+    const prior = readResults(row.results);
     const capped = prior.some((r) => r !== null && 'capped' in r);
-    if (row.state === 'kept' && !capped) return viewChange(system, changeId, now);
+    if (row.state === 'kept' && !capped) return 'kept';
     // Another request is working on it now: ask the caller to come back, unless that one died part way.
-    if (row.state === 'open' && now - Date.parse(String(row.updatedAt ?? row.createdAt)) < OPEN_TAKEOVER_MS) {
-      throw new ChangeRefused('unavailable', 'this request is being worked on; try again shortly');
+    if (row.state === 'open' && now - Date.parse(String(row.updatedAt ?? row.createdAt)) < OPEN_TAKEOVER_MS) throw lostClaim();
+    try {
+      await client.updateEntity({ partitionKey: tenantId, rowKey: changeId, state: 'open', owner: token, updatedAt: new Date(now).toISOString() }, 'Merge', { etag: row.etag });
+      // The row is as read: what it noted is what this request carries on from.
+      return prior;
+    } catch (err) {
+      // Another request wrote first: read it again and decide again.
+      if (statusOf(err) === 412) continue;
+      throw new ChangeRefused('unavailable', 'the call could not be recorded');
     }
   }
-
-  try {
-    return await doChange(client, tenantId, changeId, system, call, prior, now);
-  } catch (err) {
-    // Nobody is working on it any more: a retry carries on from what was noted.
-    await client.updateEntity({ partitionKey: tenantId, rowKey: changeId, state: 'retry' }, 'Merge').catch(() => undefined);
-    throw err;
-  }
+  throw lostClaim();
 }
 
 async function doChange(
-  client: Awaited<ReturnType<typeof table>>,
+  owner: ChangeOwner,
   tenantId: string,
   changeId: string,
   system: SystemCredential,
   call: ChangeCall,
   prior: Array<TargetResult | null>,
   now: number,
-): Promise<ChangeView> {
+): Promise<void> {
   logAccess({
     tenantId,
     userId: system.systemId,
@@ -371,18 +497,12 @@ async function doChange(
     } catch {
       throw new ChangeRefused('unavailable', 'the check could not be kept');
     }
-    await client.updateEntity({ partitionKey: tenantId, rowKey: changeId, state: 'kept' }, 'Merge');
-    return viewChange(system, changeId, now);
+    await owner.write({ state: 'kept' });
+    return;
   }
 
   const results: Array<TargetResult | null> = call.targets.map((_t, i) => prior.at(i) ?? null);
-  const note = async (state: 'open' | 'retry' | 'kept'): Promise<void> => {
-    try {
-      await client.updateEntity({ partitionKey: tenantId, rowKey: changeId, results: JSON.stringify(results), state, updatedAt: new Date(now).toISOString() }, 'Merge');
-    } catch {
-      throw new ChangeRefused('unavailable', 'the call could not be recorded');
-    }
-  };
+  const note = (state: 'open' | 'retry' | 'kept'): Promise<void> => owner.write({ results: JSON.stringify(results), state, updatedAt: new Date(now).toISOString() });
   const requestedBy = { kind: 'system' as const, id: system.systemId };
   for (const [i, t] of call.targets.entries()) {
     const target = t as OptInTarget;
@@ -404,25 +524,46 @@ async function doChange(
       }
       // Noted before the clear is kept, so a retry finds this clear rather than keeping a second.
       results.splice(i, 1, result);
-      await note('open');
+      try {
+        await note('open');
+      } catch (err) {
+        // Given back only once the row, read again, shows the note didn't land: a note that
+        // failed may still have been stored, and a retry would keep the clear it names.
+        if (!('capped' in result) && result.slotAt !== undefined && (await owner.names(result.requestId)) === false) {
+          await abandonSlot(tenantId, target, result.slotAt, result.notBefore !== undefined ? result.requestId : null);
+        }
+        throw err;
+      }
     }
     if ('capped' in result) continue;
     // Keeps the clear, or finds it kept by an earlier try or by the call that opened its slot.
     try {
       await requestClear({ tenantId, kind: call.action, target, requestedBy, now, requestId: result.requestId, notBefore: result.notBefore });
     } catch (err) {
-      if (!(err instanceof GrantRefused && err.reason === 'try-again')) {
-        // The clear wasn't kept and its hold was let go, so its id is spent. Give back a slot this call
-        // took for it, and forget it, so a retry starts afresh.
-        if (result.slotAt !== undefined) await abandonSlot(tenantId, target, result.slotAt, result.notBefore !== undefined ? result.requestId : null);
+      // Whether the clear was kept is read, not assumed: a write that failed may still have been
+      // stored. Kept, it stays noted, so a retry answers it; so does a `try-again`, which wrote
+      // nothing and leaves the id good. Not known, it stays noted too: the retry's requestClear
+      // reads it again, finds the clear if it was kept, and is refused `released` if it can't be.
+      // Only a read showing it wasn't kept forgets it.
+      const kept = err instanceof GrantRefused && err.reason === 'try-again' ? undefined : await clearKept(tenantId, result.requestId);
+      if (kept === false) {
+        // Not kept: forget the id, so a retry starts afresh with a new one.
+        const spent = result;
         results.splice(i, 1, null);
-        await note('retry').catch(() => undefined);
+        const forgotten = await note('retry').then(
+          () => true,
+          async () => (await owner.names(spent.requestId)) === false,
+        );
+        // The slot is given back only when the call provably no longer names the clear. Anything
+        // not known leaves it counted: fewer rebuilds, never one uncounted.
+        if (forgotten && spent.slotAt !== undefined) {
+          await abandonSlot(tenantId, target, spent.slotAt, spent.notBefore !== undefined ? spent.requestId : null);
+        }
       }
       throw new ChangeRefused('unavailable', 'the clear could not be kept; nothing was ended or asked for it');
     }
   }
   await note('kept');
-  return viewChange(system, changeId, now);
 }
 
 /**

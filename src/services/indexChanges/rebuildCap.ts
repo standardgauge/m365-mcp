@@ -24,6 +24,10 @@ import type { IndexTarget, OptInTarget } from '../indexConsole/indexCalls.js';
  * A row this build can't read holds the partition, and a write lost to
  * another replica's (412 or 409) is read again and decided again, so two calls
  * can't both take the last slot.
+ *
+ * A call that joins a pending slot counts itself in on the row
+ * (`pendingJoins`) before it keeps anything, so the call that opened the slot
+ * can tell whether anyone else is relying on it before giving it back.
  */
 
 const TABLE = 'IndexRebuildCap';
@@ -57,6 +61,7 @@ interface CapEntity {
   heldAt?: unknown;
   pendingRequestId?: unknown;
   pendingAt?: unknown;
+  pendingJoins?: unknown;
 }
 
 export interface CapState {
@@ -68,6 +73,8 @@ export interface CapState {
   /** The clear waiting for a later slot, and when that slot is. */
   pendingRequestId: string | null;
   pendingAt: number | null;
+  /** How many calls other than its opener have joined the pending slot. */
+  pendingJoins: number;
 }
 
 function statusOf(err: unknown): number | undefined {
@@ -115,6 +122,8 @@ function readState(e: CapEntity, target: OptInTarget, now: number): CapState | n
   }
   if (e.held !== undefined && typeof e.held !== 'boolean') return null;
   const pendingAt = typeof e.pendingAt === 'string' && e.pendingAt !== '' ? Date.parse(e.pendingAt) : null;
+  const pendingJoins = e.pendingJoins === undefined || e.pendingJoins === '' ? 0 : Number(e.pendingJoins);
+  if (!Number.isInteger(pendingJoins) || pendingJoins < 0) return null;
   return {
     target,
     slots,
@@ -122,6 +131,7 @@ function readState(e: CapEntity, target: OptInTarget, now: number): CapState | n
     heldAt: typeof e.heldAt === 'string' && e.heldAt !== '' ? e.heldAt : null,
     pendingRequestId: typeof e.pendingRequestId === 'string' && e.pendingRequestId !== '' ? e.pendingRequestId : null,
     pendingAt: pendingAt !== null && !Number.isNaN(pendingAt) ? pendingAt : null,
+    pendingJoins,
   };
 }
 
@@ -161,6 +171,14 @@ export async function claimRebuild(tenantId: string, target: OptInTarget, makeRe
     if (row && !state) return { verdict: 'capped' };
     const decision = decide(state, now);
     if (decision.verdict === 'joined' && decision.requestId !== null) {
+      // Counted in against the row as read, so the opener can't give the slot back from under this call.
+      try {
+        await client.updateEntity({ ...entity, pendingJoins: String((state?.pendingJoins ?? 0) + 1) }, 'Merge', { etag: row?.etag });
+      } catch (err) {
+        const s = statusOf(err);
+        if (s === 409 || s === 412) continue;
+        throw err;
+      }
       return { verdict: 'joined', slotAt: decision.slotAt, requestId: decision.requestId, opened: false };
     }
     if (decision.verdict === 'capped' && state?.held) return decision;
@@ -169,14 +187,14 @@ export async function claimRebuild(tenantId: string, target: OptInTarget, makeRe
     let next: CapEntity;
     let answer: CapVerdict;
     if (decision.verdict === 'capped') {
-      next = { ...entity, slots: JSON.stringify(slots), held: true, heldAt: new Date(now).toISOString(), pendingRequestId: '', pendingAt: '' };
+      next = { ...entity, slots: JSON.stringify(slots), held: true, heldAt: new Date(now).toISOString(), pendingRequestId: '', pendingAt: '', pendingJoins: '' };
       answer = decision;
     } else if (decision.verdict === 'now') {
-      next = { ...entity, slots: JSON.stringify([...slots, now]), held: false, heldAt: '', pendingRequestId: '', pendingAt: '' };
+      next = { ...entity, slots: JSON.stringify([...slots, now]), held: false, heldAt: '', pendingRequestId: '', pendingAt: '', pendingJoins: '' };
       answer = decision;
     } else {
       const requestId = makeRequestId();
-      next = { ...entity, slots: JSON.stringify([...slots, decision.slotAt]), held: false, heldAt: '', pendingRequestId: requestId, pendingAt: new Date(decision.slotAt).toISOString() };
+      next = { ...entity, slots: JSON.stringify([...slots, decision.slotAt]), held: false, heldAt: '', pendingRequestId: requestId, pendingAt: new Date(decision.slotAt).toISOString(), pendingJoins: '0' };
       answer = { verdict: 'joined', slotAt: decision.slotAt, requestId, opened: true };
     }
     try {
@@ -199,8 +217,11 @@ export async function claimRebuild(tenantId: string, target: OptInTarget, makeRe
 /**
  * Give back a slot this call took and then couldn't keep a clear for: the
  * rebuild was never asked, so it doesn't count, and a pending slot it opened
- * under `requestId` is no longer one to join. Best effort; a slot left
- * counted errs on the side of fewer rebuilds.
+ * under `requestId` is no longer one to join. A pending slot is given back
+ * only while it is still the pending one and no other call has joined it: a
+ * call that joined may already have kept the clear, which would then go
+ * uncounted. Best effort; a slot left counted errs on the side of fewer
+ * rebuilds.
  */
 export async function abandonSlot(tenantId: string, target: OptInTarget, slotAt: number, requestId: string | null): Promise<void> {
   try {
@@ -208,12 +229,13 @@ export async function abandonSlot(tenantId: string, target: OptInTarget, slotAt:
     const row = (await client.getEntity<CapEntity>(tenantId, rowKeyOf(target))) as CapEntity;
     const state = readState(row, target, slotAt);
     if (!state || state.held) return;
+    if (requestId !== null && (state.pendingRequestId !== requestId || state.pendingJoins > 0)) return;
     const slots = [...state.slots];
     const at = slots.lastIndexOf(slotAt);
     if (at >= 0) slots.splice(at, 1);
-    const pending = requestId !== null && state.pendingRequestId === requestId;
+    // Against the ETag it was read with: a call joining since then makes this a 412, and the slot stays.
     await client.updateEntity(
-      { partitionKey: tenantId, rowKey: rowKeyOf(target), slots: JSON.stringify(slots), ...(pending ? { pendingRequestId: '', pendingAt: '' } : {}) },
+      { partitionKey: tenantId, rowKey: rowKeyOf(target), slots: JSON.stringify(slots), ...(requestId !== null ? { pendingRequestId: '', pendingAt: '', pendingJoins: '' } : {}) },
       'Merge',
       { etag: row.etag },
     );

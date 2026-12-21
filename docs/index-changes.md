@@ -53,6 +53,25 @@ its own. The body is at most 256 KB.
 work once, and answers what that work's state is now. The same request id
 with a different body is refused, `409 request_id_reused`.
 
+One request works on a call at a time. A retry of a call that failed part
+way, or that a request started more than two minutes ago and hasn't finished,
+first claims the call's record against the version it read. Of two retries
+at once, one claims it and carries on from what the failed try noted; the
+other answers `503 unavailable` and, retried, finds the same call. A request
+whose call was claimed from under it writes nothing more to it, so a call is
+never cleared twice or set back from kept. A write that fails may still have
+been stored, so nothing is undone on a failure alone: a rebuild slot given
+back, a clear's request id forgotten or its hold let go. The request reads
+again first and undoes only what that read proves didn't land. Anything it
+can't tell stays as it is: the slot counted, the id noted on the call, the
+target held. The retry reads the clear again under that id and either finds
+it kept or, once its hold has been let go, starts again with a new one. A
+hold is let go only after its request id has been voided, on the same row the
+request would be kept on (`docs/index-console.md`, "Clearing"), so a retry
+keeping the request and the retry loop letting its hold go can't both happen. A call is answered only once it is kept: if reading it
+back for the answer fails, the request answers `503 unavailable`, the call
+stays kept, and a retry answers it without doing anything again.
+
 ### Answers
 
 Every answer carries the call's `changeId`, which `GET
@@ -205,7 +224,11 @@ index a clear; the index counts nothing.
   retry of a capped call with the same request id goes through after the
   release.
 - A row the cap can't read holds the partition. A slot is counted before
-  anything is kept or sent, and given back if the clear can't be kept.
+  anything is kept or sent, and given back only when reading again shows no
+  clear was kept or noted for it. A call
+  joining a later slot counts itself in on the row first, and a later slot
+  another call has joined is never given back, since that call may already
+  have kept the clear; it stays counted.
 
 Someone who steals a credential can't see anything. They can force keyword
 answers for what it names, and rebuild cost up to these caps.

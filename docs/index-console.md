@@ -116,9 +116,10 @@ happens:
    a hold covers, a rebuild included, until the hold is released. A hold
    refuses with `held` and keeps the grant.
 2. The request is written to `IndexRequests` before anything is ended or
-   sent, so a crash, a restart or a failure part way doesn't lose it. If it
-   can't be written, the hold is let go, nothing has been ended or asked, and
-   the console says so.
+   sent, so a crash, a restart or a failure part way doesn't lose it. If a
+   read shows it wasn't written, nothing has been ended or asked, the console
+   says so, and the hold is let go as below. If whether it was written can't
+   be told, the hold stays.
 3. A stop is this server's next. The grants it covers are ended in this
    server's own stop record and the sites it covers are removed, so the sync
    copy stops reading for good, whatever the index does. If that fails part
@@ -140,7 +141,14 @@ happens:
      of target.
 
 A hold left without a waiting request behind it, because its release or its
-request couldn't be written, is released by the minute's retry round.
+request couldn't be written, is released by the minute's retry round once it
+is two minutes old. A hold is never let go while a request might still be
+kept under its id: first a void row is created in `IndexRequests` under the
+request's own key, and only then is the release written. A row is created
+there only where none is, so the void and the request exclude each other.
+If the request lands first, the void is refused and the hold stays with the
+request. If the void lands first, a later try of that request id is refused
+`released` and starts again under a new id.
 
 The console shows each clear with the count before, the count after, and when
 the last backup still holding the data expires.
