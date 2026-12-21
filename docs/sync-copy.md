@@ -126,18 +126,37 @@ az identity show --resource-group <rg> --name <appName>-sync --query principalId
 
 The deploy workflow updates images and never applies Bicep, so an existing
 install turns the copy on by applying its template once with
-`syncCopy=true` and `mcpIndexGrantKey` set to a new key (`openssl rand -hex
-32`, not either session store key). Keep the key with the deployment's other
-secrets and pass the same value on every later apply: a different value is
-written as a new secret version, the sync copy follows it, and every stored
-grant and change feed cursor stops decrypting. The template doesn't yet set
-the grant registration's settings (`MCP_INDEX_GRANT_CLIENT_ID`,
-`MCP_INDEX_GRANT_CLIENT_SECRET`, `MCP_INDEX_MAIL_WINDOW_DAYS`, `AZURE_TENANT_ID`)
-on the sync copy, so until it does a grant can't be opened there. To roll the sync copy forward with each deploy after that,
-set the repository variable `SYNC_COPY_APP_NAME` to its app name. The deploy
-then moves it to the same image once the answering app has passed its smoke,
-and waits until its new revision reports healthy. With the variable unset,
-the deploy doesn't touch it.
+`syncCopy=true` and these parameters:
+
+- `mcpIndexGrantKey`, a new key (`openssl rand -hex 32`, not either session
+  store key). Keep the key with the deployment's other secrets and pass the
+  same value on every later apply: a different value is written as a new
+  secret version, the sync copy follows it, and every stored grant and change
+  feed cursor stops decrypting.
+- `mcpIndexGrantClientId` and `mcpIndexGrantClientSecret`, the grant
+  registration's client id and secret. It is its own app registration, not
+  the answering app's ([index grants, Settings](index-grants.md#settings)).
+- `mcpIndexMailWindowDays`, from 1 to 3650.
+- Optionally `mcpIndexGrantDailyOperations`.
+
+`azureTenantId` is already passed for the answering app and reaches the sync
+copy as `AZURE_TENANT_ID`.
+
+A deployment that turned the copy on before the template set the grant
+registration has a sync copy without `MCP_INDEX_GRANT_CLIENT_ID`,
+`MCP_INDEX_GRANT_CLIENT_SECRET` or `MCP_INDEX_MAIL_WINDOW_DAYS`. The image
+now refuses to start without them, so reapply the template with the three
+new parameters above **before** the sync copy's next image roll. If the
+deploy rolls it first, its new revision never reports healthy and the deploy
+fails after waiting 300 seconds for it; applying the template then brings it
+back. The template refuses to apply with `syncCopy` on and any of the three
+missing, so a reapply that leaves one out fails before it changes anything.
+
+To roll the sync copy forward with each deploy after that, set the repository
+variable `SYNC_COPY_APP_NAME` to its app name. The deploy then moves it to the
+same image once the answering app has passed its smoke, and waits until its
+new revision reports healthy. With the variable unset, the deploy doesn't
+touch it.
 
 It costs one always-on replica at 0.5 vCPU and 1 GiB.
 
