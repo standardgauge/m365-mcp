@@ -1,14 +1,15 @@
 /**
- * The sync loop's two controls, kept in table IndexSyncControl
+ * The sync loop's two controls, each in a table of its own
  * (docs/index-sync.md):
  *
- *  - **The firm-wide off switch.** One row. While it says `stopped`, the loop
+ *  - **The firm-wide off switch,** in table IndexSyncControl. One row. While
+ *    it says `stopped`, the loop
  *    reads nothing and calls nothing: every step reads the row first, so
  *    setting it stops the loop at its next step, not at its next restart. A
  *    row that can't be read, or says anything else, counts as stopped. The
  *    table is not in the settings snapshots, so restoring settings can't turn
  *    the loop back on.
- *  - **The full-resync cap.** A walk of a folder from the start reads all of
+ *  - **The full-resync cap,** in table IndexSyncResyncCap. A walk of a folder from the start reads all of
  *    it again. The index asks for one by handing out a folder with no cursor,
  *    and a misbehaving index could do that on every handing out. So each
  *    folder may be walked from the start at most once an hour and three times
@@ -16,14 +17,23 @@
  *    the folder until an operator releases it by deleting its row, and logs
  *    an alert.
  *
- * The sync copy writes the cap rows and only reads the switch. Operators set
- * the switch, and release a held folder, in storage (docs/index-sync.md).
+ * The sync copy writes the cap rows and only reads the switch. The two are in
+ * separate tables so that holds in storage, not just in this file: the sync
+ * copy's storage identity has Contributor on the cap table and only Reader on
+ * the switch table (infra/sync-tables.json), so the workload the switch stops
+ * can't delete or overwrite it, and in sync mode storageClient.ts refuses a
+ * write to a read-only table before it is sent. Operators set the switch, and
+ * release a held folder, in storage (docs/index-sync.md).
  */
 
 import { createHash } from 'node:crypto';
 import { getTableClient } from '../storageClient.js';
+import { isSyncMode } from '../syncTables.js';
 
-export const CONTROL_TABLE = 'IndexSyncControl';
+/** The firm-wide switch. Read-only to the sync copy. */
+export const SWITCH_TABLE = 'IndexSyncControl';
+/** The full-resync cap's rows, which the sync copy writes. */
+export const RESYNC_CAP_TABLE = 'IndexSyncResyncCap';
 
 const SWITCH_PARTITION = 'switch';
 const SWITCH_ROW = 'firm';
@@ -40,24 +50,24 @@ function statusOf(err: unknown): number | undefined {
   return (err as { statusCode?: number } | null)?.statusCode;
 }
 
-let tableReady = false;
+const tablesReady = new Set<string>();
 
-async function table() {
-  const client = getTableClient(CONTROL_TABLE);
-  if (!tableReady) {
+async function table(name: string) {
+  const client = getTableClient(name);
+  if (!tablesReady.has(name)) {
     try {
       await client.createTable();
     } catch (err) {
       if (statusOf(err) !== 409) throw err;
     }
-    tableReady = true;
+    tablesReady.add(name);
   }
   return client;
 }
 
-/** Test hook: forget that the table was created. */
+/** Test hook: forget that the tables were created. */
 export function resetControlForTests(): void {
-  tableReady = false;
+  tablesReady.clear();
 }
 
 // ── The switch ──
@@ -67,20 +77,28 @@ export type SwitchState = 'running' | 'stopped';
 /**
  * The firm-wide switch. No row means running: the loop is already off unless
  * a deployment turned it on, and the switch exists to stop it. Anything that
- * isn't a readable `running`, including a storage failure, is stopped.
+ * isn't a readable `running`, including a storage failure or a missing table,
+ * is stopped.
  */
 export async function readSwitch(): Promise<SwitchState> {
   try {
-    const row = await (await table()).getEntity<{ state?: unknown }>(SWITCH_PARTITION, SWITCH_ROW);
+    const row = await (await table(SWITCH_TABLE)).getEntity<{ state?: unknown }>(SWITCH_PARTITION, SWITCH_ROW);
     return row.state === 'running' ? 'running' : 'stopped';
   } catch (err) {
-    return statusOf(err) === 404 ? 'running' : 'stopped';
+    // A missing table is also a 404, but only a missing row is the "never set" case.
+    const missingTable = (err as { code?: unknown } | null)?.code === 'TableNotFound';
+    return statusOf(err) === 404 && !missingTable ? 'running' : 'stopped';
   }
 }
 
-/** Set the switch. For operators' tooling and tests; the sync copy never calls it. */
+/**
+ * Set the switch. For operators' tooling and tests. Refused in the sync copy,
+ * which is what the switch stops; its storage identity can only read the
+ * table anyway.
+ */
 export async function writeSwitch(state: SwitchState, by: string, now: number = Date.now()): Promise<void> {
-  await (await table()).upsertEntity({ partitionKey: SWITCH_PARTITION, rowKey: SWITCH_ROW, state, by, at: new Date(now).toISOString() }, 'Replace');
+  if (isSyncMode()) throw new Error(`The sync copy may not set its own switch: ${SWITCH_TABLE} is read-only to it`);
+  await (await table(SWITCH_TABLE)).upsertEntity({ partitionKey: SWITCH_PARTITION, rowKey: SWITCH_ROW, state, by, at: new Date(now).toISOString() }, 'Replace');
 }
 
 // ── The full-resync cap ──
@@ -130,7 +148,7 @@ export async function claimFullWalk(scope: WalkScope, now: number = Date.now()):
   let client;
   let row: CapRow | null = null;
   try {
-    client = await table();
+    client = await table(RESYNC_CAP_TABLE);
     row = await client.getEntity<CapRow>(partitionKeyOf(scope), rowKeyOf(scope));
   } catch (err) {
     if (statusOf(err) !== 404 || !client) return 'wait';
@@ -145,7 +163,7 @@ export async function claimFullWalk(scope: WalkScope, now: number = Date.now()):
       const held = { ...entity, walks: JSON.stringify(walks), held: true, heldAt: new Date(now).toISOString() };
       if (row?.etag) await client.updateEntity(held, 'Replace', { etag: row.etag });
       else await client.createEntity(held);
-      console.error(`${RESYNC_HELD_MARKER}: a folder was asked to be walked from the start a fourth time in 24 hours; release it by deleting its row in ${CONTROL_TABLE}`);
+      console.error(`${RESYNC_HELD_MARKER}: a folder was asked to be walked from the start a fourth time in 24 hours; release it by deleting its row in ${RESYNC_CAP_TABLE}`);
       return 'held';
     }
     const next = { ...entity, walks: JSON.stringify([...walks, now]), held: false };

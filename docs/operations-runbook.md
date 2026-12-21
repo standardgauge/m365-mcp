@@ -158,7 +158,7 @@ ContainerAppConsoleLogs_CL
 | where Log_s has "ALERT index full resync held" or Log_s has "ALERT index sync loop not started"
 ```
 
-A held folder waits for an operator to delete its row
+A held folder waits for an operator to delete its row in `IndexSyncResyncCap`
 ([the full-resync cap](index-sync.md#the-full-resync-cap)). A loop that didn't
 start is turned on but couldn't confirm the index writer's address is private;
 it tries again every minute. To stop the loop for the whole firm, set the

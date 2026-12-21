@@ -3,7 +3,8 @@
  * (services/indexSync, changeFeed/mailSources.ts, indexGrants).
  *
  *  - The firm-wide switch: no row is running, `stopped` and anything
- *    unreadable stop the loop.
+ *    unreadable stop the loop. It is in a table of its own that the sync copy
+ *    can only read, so the workload it stops can't delete or rewrite it.
  *  - The full-resync cap: once an hour, three in 24 hours, then held until an
  *    operator deletes the row. A storage failure never starts an uncounted walk.
  *  - The folder list: every whole-source rule applied, nothing read inside an
@@ -30,7 +31,9 @@ import { setMailConfig } from '../services/userMailConfig.js';
 import { endedGrantOwners } from '../services/indexGrants/grantStore.js';
 import { restrictToOwnMail } from '../services/indexGrants/grantUse.js';
 import { writeStop } from '../services/indexGrants/stopRecord.js';
-import { claimFullWalk, CONTROL_TABLE, readSwitch, resetControlForTests, RESYNC_HELD_MARKER, writeSwitch } from '../services/indexSync/control.js';
+import { claimFullWalk, readSwitch, resetControlForTests, RESYNC_CAP_TABLE, RESYNC_HELD_MARKER, SWITCH_TABLE, writeSwitch } from '../services/indexSync/control.js';
+import { getTableClient } from '../services/storageClient.js';
+import { SYNC_READ_TABLES, SYNC_READ_WRITE_TABLES, SyncTableReadOnly } from '../services/syncTables.js';
 import { parseWork, WriterClient } from '../services/indexSync/writer.js';
 
 const TENANT = 'tenant-a';
@@ -59,12 +62,53 @@ describe('the firm-wide switch', () => {
   it('is stopped when the row can\'t be read or says anything else', async () => {
     await writeSwitch('running', 'op');
     memoryTables.beforeGet = (t) => {
-      if (t === CONTROL_TABLE) throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
+      if (t === SWITCH_TABLE) throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
     };
     expect(await readSwitch()).toBe('stopped');
     memoryTables.beforeGet = null;
-    for (const row of memoryTables.table(CONTROL_TABLE).values()) row.state = 'paused';
+    for (const row of memoryTables.table(SWITCH_TABLE).values()) row.state = 'paused';
     expect(await readSwitch()).toBe('stopped');
+  });
+
+  it('is stopped when its table is missing, as in a sync copy whose template predates it', async () => {
+    process.env.MCP_RUN_MODE = 'sync';
+    expect(await readSwitch()).toBe('stopped');
+    memoryTables.createTables([SWITCH_TABLE]);
+    expect(await readSwitch()).toBe('running');
+  });
+
+  it('is read-only to the sync copy, which can\'t delete or overwrite its own stop', async () => {
+    // Its own table, on the read list: the storage identity gets Reader on it, not Contributor.
+    expect(SWITCH_TABLE).not.toBe(RESYNC_CAP_TABLE);
+    expect(SYNC_READ_TABLES as readonly string[]).toContain(SWITCH_TABLE);
+    expect(SYNC_READ_WRITE_TABLES as readonly string[]).not.toContain(SWITCH_TABLE);
+
+    await writeSwitch('stopped', 'operator@contoso.com');
+    process.env.MCP_RUN_MODE = 'sync';
+    await expect(writeSwitch('running', 'sync')).rejects.toThrow(/may not set its own switch/);
+    const client = getTableClient(SWITCH_TABLE);
+    const row = { partitionKey: 'switch', rowKey: 'firm', state: 'running' };
+    await expect(client.deleteEntity('switch', 'firm')).rejects.toThrow(SyncTableReadOnly);
+    await expect(client.upsertEntity(row, 'Replace')).rejects.toThrow(SyncTableReadOnly);
+    await expect(client.updateEntity(row, 'Merge')).rejects.toThrow(SyncTableReadOnly);
+    await expect(client.createEntity({ ...row, rowKey: 'other' })).rejects.toThrow(SyncTableReadOnly);
+    await expect(client.submitTransaction([['delete', row]])).rejects.toThrow(SyncTableReadOnly);
+    await expect(client.deleteTable()).rejects.toThrow(SyncTableReadOnly);
+    // Still stopped, and still readable.
+    expect(await readSwitch()).toBe('stopped');
+  });
+
+  it('is never written by the sync copy counting its walks', async () => {
+    const written = new Set<string>();
+    memoryTables.createTables([SWITCH_TABLE, RESYNC_CAP_TABLE]);
+    memoryTables.beforeWrite = (t) => void written.add(t);
+    process.env.MCP_RUN_MODE = 'sync';
+    const scope = { partition: `mailbox:${OWNER}`, source: 'mail_folder:inbox' };
+    expect(await readSwitch()).toBe('running');
+    for (const h of [0, 1, 2]) expect(await claimFullWalk(scope, T0 + h * HOUR)).toBe('allowed');
+    jest.spyOn(console, 'error').mockImplementationOnce(() => undefined);
+    expect(await claimFullWalk(scope, T0 + 3 * HOUR)).toBe('held');
+    expect([...written]).toEqual([RESYNC_CAP_TABLE]);
   });
 });
 
@@ -84,8 +128,8 @@ describe('the full-resync cap', () => {
     // Another folder isn't affected.
     expect(await claimFullWalk({ ...scope, source: 'mail_folder:other' }, T0 + 3 * HOUR)).toBe('allowed');
     // The operator releases it by deleting its row.
-    const held = memoryTables.rows(CONTROL_TABLE).find((r) => r.held === true)!;
-    memoryTables.table(CONTROL_TABLE).delete(`${held.partitionKey}\u0000${held.rowKey}`);
+    const held = memoryTables.rows(RESYNC_CAP_TABLE).find((r) => r.held === true)!;
+    memoryTables.table(RESYNC_CAP_TABLE).delete(`${held.partitionKey}\u0000${held.rowKey}`);
     expect(await claimFullWalk(scope, T0 + 30 * HOUR)).toBe('allowed');
     errors.mockRestore();
   });
@@ -97,12 +141,12 @@ describe('the full-resync cap', () => {
 
   it('never starts a walk it couldn\'t count', async () => {
     memoryTables.beforeWrite = (t) => {
-      if (t === CONTROL_TABLE) throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
+      if (t === RESYNC_CAP_TABLE) throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
     };
     expect(await claimFullWalk(scope, T0)).toBe('wait');
     memoryTables.beforeWrite = null;
     memoryTables.beforeGet = (t) => {
-      if (t === CONTROL_TABLE) throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
+      if (t === RESYNC_CAP_TABLE) throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
     };
     expect(await claimFullWalk(scope, T0)).toBe('wait');
   });

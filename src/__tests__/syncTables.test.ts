@@ -19,7 +19,7 @@ process.env.AZURE_STORAGE_CONNECTION_STRING = 'UseDevelopmentStorage=true';
 
 import { memoryTables } from './fixtures/memoryTables';
 import { getTableClient, getTableServiceClient } from '../services/storageClient.js';
-import { isSyncMode, SyncTableRefused, SYNC_READ_TABLES, SYNC_READ_WRITE_TABLES } from '../services/syncTables.js';
+import { isSyncMode, SyncTableReadOnly, SyncTableRefused, SYNC_READ_TABLES, SYNC_READ_WRITE_TABLES } from '../services/syncTables.js';
 
 interface Check {
   READ_TABLES: string[];
@@ -77,6 +77,27 @@ describe('Table Storage in sync mode', () => {
     memoryTables.createTables(['IndexGrantUsage']);
     await getTableClient('IndexGrantUsage').createEntity({ partitionKey: 'p', rowKey: 'r' });
     expect(memoryTables.rows('IndexGrantUsage')).toHaveLength(1);
+  });
+
+  it('refuses a write to a table it may only read, before it is sent, and still reads it', async () => {
+    process.env.MCP_RUN_MODE = 'sync';
+    memoryTables.createTables([...SYNC_READ_TABLES]);
+    const sent: string[] = [];
+    memoryTables.beforeWrite = (t) => void sent.push(t);
+    const row = { partitionKey: 'p', rowKey: 'r' };
+    for (const t of SYNC_READ_TABLES) {
+      const client = getTableClient(t);
+      await expect(client.createEntity(row)).rejects.toThrow(SyncTableReadOnly);
+      await expect(client.upsertEntity(row)).rejects.toThrow(SyncTableReadOnly);
+      await expect(client.updateEntity(row)).rejects.toThrow(SyncTableReadOnly);
+      await expect(client.deleteEntity('p', 'r')).rejects.toThrow(SyncTableReadOnly);
+      await expect(client.submitTransaction([['create', row]])).rejects.toThrow(SyncTableReadOnly);
+      await expect(client.deleteTable()).rejects.toThrow(SyncTableReadOnly);
+      await expect(client.setAccessPolicy([])).rejects.toThrow(SyncTableReadOnly);
+      await expect(client.getEntity('p', 'r')).rejects.toMatchObject({ statusCode: 404 });
+    }
+    memoryTables.beforeWrite = null;
+    expect(sent).toEqual([]);
   });
 
   it('holds an unknown run mode to the list too', () => {

@@ -874,6 +874,12 @@
     },
     {
       "apiVersion": "2023-01-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/IndexSyncControl",
+      "name": "stm365mcp/default/IndexSyncControl",
+      "type": "Microsoft.Storage/storageAccounts/tableServices/tables"
+    },
+    {
+      "apiVersion": "2023-01-01",
       "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/IndexGrants",
       "name": "stm365mcp/default/IndexGrants",
       "type": "Microsoft.Storage/storageAccounts/tableServices/tables"
@@ -922,8 +928,8 @@
     },
     {
       "apiVersion": "2023-01-01",
-      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/IndexSyncControl",
-      "name": "stm365mcp/default/IndexSyncControl",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/IndexSyncResyncCap",
+      "name": "stm365mcp/default/IndexSyncResyncCap",
       "type": "Microsoft.Storage/storageAccounts/tableServices/tables"
     },
     {
@@ -985,6 +991,17 @@
       "apiVersion": "2022-04-01",
       "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/UserServiceOverrides/providers/Microsoft.Authorization/roleAssignments/64012512-db66-5e42-98dd-c6d63d9ecf7c",
       "name": "64012512-db66-5e42-98dd-c6d63d9ecf7c",
+      "properties": {
+        "principalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-sync-storage', '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal",
+        "roleDefinitionId": "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/76199698-9eea-4c19-bc75-cec21354c6b6"
+      },
+      "type": "Microsoft.Authorization/roleAssignments"
+    },
+    {
+      "apiVersion": "2022-04-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/IndexSyncControl/providers/Microsoft.Authorization/roleAssignments/09290279-17d7-527f-a096-18eef904cf65",
+      "name": "09290279-17d7-527f-a096-18eef904cf65",
       "properties": {
         "principalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-sync-storage', '2023-01-31').principalId]",
         "principalType": "ServicePrincipal",
@@ -1082,8 +1099,8 @@
     },
     {
       "apiVersion": "2022-04-01",
-      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/IndexSyncControl/providers/Microsoft.Authorization/roleAssignments/4b53ee3f-82dd-540f-8422-31c47a8beb08",
-      "name": "4b53ee3f-82dd-540f-8422-31c47a8beb08",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stm365mcp/tableServices/default/tables/IndexSyncResyncCap/providers/Microsoft.Authorization/roleAssignments/f246897f-aebf-5a3a-89bd-177431208c0f",
+      "name": "f246897f-aebf-5a3a-89bd-177431208c0f",
       "properties": {
         "principalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-sync-storage', '2023-01-31').principalId]",
         "principalType": "ServicePrincipal",

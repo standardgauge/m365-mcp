@@ -41,8 +41,10 @@ forward on its image alone.
   then held until an operator releases it. At most two Graph requests per
   mailbox are in flight across replicas, now including the folder list, batch
   read and batch check. A firm-wide switch in the new `IndexSyncControl` table
-  stops it at its next step; the templates create the table with `syncCopy`
-  on. Mailbox writes carry no tag entries. Shared sites aren't read. With the
+  stops it at its next step. The sync copy can only read that table, so it
+  can't clear its own stop; the full-resync counts it writes are in a
+  separate `IndexSyncResyncCap` table. The templates create both with
+  `syncCopy` on. Mailbox writes carry no tag entries. Shared sites aren't read. With the
   setting off nothing changes.
 - Tags for `search_by_meaning` ([docs/search-by-meaning-tags.md](docs/search-by-meaning-tags.md)),
   off unless `SEARCH_BY_MEANING_TAGS_ENABLED=true`. A firm keeps a SharePoint
