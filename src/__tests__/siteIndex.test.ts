@@ -762,7 +762,8 @@ describe('only the chosen site, and only reads', () => {
       ]);
       const cycle = await startSiteCycle({ tenantId: TENANT, now });
       const before = graphCalls().length;
-      expect(await refusal(cycle.openSite(CHOSEN))).toBe('path-refused');
+      // The link leaves the drive list, so it is refused before restrictToSite would have to.
+      expect(await refusal(cycle.openSite(CHOSEN))).toBe('record-unavailable');
       expect(graphCalls().slice(before).some((c) => c.path.includes(OTHER))).toBe(false);
     });
 
@@ -827,6 +828,46 @@ describe('only the chosen site, and only reads', () => {
       ['index.site_open', `site:${CHOSEN}`],
       ['index.site_changes', `site:${CHOSEN}/drive:${DRIVE}`],
     ]));
+  });
+});
+
+describe('the site\'s drive list is read in full', () => {
+  const page = (token: string) => `https://graph.microsoft.com/v1.0/sites/${encodeURIComponent(CHOSEN)}/drives?$skiptoken=${token}`;
+
+  it('follows every next link, so a library on a later page is indexed', async () => {
+    tenant.drivePages = new Map<string, unknown>([
+      ['', { value: [{ id: DRIVE }], '@odata.nextLink': page('2') }],
+      ['2', { value: [{ id: 'drive-later' }], '@odata.nextLink': page('3') }],
+      ['3', { value: [{ id: 'drive-last' }] }],
+    ]);
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    const site = await cycle.openSite(CHOSEN);
+    expect(site.driveIds).toEqual([DRIVE, 'drive-later', 'drive-last']);
+    expect(tenant.calls.filter((c) => c.path === `/sites/${CHOSEN}/drives`)).toHaveLength(3);
+    expect((await site.readChanges({ driveId: 'drive-last' })).changes.map((c) => c.id)).toEqual(['f1']);
+  });
+
+  it.each([
+    ['a page without a value list', new Map<string, unknown>([['', { '@odata.context': 'x' }]])],
+    ['a later page without a value list', new Map<string, unknown>([['', { value: [{ id: DRIVE }], '@odata.nextLink': page('2') }], ['2', {}]])],
+    ['a value that is not a list', new Map<string, unknown>([['', { value: { id: DRIVE } }]])],
+    ['a drive without an id', new Map<string, unknown>([['', { value: [{ id: DRIVE }, { name: 'x' }] }]])],
+    ['a next link that is not a string', new Map<string, unknown>([['', { value: [{ id: DRIVE }], '@odata.nextLink': 7 }]])],
+    ['a next link off Graph v1.0', new Map<string, unknown>([['', { value: [{ id: DRIVE }], '@odata.nextLink': `https://graph.microsoft.com/beta/sites/${CHOSEN}/drives?$skiptoken=2` }]])],
+    ['a next link that leaves the drive list', new Map<string, unknown>([['', { value: [{ id: DRIVE }], '@odata.nextLink': `https://graph.microsoft.com/v1.0/sites/${encodeURIComponent(CHOSEN)}?$skiptoken=2` }]])],
+    ['a next link that repeats a page', new Map<string, unknown>([['', { value: [{ id: DRIVE }], '@odata.nextLink': page('2') }], ['2', { value: [], '@odata.nextLink': page('2') }]])],
+  ])('refuses the site on %s', async (_name, pages) => {
+    tenant.drivePages = pages;
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    expect(await refusal(cycle.openSite(CHOSEN))).toBe('record-unavailable');
+  });
+
+  it('refuses the site when the walk runs out of pages, without reading past it', async () => {
+    tenant.drivePages = new Map<string, unknown>([['', { value: [{ id: DRIVE }], '@odata.nextLink': page('1') }]]);
+    for (let i = 1; i <= 60; i++) tenant.drivePages.set(String(i), { value: [{ id: `d${i}` }], '@odata.nextLink': page(String(i + 1)) });
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    expect(await refusal(cycle.openSite(CHOSEN))).toBe('record-unavailable');
+    expect(tenant.calls.filter((c) => c.path === `/sites/${CHOSEN}/drives`)).toHaveLength(50);
   });
 });
 

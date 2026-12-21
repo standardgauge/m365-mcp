@@ -26,6 +26,7 @@ process.env.AZURE_TENANT_ID = 'tenant-a';
 import { memoryTables } from './fixtures/memoryTables';
 import { ChangeFeedRefused } from '../services/changeFeed/config.js';
 import { listMailSources } from '../services/changeFeed/mailSources.js';
+import { recentMail } from '../services/changeFeed/recentMail.js';
 import { addGlobalDenyEntry } from '../services/denyList.js';
 import { setMailConfig } from '../services/userMailConfig.js';
 import { endedGrantOwners } from '../services/indexGrants/grantStore.js';
@@ -638,5 +639,112 @@ describe('answers from the index', () => {
     const fields = { partition: { kind: 'mailbox' as const, owner: OWNER }, epoch: 1, optInRecord: 1, lease: 'l', policyRevision: 0 };
     expect(await client.write(fields, { source: { kind: 'mail_folder', folderId: 'f' }, fromCursor: null, cursor: 'c', more: false, tags: null, items: [] }))
       .toEqual({ ok: false, refusal: { code: 'tag_list_stale', kind: 'refused', newest: { number: 3, digest: 'abcdefghijklmnop' } } });
+  });
+
+  it('a presence answer names only items asked about, in the order asked', async () => {
+    const fields = { partition: { kind: 'mailbox' as const, owner: OWNER }, epoch: 1, optInRecord: 1, lease: 'l', policyRevision: 0 };
+    const item = (folderId: string, itemId: string) => ({ source: { kind: 'mail_folder' as const, folderId }, itemId });
+    const asked = [item('inbox', 'm1'), item('inbox', 'm2'), item('archive', 'm3')];
+    const answer = (stored: unknown) => new WriterClient(async (call, body) => {
+      expect(call).toBe('presence');
+      expect(body).toMatchObject({ ...fields, items: asked });
+      return { contract: INDEX_PROTOCOL_VERSION, ok: true, stored };
+    }).presence(fields, asked);
+    expect(await answer([asked[0], asked[2]])).toEqual({ ok: true, result: { stored: [asked[0], asked[2]] } });
+    expect(await answer([])).toEqual({ ok: true, result: { stored: [] } });
+    for (const bad of [
+      [item('inbox', 'm9')],
+      // The right id under another folder is another item.
+      [item('archive', 'm1')],
+      [asked[2], asked[0]],
+      [asked[0], asked[0]],
+      [{ source: { kind: 'drive', driveId: 'd' }, itemId: 'm1' }],
+      'm1',
+    ]) {
+      expect(await answer(bad)).toEqual({ ok: false, unavailable: true });
+    }
+  });
+});
+
+describe('the presence check\'s listing of recent mail', () => {
+  const window = { changedAfter: new Date(T0 - 30 * 24 * HOUR).toISOString(), changedBefore: new Date(T0 - HOUR).toISOString() };
+  const bounds = { receivedOnOrAfter: new Date(T0 - 365 * 24 * HOUR).toISOString() };
+  function graph(page: unknown) {
+    const built: Record<string, unknown> = {};
+    const chain: Record<string, unknown> = {};
+    for (const m of ['header', 'select', 'filter', 'orderby', 'top']) {
+      chain[m] = (...args: unknown[]) => {
+        built[m] = args.length === 1 ? args[0] : args;
+        return chain;
+      };
+    }
+    chain.get = async () => page;
+    return { built, client: { api: (path: string) => ((built.path = path), chain) } as never };
+  }
+
+  it('asks one folder for its newest changes inside the window, ids only, as immutable ids', async () => {
+    const at = new Date(T0 - 2 * HOUR).toISOString();
+    const { built, client } = graph({ value: [{ id: 'm1', lastModifiedDateTime: at, receivedDateTime: at }] });
+    expect(await recentMail(client, 'in/box', window, 5, bounds)).toEqual(['m1']);
+    expect(built).toEqual({
+      path: '/me/mailFolders/in%2Fbox/messages',
+      header: ['Prefer', 'IdType="ImmutableId"'],
+      select: 'id,lastModifiedDateTime,receivedDateTime',
+      filter: `lastModifiedDateTime ge ${window.changedAfter} and lastModifiedDateTime le ${window.changedBefore} and receivedDateTime ge ${bounds.receivedOnOrAfter}`,
+      orderby: 'lastModifiedDateTime desc',
+      top: 5,
+    });
+  });
+
+  it('leaves out a row outside the window, with no id or no time, or repeated, and keeps to the number asked', async () => {
+    const at = (h: number) => new Date(T0 - h * HOUR).toISOString();
+    const row = (id: string | undefined, h: number) => ({ ...(id === undefined ? {} : { id }), lastModifiedDateTime: at(h), receivedDateTime: at(h) });
+    const { client } = graph({ value: [
+      row('recent', 0.5),
+      row('old', 31 * 24),
+      row(undefined, 2),
+      { id: 'no-time', receivedDateTime: at(2) },
+      row('a', 2),
+      row('a', 2),
+      row('b', 3),
+      row('c', 4),
+    ] });
+    expect(await recentMail(client, 'inbox', window, 2, bounds)).toEqual(['a', 'b']);
+  });
+
+  it('never lists mail received before the grant\'s window, however recently it changed', async () => {
+    const at = (h: number) => new Date(T0 - h * HOUR).toISOString();
+    // A 7-day grant window: mail flagged or moved yesterday but received 10 days ago is outside it.
+    const narrow = { receivedOnOrAfter: at(7 * 24) };
+    const { built, client } = graph({ value: [
+      { id: 'touched-old', lastModifiedDateTime: at(2), receivedDateTime: at(10 * 24) },
+      { id: 'no-received', lastModifiedDateTime: at(2) },
+      { id: 'bad-received', lastModifiedDateTime: at(2), receivedDateTime: 'yesterday' },
+      { id: 'inside', lastModifiedDateTime: at(3), receivedDateTime: at(6 * 24) },
+    ] });
+    expect(await recentMail(client, 'inbox', window, 5, narrow)).toEqual(['inside']);
+    expect(built.filter).toBe(`lastModifiedDateTime ge ${window.changedAfter} and lastModifiedDateTime le ${window.changedBefore} and receivedDateTime ge ${narrow.receivedOnOrAfter}`);
+  });
+
+  it('refuses to list without a usable mail window, before sending anything', async () => {
+    for (const bad of [{ receivedOnOrAfter: '' }, { receivedOnOrAfter: 'soon' }, undefined]) {
+      const { built, client } = graph({ value: [] });
+      await expect(recentMail(client, 'inbox', window, 5, bad as never)).rejects.toThrow();
+      expect(built.path).toBeUndefined();
+    }
+  });
+
+  it('refuses a page with no list, and a request for more than one batch read', async () => {
+    await expect(recentMail(graph({ items: [] }).client, 'inbox', window, 5, bounds)).rejects.toMatchObject({ reason: 'graph-malformed' });
+    await expect(recentMail(graph({ value: [] }).client, 'inbox', window, 21, bounds)).rejects.toThrow();
+    await expect(recentMail(graph({ value: [] }).client, 'inbox', { changedAfter: window.changedBefore, changedBefore: window.changedAfter }, 5, bounds)).rejects.toThrow();
+  });
+
+  it('goes through the grant\'s Graph client, which never lets it name an excluded folder', () => {
+    const raw = { api: () => ({}) };
+    const g = restrictToOwnMail(raw as never, OWNER, new Set(['junk-id']));
+    expect(() => g.api('/me/mailFolders/inbox/messages')).not.toThrow();
+    expect(() => g.api('/me/mailFolders/junk-id/messages')).toThrow();
+    expect(() => g.api('/me/mailFolders/drafts/messages')).toThrow();
   });
 });

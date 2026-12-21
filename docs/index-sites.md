@@ -242,11 +242,12 @@ new one, so the tripwire runs at least hourly while sync runs.
 Within a cycle the loop opens one picked site at a time. The site must still be
 picked, within its lifetime, on the allow-list, and granted, and the drives it
 reads must be the site's own. An audit row naming the site is written before
-its drives are listed, and the site isn't opened if it can't be. The drive list
-is read to its last page: a page that isn't a list of drives with ids, a next
-page that isn't Graph's or repeats an earlier one, a next page for another
-site, or a list longer than 50 pages refuses the site, because reading some of
-its libraries would break the promise that everything in it is indexed. Before every change feed page, batch read and
+its drives are listed, and the site isn't opened if it can't be. The drive
+list is read in full: every page Graph returns is followed, and a list that
+can't be proved complete (a page with no list, a drive with no id, a next link
+that is null, isn't Graph v1.0, leaves the list or repeats a page, more than 50
+pages) refuses the site,
+because the pick said everything in it would be indexed. Before every change feed page, batch read and
 batch check, the cycle, the tripwire record and the chosen list are checked
 again, and an audit row naming the site and drive is written. If the row can't
 be written, the read is refused.

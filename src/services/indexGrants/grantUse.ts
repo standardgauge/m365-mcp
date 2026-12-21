@@ -18,9 +18,10 @@
  * `renewed` without being ended. An ending deletes only the row that was
  * judged, never one a renewal wrote since.
  *
- * The session it returns offers the folder list and three operations, each
- * on one folder of the owner's mailbox: the change feed, the batch read and
- * the batch check. Before each one it reads the stop record and the grant
+ * The session it returns offers the folder list and four operations, each
+ * on one folder of the owner's mailbox: the change feed, the batch read, the
+ * batch check and the list of recently changed messages the weekly presence
+ * check picks from. Before each one it reads the stop record and the grant
  * again, reserves the operation against the person's daily cap and writes its
  * audit row; any of those failing refuses it. Each runs with the grant's own
  * bounds (the window and the excluded folders) and through a Graph client that
@@ -46,6 +47,7 @@ import { ChangeFeedRefused } from '../changeFeed/config.js';
 import { holdGrant, type GrantFence } from '../changeFeed/grantLease.js';
 import { limitToGrant } from '../changeFeed/grantLimiter.js';
 import { listMailSources, type MailSourceList } from '../changeFeed/mailSources.js';
+import { recentMail, type ChangeWindow } from '../changeFeed/recentMail.js';
 import { batchCheck, batchRead, type CheckOutcome, type ReadOutcome } from '../indexBatch.js';
 import { EXCLUDED_WELL_KNOWN_FOLDERS, isExcludedFolder, type MailBounds } from '../mailBounds.js';
 import {
@@ -213,6 +215,8 @@ export interface GrantSession {
   batchRead(folder: GrantFolder, itemIds: readonly string[]): Promise<ReadOutcome[]>;
   /** Allowed or removed for up to 20 messages in a folder. */
   batchCheck(folder: GrantFolder, itemIds: readonly string[]): Promise<CheckOutcome[]>;
+  /** Ids of up to `top` (at most 20) messages in a folder that changed inside `window`, newest first. No content. */
+  recentItems(folder: GrantFolder, window: ChangeWindow, top: number): Promise<string[]>;
 }
 
 async function end(view: GrantView, reason: EndReason, refusal: GrantRefused, now: number): Promise<never> {
@@ -470,6 +474,11 @@ export async function openGrantForSync(input: { tenantId?: string; ownerId: stri
       const folderId = validFolder(folder, excluded);
       const bounds = await before('index.grant_check', folderId);
       return limited((g) => batchCheck({ graph: g, tenantId, owner, bounds }, { kind: 'mail_folder', folderId }, itemIds));
+    },
+    async recentItems(folder: GrantFolder, window: ChangeWindow, top: number) {
+      const folderId = validFolder(folder, excluded);
+      const bounds = await before('index.grant_recent', folderId);
+      return limited((g) => recentMail(g, folderId, window, top, bounds));
     },
   });
 }

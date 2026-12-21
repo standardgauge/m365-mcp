@@ -84,6 +84,12 @@ forward on its image alone.
   index's hold, and a wait the index names is only taken if it ends before
   the hold does. Mailbox writes carry no tag entries. Shared sites aren't read. With the
   setting off nothing changes.
+- The index sync loop answers the index's weekly presence check: when a work
+  is due one, it sends up to 20 items that changed between an hour and 30
+  days ago, were received inside the grant's mail window, that policy allows
+  and that have text, as `presence` under the work's lease. The listing never
+  reads ids or times of mail received before the grant's window. A pick it couldn't make whole isn't sent, so the check stays
+  due ([docs/index-sync.md](docs/index-sync.md#the-weekly-presence-check)).
 - Tags for `search_by_meaning` ([docs/search-by-meaning-tags.md](docs/search-by-meaning-tags.md)),
   off unless `SEARCH_BY_MEANING_TAGS_ENABLED=true`. A firm keeps a SharePoint
   list of deal, client and subject names, each with a number
@@ -129,10 +135,7 @@ forward on its image alone.
   allow-list in the console, confirming that everything in each will be
   indexed, and the sync-only copy reads their files, change feed and labels
   with its own managed identity under Graph's `Sites.Selected`, through a
-  client that reads only the picked site's own drives and never writes. It
-  lists every page of a site's drives, and refuses the site rather than read
-  it in part when a page is malformed, a next page repeats or leaves the site,
-  or the list runs past 50 pages. Before
+  client that reads only the picked site's own drives and never writes. Before
   every sync cycle it checks that both permission alert rules exist, are two
   different rules each reading its own audit log, are on, name the identity
   and have fired in the last 30 days, then tries a set-aside
@@ -142,10 +145,13 @@ forward on its image alone.
   refuses every shared site. An audit row naming the site is written before
   every Graph read of a chosen site or the proof site, the drive list and each
   proof file included, and a row that can't be written refuses the read.
+  A picked site's drive list is followed through every Graph page, and a list
+  that can't be proved complete refuses the site.
   `scripts/site-identity.js` grants and removes one
   site with an administrator's own sign-in and audits every Graph permission,
   site grant and Exchange assignment the identity holds against the picked
-  sites ([docs/site-identity-script.md](docs/site-identity-script.md)). With
+  sites ([docs/site-identity-script.md](docs/site-identity-script.md)), failing
+  rather than passing on a Graph list it couldn't read through to its last page. With
   it off the routes, the tool list and the templates' output are unchanged.
   The README and [what an agent can never do](docs/what-an-agent-can-never-do.md)
   now state the application permission a deployment has when it is on.

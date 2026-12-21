@@ -195,6 +195,11 @@ function route(path: string): unknown {
     if (!msg) throw graphError(404);
     return { id: m[1], ...msg, subject: 'Quarterly numbers', body: { contentType: 'text', content: 'The numbers are in the attached sheet.' } };
   }
+  if (path === '/me/mailFolders/inbox1/messages') {
+    // Answers whatever the query's filter says, as a Graph that ignored it would: the listing must still hold the window.
+    const rows = Object.entries(messages()).map(([id, msg]) => ({ id, lastModifiedDateTime: msg.receivedDateTime, receivedDateTime: msg.receivedDateTime }));
+    return { value: [...touchedOldMail, ...rows] };
+  }
   if (/\/v1\.0\/me\/mailFolders\/inbox1\/messages\/delta/.test(path)) {
     return {
       value: Object.entries(messages()).map(([id, msg]) => ({ id, lastModifiedDateTime: msg.receivedDateTime, receivedDateTime: msg.receivedDateTime })),
@@ -203,6 +208,12 @@ function route(path: string): unknown {
   }
   throw new Error(`unexpected Graph path ${path}`);
 }
+
+/** Old mail changed recently (flagged, moved), which the recent-mail listing sees first. */
+let touchedOldMail: Array<{ id: string; lastModifiedDateTime: string; receivedDateTime: string }> = [];
+
+/** Every `$filter` a request was built with, in order. */
+let filters: string[] = [];
 
 /** Runs after a Graph request has been answered, before its answer is handed back. */
 let afterGraph: ((path: string) => Promise<void>) | null = null;
@@ -220,6 +231,8 @@ function fakeGraph() {
         header: () => chain,
         select: () => chain,
         expand: () => chain,
+        filter: (f: string) => (filters.push(f), chain),
+        orderby: () => chain,
         top: () => chain,
         get: () => run('GET'),
         post: () => run('POST'),
@@ -286,6 +299,8 @@ beforeEach(async () => {
   installEntra();
   calls = [];
   afterGraph = null;
+  touchedOldMail = [];
+  filters = [];
   clockMs = T0;
   setGrantGraphFactoryForTests(() => fakeGraph());
   await setEnabledServices(TENANT, ['mail', 'calendar', 'sharepoint', 'onedrive']);
@@ -454,6 +469,36 @@ describe('reading through a grant', () => {
     ]));
   });
 
+  it('lists a folder\'s recently changed messages for the presence check, ids only, audited as an operation', async () => {
+    const view = await optInGrant();
+    const session = await open();
+    calls = [];
+    const ids = await session.recentItems(INBOX, { changedAfter: iso(T0 - 30 * DAY), changedBefore: iso(T0 - 60 * 60 * 1000) }, 20);
+    // The message changed 400 days ago is outside the window.
+    expect(ids).toEqual(['m-new']);
+    expect(calls).toEqual([{ path: '/me/mailFolders/inbox1/messages', method: 'GET' }]);
+    const ops = memoryTables.rows('auditLog').filter((r) => r.operation === 'index.grant_recent').map((r) => [r.resource, r.reason, r.source]);
+    expect(ops).toEqual([['mail:inbox1', `grant ${view.grantId}`, 'sync']]);
+  });
+
+  it('keeps the presence check\'s listing inside a narrow mail window, however recently old mail changed', async () => {
+    process.env[MAIL_WINDOW_DAYS_ENV] = '7';
+    await optInGrant();
+    const session = await open();
+    // Received 10 days ago, flagged an hour and a half ago: inside the change window, outside the grant's.
+    touchedOldMail = [{ id: 'm-touched', lastModifiedDateTime: iso(clockMs - 90 * 60 * 1000), receivedDateTime: iso(T0 - 10 * DAY) }];
+    calls = [];
+    filters = [];
+    const ids = await session.recentItems(INBOX, { changedAfter: iso(T0 - 30 * DAY), changedBefore: iso(T0 - 60 * 60 * 1000) }, 20);
+    expect(ids).toEqual(['m-new']);
+    expect(calls).toEqual([{ path: '/me/mailFolders/inbox1/messages', method: 'GET' }]);
+    // The bound went to Graph with the query, not only applied to its answer.
+    expect(filters).toHaveLength(1);
+    const bound = /receivedDateTime ge (\S+)$/.exec(filters[0])?.[1];
+    expect(bound).toBeDefined();
+    expect(Date.parse(bound as string)).toBe(clockMs - 7 * DAY);
+  });
+
   it('never reads Junk, Deleted Items or Drafts, by name or by id', async () => {
     await optInGrant();
     const session = await open();
@@ -461,6 +506,7 @@ describe('reading through a grant', () => {
     for (const folderId of ['junkemail', 'junk1', 'deleteditems', 'deleted1', 'drafts', 'drafts1', 'JunkEmail']) {
       expect(await refusal(session.readChanges({ folderId }))).toBe('folder-refused');
       expect(await refusal(session.batchRead({ folderId }, ['m-new']))).toBe('folder-refused');
+      expect(await refusal(session.recentItems({ folderId }, { changedAfter: iso(T0 - DAY), changedBefore: iso(T0) }, 5))).toBe('folder-refused');
     }
     expect(calls.filter((c) => /junk|deleted|drafts/i.test(c.path))).toHaveLength(0);
   });

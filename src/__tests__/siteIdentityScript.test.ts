@@ -61,6 +61,8 @@ interface World {
   sites: Map<string, Perm[]>;
   requests: Array<{ method: string; url: string; auth: string; body?: unknown }>;
   nextId: number;
+  /** Answers a GET before the default world does, when a test pages a collection. */
+  intercept?: (path: string, u: URL) => Response | undefined;
 }
 
 let world: World;
@@ -94,6 +96,8 @@ const fakeFetch = (async (input: string | URL, init: RequestInit = {}) => {
   world.requests.push({ method, url, auth, body });
   const u = new URL(url);
   const path = decodeURIComponent(u.pathname.replace(/^\/v1\.0/, ''));
+  const intercepted = method === 'GET' ? world.intercept?.(path, u) : undefined;
+  if (intercepted) return intercepted;
 
   let m = /^\/servicePrincipals\(appId='([^']+)'\)$/.exec(path);
   if (m) {
@@ -344,6 +348,84 @@ describe('grant, remove and remove-all', () => {
     expect(await script.assignRole(graph(), { identity: IDENTITY })).toEqual(['Sites.Selected assigned']);
     expect(await script.assignRole(graph(), { identity: IDENTITY })).toEqual(['Sites.Selected taken off and put back (the Entra alert rule should fire)']);
     expect(world.appRoles.get(IDENTITY_SP)!.map((a) => a.appRoleId)).toEqual([SITES_SELECTED]);
+  });
+});
+
+describe('Graph collections are read in full or not at all', () => {
+  const G = 'https://graph.microsoft.com/v1.0';
+  const getAll = (path: string) => (graph() as { getAll: (p: string) => Promise<unknown[]> }).getAll(path);
+  /** Pages of `/things` by `$skiptoken` ('' for the first). */
+  function pages(map: Record<string, unknown>): void {
+    world.intercept = (path, u) => (path === '/things' ? reply(200, map[u.searchParams.get('$skiptoken') ?? '']) : undefined);
+  }
+  const link = (t: string) => `${G}/things?$skiptoken=${t}`;
+
+  it('follows every next link to the end', async () => {
+    pages({ '': { value: [{ id: 1 }], '@odata.nextLink': link('2') }, '2': { value: [{ id: 2 }], '@odata.nextLink': link('3') }, '3': { value: [{ id: 3 }] } });
+    expect(await getAll('/things')).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+  });
+
+  it.each([
+    ['a page without a value list', { '': { '@odata.context': 'x' } }, /no value list/],
+    ['a later page without a value list', { '': { value: [], '@odata.nextLink': link('2') }, '2': {} }, /page 2 has no value list/],
+    ['a value that is not a list', { '': { value: { id: 1 } } }, /no value list/],
+    ['a row that is not a record', { '': { value: [{ id: 1 }, null] } }, /isn't a record/],
+    ['a next link that is not a string', { '': { value: [], '@odata.nextLink': 7 } }, /isn't Graph v1\.0/],
+    ['a next link off Graph v1.0', { '': { value: [], '@odata.nextLink': 'https://graph.microsoft.com/beta/things?$skiptoken=2' } }, /isn't Graph v1\.0/],
+    ['a next link that leaves the collection', { '': { value: [], '@odata.nextLink': `${G}/other?$skiptoken=2` } }, /leaves the collection/],
+    ['a next link that repeats a page', { '': { value: [], '@odata.nextLink': link('2') }, '2': { value: [], '@odata.nextLink': link('2') } }, /repeats a page/],
+  ])('throws on %s', async (_name, map, message) => {
+    pages(map);
+    await expect(getAll('/things')).rejects.toThrow(message);
+  });
+
+  it('throws when it runs out of pages, rather than return what it has', async () => {
+    world.intercept = (path, u) => {
+      if (path !== '/things') return undefined;
+      const n = Number(u.searchParams.get('$skiptoken') ?? '0');
+      return reply(200, { value: [{ id: n }], '@odata.nextLink': link(String(n + 1)) });
+    };
+    await expect(getAll('/things')).rejects.toThrow(/still paging after 1000 pages/);
+    expect(world.requests).toHaveLength(1000);
+  });
+
+  it('audit fails when the site list can\'t be read in full', async () => {
+    world.intercept = (path, u) => (path === '/sites' && u.searchParams.get('search') === '*' ? reply(200, { '@odata.context': 'x' }) : undefined);
+    await expect(run()).rejects.toThrow(/no value list/);
+  });
+
+  it('audit reports a site whose grants can\'t be read in full', async () => {
+    world.intercept = (path) => (path === `/sites/${SITE_C}/permissions` ? reply(200, { value: [], '@odata.nextLink': `${G}/sites/${SITE_C}/permissions` }) : undefined);
+    const findings = (await run()).findings;
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatch(new RegExp(`^site ${SITE_C.replace(/[.,]/g, '\\$&')}: grants could not be read .*next link`));
+  });
+
+  it('audit and remove-all reach a site listed on a later page', async () => {
+    world.intercept = (path, u) => {
+      if (path !== '/sites' || u.searchParams.get('search') !== '*') return undefined;
+      if (u.searchParams.get('$skiptoken') === '2') return reply(200, { value: [{ id: SITE_C }] });
+      return reply(200, { value: [{ id: SITE_A }, { id: SITE_B }], '@odata.nextLink': `${G}/sites?search=*&$skiptoken=2` });
+    };
+    world.sites.get(SITE_C)!.push({ id: 'p-c2', roles: ['read'], appId: IDENTITY });
+    expect((await run()).findings).toEqual([`extra site ${SITE_C}: granted but not chosen`]);
+    const lines = await script.removeAll(graph(), { identity: IDENTITY });
+    expect(lines.at(-1)).toBe('done');
+    expect(world.sites.get(SITE_C)!.map((p) => p.appId)).toEqual([OTHER_APP]);
+  });
+
+  it('remove-all doesn\'t say done when the site list can\'t be read in full', async () => {
+    world.intercept = (path, u) => (path === '/sites' && u.searchParams.get('search') === '*'
+      ? reply(200, { value: [{ id: SITE_A }], '@odata.nextLink': `${G}/sites?search=*&$skiptoken=2` })
+      : undefined);
+    await expect(script.removeAll(graph(), { identity: IDENTITY })).rejects.toThrow(/repeats a page/);
+  });
+
+  it('remove-all reports a site whose grants can\'t be read in full, and doesn\'t say done', async () => {
+    world.intercept = (path) => (path === `/sites/${SITE_B}/permissions` ? reply(200, { value: 'none' }) : undefined);
+    const lines = await script.removeAll(graph(), { identity: IDENTITY });
+    expect(lines).toContain(`${SITE_B}: could not be checked (GET /sites/${encodeURIComponent(SITE_B)}/permissions: page 1 has no value list; the collection can't be read in full)`);
+    expect(lines.at(-1)).toMatch(/1 site\(s\) could not be checked/);
   });
 });
 
