@@ -436,10 +436,15 @@ class WorkRun {
         // The index holds another newest version: send the list again as replacing that one, before anything else.
         // Kept for the next work too, so a stale refusal that ends this one isn't met again there.
         this.tagState.lastAccepted = sent.refusal.newest ?? null;
-        // With a wait named, the work ends and the loop backs off like any refusal with a wait: no resend now.
-        if (attempt === 0 && retryAfterMs(sent) === null) {
-          this.prepareTags();
-          continue;
+        if (attempt === 0) {
+          // A wait named on the refusal holds here too: the replacement goes after it while the hold
+          // leaves time, and otherwise the work ends and the loop backs off for it.
+          const wait = retryAfterMs(sent);
+          if (wait === null || this.deps.now() + wait < this.deadline) {
+            this.prepareTags();
+            if (wait !== null) await this.deps.sleep(wait);
+            continue;
+          }
         }
       }
       const result = await this.expect(sent, 'write');
