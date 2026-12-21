@@ -1022,6 +1022,26 @@ describe('renewing', () => {
     await expect(open()).resolves.toBeDefined();
   });
 
+  it('a renewal while a sync session is open refuses the old session and leaves the renewed grant alone', async () => {
+    await optInGrant();
+    const session = await open();
+    asAnsweringCopy();
+    await renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: await consent(), lifetime: '30d', optInNumber: optIn + 1, now: clockMs });
+    optIn += 1;
+    asSyncCopy();
+    calls = [];
+    expect(await refusal(session.listFolders(10))).toBe('opt-in-mismatch');
+    expect(calls).toHaveLength(0);
+    // The renewed grant is still there, with no stop written for it, and opens with its own number.
+    expect(await describeGrant(undefined, OWNER)).toEqual(expect.objectContaining({ optInNumber: optIn }));
+    expect(memoryTables.table('IndexGrantStops').size).toBe(0);
+    await expect(open()).resolves.toBeDefined();
+    // The old session stays refused.
+    calls = [];
+    expect(await refusal(session.batchCheck(INBOX, ['m-new']))).toBe('opt-in-mismatch');
+    expect(calls).toHaveLength(0);
+  });
+
   it('decryptWithKey appears once in the grant code, in loadGrantSecret after assertSyncCopy', () => {
     const dir = join(__dirname, '..', 'services', 'indexGrants');
     const hits = readdirSync(dir).flatMap((f) => {

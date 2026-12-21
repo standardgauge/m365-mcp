@@ -377,6 +377,12 @@ export async function openGrantForSync(input: { tenantId?: string; ownerId: stri
     try {
       const current = await loadGrantSecret(tenantId, view.ownerId);
       if (!current || current.view.grantId !== view.grantId) throw new GrantRefused('stopped', 'the grant has ended');
+      // Renewal keeps the grant id and advances the opt-in. This session belongs to the
+      // older opt-in, so it is refused without touching the renewed grant: judging the
+      // newer row against the old number would end the person's fresh grant.
+      if (current.view.optInNumber > input.optInNumber) {
+        throw new GrantRefused('opt-in-mismatch', `the grant was renewed to opt-in ${current.view.optInNumber} while this session for ${input.optInNumber} was open`);
+      }
       await judge(current.view, input.optInNumber, clock());
     } catch (err) {
       // A record that can't be read is not a live grant either: the session ends on it too.
