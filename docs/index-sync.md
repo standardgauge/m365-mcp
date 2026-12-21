@@ -86,6 +86,8 @@ its newest for the partition, or whose hold has ended. In order, the loop:
    walked from the start, so each folder is walked from the start once a pass,
    and the cap below is asked once for it. A walk pinned to a newer version
    starts from the beginning again.
+6. **Answers the weekly presence check** when the index marked the work due
+   one, after the walk ([below](#the-weekly-presence-check)).
 
 A work ends early on a refusal that means it is over: `epoch_changed` (the
 partition was cleared), `lease_lost` (the hold ended or the partition went to
@@ -124,6 +126,49 @@ the call and the read.
 A work that ran out of hold after the index took its list still counts as a
 successful sync for the 14-day rule: a large mailbox takes many works.
 
+## The weekly presence check
+
+Once a week the index marks a partition's work as due a presence check
+(`presenceCheck: true`). After the walk, the loop picks up to 20 items that
+changed between an hour and 30 days ago, that policy allows and that have
+text, and sends them as `presence` under the work's lease. The index answers
+which of them it stores, and keeps the date and how many were missing. Left
+unanswered for 8 days, or with more than one missing, its presence signal
+goes to alert.
+
+How the pick is made:
+
+- **Where it looks.** The folders on the source list, in its order, which is
+  breadth first, so the top-level folders where most mail sits come first.
+  It looks in at most 25 folders and stops as soon as it has 20 items.
+- **What it reads.** For each folder, one listing of the newest messages whose
+  last change falls in the window: ids and change times, nothing more
+  (`src/services/changeFeed/recentMail.ts`). It goes through the grant like
+  every other read: an operation against the daily cap, an audit row
+  (`index.grant_recent`), the grant's lease and its two shared Graph slots,
+  and never an excluded folder.
+- **What it keeps.** Every candidate goes through the batch read, which
+  applies the same policy as the walk: the service switches, the folder deny
+  list, blocked labels and the grant's window. Only an item read with text
+  is picked. One removed by policy, without text or too large is left out, so
+  it never counts as missing.
+- **What it sends.** Ids by folder, no content. A mailbox with nothing in the
+  window sends an empty pick, which answers the check.
+
+**A pick that couldn't be made whole isn't sent.** A listing or a read that
+failed, or an item with no verdict yet, leaves the check unanswered for this
+work. The index keeps the work due a check, so the next work makes it. A
+short pick would have told the index all was well when it had only been asked
+about less.
+
+The check runs after the walk, so it asks about items this work may just have
+written. A work that ends before its walk is done, on a hold that runs out or
+a refusal, sends no check; the walk carries on in the next work and the check
+with it. A refusal of the `presence` call itself ends the work like any other
+(`target_stopped` ends the grant here too, and a busy answer makes the loop
+back off), and the sync before it still counts as a success for the 14-day
+rule.
+
 ## Two copies never work one partition
 
 Four things keep two copies, or two workers in one copy, apart:
@@ -159,7 +204,7 @@ minute; when the index can't answer it backs off from 15 seconds to 5 minutes.
 
 The index can refuse any call as `throttled` or `unavailable`, and any refusal
 can name how long to wait in `retryAfterSeconds`. The loop keeps to it on
-every call, `due`, `sources`, `write` and `check_results` alike:
+every call, `due`, `sources`, `write`, `check_results` and `presence` alike:
 
 - **On `due`,** the worker backs off before it asks again, as it does when
   the index can't answer, and for at least the wait named.
@@ -327,8 +372,6 @@ reads as stopped, so the loop does nothing.
 
 - **Shared sites.** A site's work is dropped. Reading sites needs the sync
   copy's own Graph identity and its tripwire, built separately.
-- **The weekly presence check.** A work marked due one is worked as usual and
-  the check isn't answered, so the index's presence signal goes to alert.
 - **Confirming pending stops with the index.** Passing a stop on is the
   answering copy's call, not the sync copy's.
 

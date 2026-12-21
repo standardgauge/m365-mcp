@@ -28,6 +28,11 @@
  *     pinned to the same version, so a pinned walk longer than one hold
  *     carries on from them in the next work, and only a folder with none is
  *     walked from the start.
+ *  6. When the index marked the work due its weekly presence check, up to 20
+ *     items that changed between an hour and 30 days ago, that policy allows
+ *     and that have text go to the index as `presence`, which answers which
+ *     of them it stores. A pick the loop couldn't make whole isn't sent: the
+ *     check stays due and the next work makes it.
  *
  * Before every step that reads or sends, the loop checks that it is still
  * running, the firm-wide switch, the loop setting and the hold: it stops
@@ -39,6 +44,7 @@
 
 import { ChangeFeedRefused } from '../changeFeed/config.js';
 import type { ChangePage } from '../changeFeed/changeFeed.js';
+import type { ChangeWindow } from '../changeFeed/recentMail.js';
 import type { MailSourceList } from '../changeFeed/mailSources.js';
 import { GrantRefused } from '../indexGrants/config.js';
 import type { CheckOutcome, ReadOutcome } from '../indexBatch.js';
@@ -68,6 +74,13 @@ export const HOLD_MARGIN_MS = 60_000;
 export const SOURCES_MARGIN_MS = 5_000;
 /** Times a part of the source list is sent again when the index can't commit it. */
 const SOURCE_PART_RETRIES = 2;
+/**
+ * Most folders the presence check looks in for its pick, in the order of the
+ * source list, which is breadth first, so the top-level folders where most
+ * mail sits come first. Each costs one listing, and a batch read when it has
+ * mail in the window, so a mailbox of many folders can't stretch the check.
+ */
+export const PRESENCE_FOLDERS = 25;
 
 /** The part of a grant the loop uses. The real one is indexGrants/grantUse.ts's GrantSession. */
 export interface MailboxSession {
@@ -78,6 +91,7 @@ export interface MailboxSession {
   readChanges(folder: { folderId: string }, cursor?: string, pageSize?: number): Promise<ChangePage>;
   batchRead(folder: { folderId: string }, itemIds: readonly string[]): Promise<ReadOutcome[]>;
   batchCheck(folder: { folderId: string }, itemIds: readonly string[]): Promise<CheckOutcome[]>;
+  recentItems(folder: { folderId: string }, window: ChangeWindow, top: number): Promise<string[]>;
 }
 
 export interface SyncDeps {
@@ -102,7 +116,8 @@ export interface SyncDeps {
 }
 
 export type WorkResult =
-  | { outcome: 'done'; written: number; checked: number }
+  /** `presence` when the work answered the index's weekly presence check: how many it asked about, and how many the index stores. */
+  | { outcome: 'done'; written: number; checked: number; presence?: { asked: number; stored: number } }
   /** The switch, the setting, the hold or the loop stopping ended it part way. Nothing more was read. */
   | { outcome: 'halted'; why: 'switch' | 'disabled' | 'hold' | 'stopping' }
   /** Nothing was read: no live grant with the same number, or a site. */
@@ -152,6 +167,7 @@ class WorkRun {
   private tagRead: SyncTagRead = { kind: 'off' };
   private written = 0;
   private checked = 0;
+  private presenceAnswer: { asked: number; stored: number } | null = null;
 
   constructor(private readonly work: Work, private readonly deps: SyncDeps, private readonly tagState: TagState) {
     this.receivedAt = deps.now();
@@ -217,18 +233,24 @@ class WorkRun {
     this.tagRead = await deps.readTags();
 
     let listed = false;
+    let walked = false;
     try {
       const folders = await this.sendSources();
       listed = true;
       await this.checkPass(new Set(folders));
       await this.walk(folders);
+      walked = true;
+      // The sync succeeded whatever comes of the presence check after it.
+      await this.noteSuccess(owner);
+      if (work.presenceCheck) await this.presence(folders);
     } catch (err) {
       // A large mailbox takes many works: one that ran out of hold after the index took its list still synced.
-      if (listed && err instanceof Halt && err.result.outcome === 'halted' && err.result.why === 'hold') await this.noteSuccess(owner);
+      if (listed && !walked && err instanceof Halt && err.result.outcome === 'halted' && err.result.why === 'hold') await this.noteSuccess(owner);
       throw err;
     }
-    await this.noteSuccess(owner);
-    return { outcome: 'done', written: this.written, checked: this.checked };
+    const result: WorkResult = { outcome: 'done', written: this.written, checked: this.checked };
+    if (this.presenceAnswer) result.presence = this.presenceAnswer;
+    return result;
   }
 
   /** A sync succeeded: the 14 days without one, after which a grant ends, count from now. */
@@ -457,6 +479,70 @@ class WorkRun {
       items.push({ change: 'changed', itemId: o.itemId, contentVersion: o.contentVersion, itemDate: o.itemDate, names, chunks: o.chunks.map((c) => ({ number: c.number, text: c.text })) });
     }
     return items;
+  }
+
+  // ── 6. The weekly presence check ──
+
+  /**
+   * Picks up to 20 items that changed between an hour and 30 days ago, that
+   * policy allows and that have text, and asks the index which it stores.
+   * Folders are looked in in the source list's order, at most
+   * PRESENCE_FOLDERS of them, the newest changes in each first, and every
+   * candidate goes through the batch read, which applies the same policy as
+   * the walk: the service switches, the folder deny-list, blocked labels and
+   * the grant's window. Only an item read with text is picked; one removed or
+   * without text is left out, so it never counts as missing.
+   *
+   * A pick the loop couldn't make whole isn't sent: a listing or read that
+   * failed, or an item with no verdict yet, leaves the check unanswered and
+   * still due, so the next work makes it. Sending a short pick instead would
+   * tell the index all was well when it had only been asked about less.
+   * A mailbox with nothing in the window sends an empty pick, which answers
+   * the check.
+   */
+  private async presence(folders: readonly string[]): Promise<void> {
+    const now = this.deps.now();
+    const window: ChangeWindow = {
+      changedAfter: new Date(now - WRITER_LIMITS.presenceChangedWithinDays * 86_400_000).toISOString(),
+      changedBefore: new Date(now - WRITER_LIMITS.presenceChangedAfterHours * 3_600_000).toISOString(),
+    };
+    const picked: ItemRef[] = [];
+    for (const folderId of folders.slice(0, PRESENCE_FOLDERS)) {
+      const need = WRITER_LIMITS.presenceItems - picked.length;
+      if (need <= 0) break;
+      await this.step();
+      let ids: string[];
+      try {
+        ids = await this.session.recentItems({ folderId }, window, need);
+      } catch (err) {
+        if (err instanceof GrantRefused) throw new Halt({ outcome: 'dropped', why: `grant:${err.reason}` });
+        console.warn('[indexSync] the presence check could not list a folder; it stays due:', err instanceof Error ? err.name : 'error');
+        return;
+      }
+      if (ids.length === 0) continue;
+      await this.step();
+      let read: ReadOutcome[];
+      try {
+        read = await this.session.batchRead({ folderId }, ids);
+      } catch (err) {
+        if (err instanceof GrantRefused) throw new Halt({ outcome: 'dropped', why: `grant:${err.reason}` });
+        console.warn('[indexSync] the presence check could not read its pick; it stays due:', err instanceof Error ? err.name : 'error');
+        return;
+      }
+      const byId = new Map(read.map((o) => [o.itemId, o]));
+      for (const itemId of ids) {
+        const o = byId.get(itemId);
+        if (!o || o.outcome === 'try_again') {
+          console.warn('[indexSync] the presence check has an item with no verdict yet; it stays due');
+          return;
+        }
+        if (o.outcome === 'changed' && o.chunks.length > 0) picked.push({ source: { kind: 'mail_folder', folderId }, itemId });
+      }
+    }
+    await this.step();
+    const answer = await this.expect(await this.deps.writer.presence(this.fields, picked), 'presence');
+    this.presenceAnswer = { asked: picked.length, stored: answer.stored.length };
+    if (answer.stored.length < picked.length) console.warn(`[indexSync] presence check: the index stores ${answer.stored.length} of ${picked.length} items asked about`);
   }
 
   private async sendWrite(page: { source: SourceRef; fromCursor: string | null; cursor: string; more: boolean; items: WriteItem[] }): Promise<void> {

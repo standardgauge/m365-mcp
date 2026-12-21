@@ -41,12 +41,18 @@ export const WRITER_LIMITS = {
   sourcesPerList: 50_000,
   /** Most partitions one due names as having an ended grant. */
   endedGrants: 10_000,
+  /** Most items one presence check asks about. */
+  presenceItems: 20,
+  /** The items a presence check picks changed at least this long ago... */
+  presenceChangedAfterHours: 1,
+  /** ...and at most this long ago. */
+  presenceChangedWithinDays: 30,
 } as const;
 
 /** Longest a single call to the writer may take, token included. */
 export const WRITER_CALL_TIMEOUT_MS = 30_000;
 
-export type SyncCall = 'due' | 'sources' | 'write' | 'check_results' | 'pinned_list_lost' | 'policy_revision';
+export type SyncCall = 'due' | 'sources' | 'write' | 'check_results' | 'presence' | 'pinned_list_lost' | 'policy_revision';
 
 /** Carries one call and returns the parsed JSON answer. Throws on any transport failure. */
 export type WriterTransport = (call: SyncCall, body: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>;
@@ -399,6 +405,29 @@ export class WriterClient {
 
   checkResults(fields: WorkFields, confirmedAt: string, items: Array<ItemRef & { outcome: 'allowed' | 'removed' | 'try_again' }>): Promise<Outcome<{ confirmed: number; removed: number }>> {
     return this.call('check_results', { ...fields, confirmedAt, items }, (r) => (isInt(r.confirmed) && isInt(r.removed) ? { confirmed: r.confirmed, removed: r.removed } : null));
+  }
+
+  /**
+   * The weekly presence check: which of `items` the index stores. The answer
+   * names only items asked about, in the order asked; one naming anything
+   * else doesn't fit and counts as the index being unavailable.
+   */
+  presence(fields: WorkFields, items: ItemRef[]): Promise<Outcome<{ stored: ItemRef[] }>> {
+    return this.call('presence', { ...fields, items }, (r) => {
+      if (!Array.isArray(r.stored) || r.stored.length > items.length) return null;
+      const stored: ItemRef[] = [];
+      let next = 0;
+      for (const s of r.stored) {
+        if (!isObject(s)) return null;
+        const source = parseSource(s.source, fields.partition);
+        if (!source || !isText(s.itemId, 1024)) return null;
+        const at = items.findIndex((i, n) => n >= next && i.itemId === s.itemId && sourceKey(i.source) === sourceKey(source));
+        if (at < 0) return null;
+        next = at + 1;
+        stored.push({ source, itemId: s.itemId });
+      }
+      return { stored };
+    });
   }
 
   /**

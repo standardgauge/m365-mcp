@@ -195,6 +195,9 @@ function route(path: string): unknown {
     if (!msg) throw graphError(404);
     return { id: m[1], ...msg, subject: 'Quarterly numbers', body: { contentType: 'text', content: 'The numbers are in the attached sheet.' } };
   }
+  if (path === '/me/mailFolders/inbox1/messages') {
+    return { value: Object.entries(messages()).map(([id, msg]) => ({ id, lastModifiedDateTime: msg.receivedDateTime })) };
+  }
   if (/\/v1\.0\/me\/mailFolders\/inbox1\/messages\/delta/.test(path)) {
     return {
       value: Object.entries(messages()).map(([id, msg]) => ({ id, lastModifiedDateTime: msg.receivedDateTime, receivedDateTime: msg.receivedDateTime })),
@@ -220,6 +223,8 @@ function fakeGraph() {
         header: () => chain,
         select: () => chain,
         expand: () => chain,
+        filter: () => chain,
+        orderby: () => chain,
         top: () => chain,
         get: () => run('GET'),
         post: () => run('POST'),
@@ -454,6 +459,18 @@ describe('reading through a grant', () => {
     ]));
   });
 
+  it('lists a folder\'s recently changed messages for the presence check, ids only, audited as an operation', async () => {
+    const view = await optInGrant();
+    const session = await open();
+    calls = [];
+    const ids = await session.recentItems(INBOX, { changedAfter: iso(T0 - 30 * DAY), changedBefore: iso(T0 - 60 * 60 * 1000) }, 20);
+    // The message changed 400 days ago is outside the window.
+    expect(ids).toEqual(['m-new']);
+    expect(calls).toEqual([{ path: '/me/mailFolders/inbox1/messages', method: 'GET' }]);
+    const ops = memoryTables.rows('auditLog').filter((r) => r.operation === 'index.grant_recent').map((r) => [r.resource, r.reason, r.source]);
+    expect(ops).toEqual([['mail:inbox1', `grant ${view.grantId}`, 'sync']]);
+  });
+
   it('never reads Junk, Deleted Items or Drafts, by name or by id', async () => {
     await optInGrant();
     const session = await open();
@@ -461,6 +478,7 @@ describe('reading through a grant', () => {
     for (const folderId of ['junkemail', 'junk1', 'deleteditems', 'deleted1', 'drafts', 'drafts1', 'JunkEmail']) {
       expect(await refusal(session.readChanges({ folderId }))).toBe('folder-refused');
       expect(await refusal(session.batchRead({ folderId }, ['m-new']))).toBe('folder-refused');
+      expect(await refusal(session.recentItems({ folderId }, { changedAfter: iso(T0 - DAY), changedBefore: iso(T0) }, 5))).toBe('folder-refused');
     }
     expect(calls.filter((c) => /junk|deleted|drafts/i.test(c.path))).toHaveLength(0);
   });
