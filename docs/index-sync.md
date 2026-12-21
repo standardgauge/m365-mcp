@@ -46,8 +46,15 @@ its newest for the partition, or whose hold has ended. In order, the loop:
    can't be read refuses the list rather than send one short by a folder, and
    so does a Graph answer that can't be read whole: a page with no list of
    folders, a folder with no id, no name or no child count, a next link
-   that is there but unusable or one the list already followed, or more
-   pages than the list can need. Every page is requested only after the same
+   that is there but unusable (null included), or more pages than the list
+   can need. A next link is followed only when one check proves it is the
+   next page of the listing being paged: the same listing (not another
+   folder's children, a folder, or another person), and exactly one of
+   Graph's paging positions, a `$skiptoken` that listing hasn't followed or a
+   `$skip` equal to the folders that listing has read so far, counting pages
+   reached by `$skiptoken` too.
+   A link with no paging position, one that repeats, goes back, overlaps
+   folders already read or skips ahead, refuses the list. Every page is requested only after the same
    check as any other step (the loop stopping, the switch, the setting and
    the hold), so a hold or stop that lands part way through a long list ends
    it before its next page. A
