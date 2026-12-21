@@ -401,7 +401,6 @@ const NOT_YET: ReadonlyMap<string, string> = new Map<string, string>([
   ['sends an item it can read about but get no text from with its reason, and one policy refuses as removed, never with a reason', SITES],
   // The mailbox half passes; the case goes on to a site's ended grant.
   ['names every partition whose grant has ended each time it asks what is due', SITES],
-  
   ['walks pinned work from the start where no cursor is listed and carries on from one that is, with the list kept for its version, and says the list is lost when it can\'t read that version back', `no list is kept for a pinned version, so pinned_list_lost is never sent; and ${NO_ENTRIES}`],
   ['sends one empty last part for a partition with nothing to walk, and writes nothing', SITES],
   ['sends a list of 5,001 sources as two parts, in order, before any write', SITES],

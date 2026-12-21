@@ -63,12 +63,6 @@ forward on its image alone.
   then held until an operator releases it. When the index says it is busy or
   can't answer, on any call, the loop backs off before its next call, never
   sooner than a wait the index names and never longer than 15 minutes.
-- The index sync loop answers the index's weekly presence check: when a work
-  is due one, it sends up to 20 items that changed between an hour and 30
-  days ago, were received inside the grant's mail window, that policy allows
-  and that have text, as `presence` under the work's lease. The listing never
-  reads ids or times of mail received before the grant's window. A pick it couldn't make whole isn't sent, so the check stays
-  due ([docs/index-sync.md](docs/index-sync.md#the-weekly-presence-check)).
   Stopping the loop ends a work at its next step, a wait inside it included. A pinned pass over a mailbox too
   large for one hold carries on in the next work from the cursors the index
   stored during the pass, so each folder is walked from the start once a
@@ -90,6 +84,12 @@ forward on its image alone.
   index's hold, and a wait the index names is only taken if it ends before
   the hold does. Mailbox writes carry no tag entries. Shared sites aren't read. With the
   setting off nothing changes.
+- The index sync loop answers the index's weekly presence check: when a work
+  is due one, it sends up to 20 items that changed between an hour and 30
+  days ago, were received inside the grant's mail window, that policy allows
+  and that have text, as `presence` under the work's lease. The listing never
+  reads ids or times of mail received before the grant's window. A pick it couldn't make whole isn't sent, so the check stays
+  due ([docs/index-sync.md](docs/index-sync.md#the-weekly-presence-check)).
 - Tags for `search_by_meaning` ([docs/search-by-meaning-tags.md](docs/search-by-meaning-tags.md)),
   off unless `SEARCH_BY_MEANING_TAGS_ENABLED=true`. A firm keeps a SharePoint
   list of deal, client and subject names, each with a number
