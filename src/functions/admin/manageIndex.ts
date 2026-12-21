@@ -13,6 +13,8 @@ import {
   parseAdminTarget,
 } from '../../services/indexConsole/consoleService.js';
 import { jsonBody, NOT_FOUND, refusalResponse } from '../../services/indexConsole/http.js';
+import { adminIssueSystem, adminRevokeSystem, adminSystemsView } from '../../services/indexChanges/admin.js';
+import { indexChangesEnabled } from '../../services/indexChanges/config.js';
 
 /**
  * The administrator's side of the search index console (docs/index-console.md).
@@ -24,9 +26,13 @@ import { jsonBody, NOT_FOUND, refusalResponse } from '../../services/indexConsol
  *   GET  /api/manage/index/admin/clears/{requestId}  one clear, with its counts
  *   POST /api/manage/index/admin/suspend             { suspended: boolean } suspends or resumes the sync copy
  *   POST /api/manage/index/admin/end-all             { confirm: true } ends every grant and every site
+ *   GET  /api/manage/index/admin/systems             the webhook's credentials, and partitions the rebuild cap holds
+ *   POST /api/manage/index/admin/systems             { name, limits, auth } issues a credential
+ *   POST /api/manage/index/admin/systems/{systemId}/revoke   revokes one
  *
  * Global Administrator only, through the console session. Every route
- * answers 404 while MCP_INDEX_GRANTS_ENABLED is off.
+ * answers 404 while MCP_INDEX_GRANTS_ENABLED is off, and the three systems
+ * routes also while MCP_INDEX_CHANGES_ENABLED is (docs/index-changes.md).
  */
 
 const NO_STORE = { 'Cache-Control': 'no-store' };
@@ -105,6 +111,30 @@ async function endAll(request: HttpRequest, context: InvocationContext): Promise
   });
 }
 
+async function systems(request: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> {
+  if (!indexChangesEnabled()) return NOT_FOUND;
+  return handle(request, context, 'admin.index.read', async (auth) => ({ status: 200, jsonBody: await adminSystemsView(auth.session), headers: NO_STORE }));
+}
+
+async function issue(request: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> {
+  if (!indexChangesEnabled()) return NOT_FOUND;
+  return handle(request, context, 'policy.index.system_issue', async (auth) => {
+    const issued = await adminIssueSystem(auth.session, await jsonBody(request));
+    if (!issued) {
+      return { status: 400, jsonBody: { error: 'A credential needs a name, actions, mailboxes (any or a list) and sites, and either an Entra object id not already issued or a secret of 1 to 365 days' } };
+    }
+    return { status: 201, jsonBody: issued, headers: NO_STORE };
+  });
+}
+
+async function revoke(request: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> {
+  if (!indexChangesEnabled()) return NOT_FOUND;
+  return handle(request, context, 'policy.index.system_revoke', async (auth) => {
+    const ok = await adminRevokeSystem(auth.session, request.params.systemId ?? '');
+    return ok ? { status: 200, jsonBody: { ok: true } } : { status: 404, jsonBody: { error: 'No such credential' } };
+  });
+}
+
 app.http('manageIndex', { methods: ['GET'], authLevel: 'anonymous', route: 'api/manage/index/admin', handler: withSecurity(view) });
 app.http('manageIndexSiteScreen', { methods: ['POST'], authLevel: 'anonymous', route: 'api/manage/index/admin/site-screen', handler: withSecurity(siteScreen) });
 app.http('manageIndexSites', { methods: ['POST'], authLevel: 'anonymous', route: 'api/manage/index/admin/sites', handler: withSecurity(sites) });
@@ -112,3 +142,6 @@ app.http('manageIndexClear', { methods: ['POST'], authLevel: 'anonymous', route:
 app.http('manageIndexClearStatus', { methods: ['GET'], authLevel: 'anonymous', route: 'api/manage/index/admin/clears/{requestId}', handler: withSecurity(clearStatus) });
 app.http('manageIndexSuspend', { methods: ['POST'], authLevel: 'anonymous', route: 'api/manage/index/admin/suspend', handler: withSecurity(suspend) });
 app.http('manageIndexEndAll', { methods: ['POST'], authLevel: 'anonymous', route: 'api/manage/index/admin/end-all', handler: withSecurity(endAll) });
+app.http('manageIndexSystems', { methods: ['GET'], authLevel: 'anonymous', route: 'api/manage/index/admin/systems', handler: withSecurity(systems) });
+app.http('manageIndexSystemIssue', { methods: ['POST'], authLevel: 'anonymous', route: 'api/manage/index/admin/systems', handler: withSecurity(issue) });
+app.http('manageIndexSystemRevoke', { methods: ['POST'], authLevel: 'anonymous', route: 'api/manage/index/admin/systems/{systemId}/revoke', handler: withSecurity(revoke) });

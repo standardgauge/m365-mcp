@@ -52,6 +52,9 @@ export const SYNC_READ_WRITE_TABLES = [
   // The full-resync cap the sync loop counts walks from the start in
   // (indexSync/control.ts). Never the switch, which is in the read list.
   'IndexSyncResyncCap',
+  // Other systems' asks to check items now, which the answering copy keeps
+  // and the sync copy sends as check_now and settles (indexSync/checkNow.ts).
+  'IndexCheckAsks',
 ] as const;
 
 const SYNC_TABLES: ReadonlySet<string> = new Set<string>([...SYNC_READ_TABLES, ...SYNC_READ_WRITE_TABLES]);

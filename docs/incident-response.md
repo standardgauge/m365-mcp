@@ -281,6 +281,9 @@ Only for a deployment with `MCP_INDEX_GRANTS_ENABLED=true`
    identity. A token already taken from it can't be revoked and works for up
    to 24 hours.
 5. **Rotate `MCP_INDEX_GRANT_KEY`.** Every stored grant becomes unreadable.
+6. **Revoke a system's webhook credential** under Search Index, Other systems,
+   when one is suspected ([index changes webhook](index-changes.md)). Its next
+   call is refused. Turning `MCP_INDEX_CHANGES_ENABLED` off refuses every one.
 
 Turning `MCP_INDEX_GRANTS_ENABLED` off stops the sync copy and ends every
 grant and chosen site on this side when the answering copy next starts

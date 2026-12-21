@@ -10,7 +10,7 @@
 // A side refuses a request whose major number differs from its own, with the
 // refusal code `version_unsupported`.
 
-export const CONTRACT_VERSION = '6.1.1';
+export const CONTRACT_VERSION = '7.1.0';
 
 const SEMVER = /^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$/;
 

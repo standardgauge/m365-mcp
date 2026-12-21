@@ -34,9 +34,11 @@ import { ChangeFeedRefused } from '../services/changeFeed/config.js';
 import { GrantRefused } from '../services/indexGrants/config.js';
 import type { CheckOutcome, ReadOutcome } from '../services/indexBatch.js';
 import { SyncLoop, type LoopHooks } from '../services/indexSync/loop.js';
+import { sendCheckAsks, type CheckAskQueue } from '../services/indexSync/checkNow.js';
+import { planCheckAsks, type AskSettlement, type CheckTarget } from '../services/indexChanges/checkAsks.js';
 import { describeRead, newTagState, type TagState } from '../services/indexSync/tags.js';
 import type { MailboxSession, SyncDeps } from '../services/indexSync/work.js';
-import { WRITER_LIMITS, WriterClient, type SyncCall } from '../services/indexSync/writer.js';
+import { WRITER_LIMITS, WriterClient, type ItemRef, type SyncCall } from '../services/indexSync/writer.js';
 import { INDEX_PROTOCOL_VERSION } from '../services/meaningBackend.js';
 
 const KIT = join(__dirname, '..', 'contract');
@@ -60,6 +62,7 @@ describe('the contract kit', () => {
     expect(WRITER_LIMITS.sourcesPerPart).toBe(LIMITS.sourcesPerPart);
     expect(WRITER_LIMITS.sourcesPerList).toBe(LIMITS.sourcesPerList);
     expect(WRITER_LIMITS.endedGrants).toBe(LIMITS.endedGrants);
+    expect(WRITER_LIMITS.checkNowItems).toBe(LIMITS.checkNowItems);
   });
 });
 
@@ -261,12 +264,30 @@ class Tenant {
 
 // ── The side ──
 
-const CALLS: ReadonlySet<string> = new Set<SyncCall>(['due', 'sources', 'write', 'check_results', 'pinned_list_lost', 'policy_revision', 'presence']);
+const CALLS: ReadonlySet<string> = new Set<SyncCall>(['due', 'sources', 'write', 'check_results', 'pinned_list_lost', 'policy_revision', 'presence', 'check_now']);
 
 async function makeSide(fixture: Fixture): Promise<McpSide> {
   const tenant = new Tenant(fixture);
   let tagState: TagState = newTagState();
   let loopNow = HELD_UNTIL - LIMITS.holdSeconds * 1000;
+  // The asks the webhook keeps, as IndexCheckAsks holds them: planned into check_now calls and waiting until settled.
+  const asks: Array<{ partition: PartitionRef; items: ItemRef[] | null; state: AskSettlement['state'] }> = [];
+  const checkAsks: CheckAskQueue = {
+    waiting: async () =>
+      asks
+        .filter((a) => a.state === 'waiting')
+        .map((a) => ({
+          partition: a.partition,
+          items: a.items,
+          settle: async (outcome: AskSettlement) => {
+            a.state = outcome.state;
+          },
+        })),
+    liveGrant: async (partition) => {
+      const g = tenant.grants.get(grantKey(partition));
+      return g !== undefined && !g.ended;
+    },
+  };
 
   const deps = (index: Caller<IndexOp>): SyncDeps => ({
     writer: new WriterClient(async (call, body) => {
@@ -300,6 +321,7 @@ async function makeSide(fixture: Fixture): Promise<McpSide> {
       return true;
     },
     stopped: () => false,
+    checkAsks,
   });
 
   const hooks: LoopHooks = {
@@ -378,6 +400,15 @@ async function makeSide(fixture: Fixture): Promise<McpSide> {
       await new SyncLoop(deps(index), 1, hooks, tagState).once();
     },
     showOptIn: () => Promise.reject(new Error('the opt-in screen is the answering copy\'s console, not the sync loop')),
+    checkNow: async (index, ask) => {
+      // What the webhook keeps for a check, planned by the same code, then the sync copy's send as at the start of a step.
+      const targets: CheckTarget[] =
+        ask.kind === 'partition'
+          ? [{ kind: 'partition', partition: ask.partition }]
+          : ask.items.map((at) => ({ kind: 'item', partition: at.grant, source: at.source, itemId: at.itemId }));
+      for (const planned of planCheckAsks(targets)) asks.push({ ...planned, state: 'waiting' });
+      await sendCheckAsks(checkAsks, deps(index).writer, () => false);
+    },
     harness,
   };
 }
@@ -405,6 +436,8 @@ const NOT_YET: ReadonlyMap<string, string> = new Map<string, string>([
   ['sends one empty last part for a partition with nothing to walk, and writes nothing', SITES],
   ['sends a list of 5,001 sources as two parts, in order, before any write', SITES],
   ['sends a list of exactly 50,000 sources as 10 parts, and for 50,001 sends only the over-limit marker, writes nothing and keeps the grant', SITES],
+  // The check_now half passes; the case goes on to check a site's work.
+  ['marks a whole mailbox or site with one check_now naming no items, nothing for one without a live grant, and checks what due hands out as for any check', SITES],
   ['reads the newest record number from status when it shows the opt-in screen and sends that number when the person agrees, however the record has grown since; after a refusal for good it sends nothing until the screen is shown again, which reads the number again', 'the opt-in screen is the answering copy\'s console, not the sync loop, and is not wired to this harness'],
 ]);
 

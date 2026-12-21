@@ -16,6 +16,10 @@
 // change feed that wrongly reports nothing, list edits, a restart and new
 // empty folders or drives.
 //
+// When another system asks it to check items, a mailbox or a site now, its
+// sync copy marks them with check_now for each grant it holds, and keeps a
+// call refused as try again for the start of its next step.
+//
 // Its console shows the opt-in screen: it reads the newest record number from
 // status when the screen is shown, sends it when the person agrees, and sends
 // nothing more for a screen the index refused for good.
@@ -29,6 +33,7 @@ import {
   INDEX_OPERATIONS,
   isRefusal,
   LIMITS,
+  type CheckNowRequest,
   type CheckResultsRequest,
   type DueResult,
   type IndexOp,
@@ -46,7 +51,7 @@ import {
   type WriteRequest,
   type WriteResult,
 } from '../schema';
-import type { Caller, Fixture, FixtureItem, FixtureTag, ItemAt, McpHarness, McpSide, OptInScreen } from '../conformance/sides';
+import type { Caller, CheckAsk, Fixture, FixtureItem, FixtureTag, ItemAt, McpHarness, McpSide, OptInScreen } from '../conformance/sides';
 import { CONTRACT_VERSION } from '../version';
 import { ManualClock } from './clock';
 
@@ -158,6 +163,8 @@ export class FakeMcp {
   /** In memory only: the list sent for each version the index accepted, kept for a pinned walk. */
   private kept = new Map<number, { readonly digest: string; readonly tags: readonly FixtureTag[] }>();
   private silent = false;
+  /** check_now calls refused as try again, sent again at the start of the next step. */
+  private waitingChecks: CheckNowRequest[] = [];
 
   constructor(fixture: Fixture, options: FakeMcpOptions = {}) {
     this.clock = options.clock ?? new ManualClock();
@@ -205,6 +212,7 @@ export class FakeMcp {
     return {
       syncStep: (index) => this.syncStep(index),
       showOptIn: (index, viewer, target, kind) => this.showOptIn(index, viewer, target, kind),
+      checkNow: (index, ask) => this.checkNow(index, ask),
       harness: this.harness(),
     };
   }
@@ -239,6 +247,43 @@ export class FakeMcp {
     };
   }
 
+  /**
+   * Marks what another system asked about due for checking now, one
+   * check_now per grant held, in calls of at most LIMITS.checkNowItems.
+   */
+  async checkNow(index: Caller<IndexOp>, ask: CheckAsk): Promise<void> {
+    const requests: CheckNowRequest[] = [];
+    const live = (ref: PartitionRef): boolean => {
+      const grant = this.grants.get(grantKey(ref));
+      return grant !== undefined && !grant.ended;
+    };
+    if (ask.kind === 'partition') {
+      if (live(ask.partition)) requests.push({ contract: CONTRACT_VERSION, partition: ask.partition, items: null });
+    } else {
+      const byGrant = new Map<string, { ref: PartitionRef; items: ItemRef[] }>();
+      for (const at of ask.items) {
+        if (!live(at.grant) || !sourceFits(at.grant, at.source)) continue;
+        const g = grantKey(at.grant);
+        const entry = byGrant.get(g) ?? { ref: at.grant, items: [] };
+        if (!entry.items.some((i) => i.itemId === at.itemId && JSON.stringify(i.source) === JSON.stringify(at.source))) entry.items.push({ source: at.source, itemId: at.itemId });
+        byGrant.set(g, entry);
+      }
+      for (const { ref, items } of byGrant.values()) {
+        for (let at = 0; at < items.length; at += LIMITS.checkNowItems) {
+          requests.push({ contract: CONTRACT_VERSION, partition: ref, items: items.slice(at, at + LIMITS.checkNowItems) });
+        }
+      }
+    }
+    for (const request of requests) await this.sendCheck(index, request);
+  }
+
+  /** Sends one check_now, and keeps it for the next step when it is refused as try again. */
+  private async sendCheck(index: Caller<IndexOp>, request: CheckNowRequest): Promise<void> {
+    const reply = await index('check_now', request);
+    if (answerProblems(INDEX_OPERATIONS.check_now, reply).length > 0) return;
+    if (isRefusal(reply) && reply.refusal.kind === 'try_again') this.waitingChecks.push(request);
+  }
+
   /** Every partition whose grant has ended, for due. */
   private endedGrants(): PartitionRef[] {
     return [...this.grants.values()].filter((g) => g.ended).map((g) => g.ref);
@@ -254,6 +299,10 @@ export class FakeMcp {
       const ack = await index('policy_revision', { contract: CONTRACT_VERSION, revision: this.revision });
       if (answerProblems(INDEX_OPERATIONS.policy_revision, ack).length === 0 && !isRefusal(ack)) this.sentRevision = this.revision;
     }
+    // Checks still waiting go before the question, so its answer can hand them out.
+    const waiting = this.waitingChecks;
+    this.waitingChecks = [];
+    for (const request of waiting) await this.sendCheck(index, request);
     const answer = await index('due', { contract: CONTRACT_VERSION, policyRevision: this.revision, endedGrants: this.endedGrants() });
     if (answerProblems(INDEX_OPERATIONS.due, answer).length > 0 || isRefusal(answer)) return;
     const work = (answer as DueResult).work;

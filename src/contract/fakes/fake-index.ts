@@ -16,7 +16,9 @@
 // partition to the newest version when a name changed or an approved subject
 // run waits, and a walk in it that outlives its hold carries on from the
 // cursor it stored. It counts what status reports, answers status with the newest
-// entry in its record, and marks the weekly presence check.
+// entry in its record, and marks the weekly presence check. check_now marks
+// items, or a whole partition, due for checking: the next handing out lists
+// them first, and hands that partition out before others.
 //
 // It keeps each partition's list of sources the way the contract says: parts
 // under the lease they came with, a receipt for the list's progress that
@@ -42,6 +44,8 @@ import {
   type Answer,
   type ApproveSubjectRunRequest,
   type ApproveSubjectRunResult,
+  type CheckNowRequest,
+  type CheckNowResult,
   type CheckResultsRequest,
   type CheckResultsResult,
   type ClearRequest,
@@ -76,6 +80,7 @@ import {
   type WriteRequest,
   type WriteResult,
   sourceFits,
+  toHour,
 } from '../schema';
 import type { IndexHarness, IndexSide } from '../conformance/sides';
 import { CONTRACT_VERSION } from '../version';
@@ -153,6 +158,12 @@ interface Partition {
   receipt: Receipt | null;
   /** When the first pass finished, or null while it runs. */
   firstPassMs: number | null;
+  /** When check_now last asked about each item, by row key. An item confirmed before its ask is due. */
+  asked: Map<string, number>;
+  /** When check_now last asked about the whole partition. Every item confirmed before it is due. */
+  askedAllMs: number;
+  /** When check_now last marked anything here. Handed out first while it is later than the last handing out. */
+  askedAtMs: number;
 }
 
 /** One version of the tag list the index holds: its numbers, with each one's type and names digest. */
@@ -199,6 +210,11 @@ function sourceKey(source: Source): string {
   return source.kind === 'mail_folder' ? `folder:${source.folderId}` : `drive:${source.driveId}`;
 }
 
+/** 1 when check_now asked about the partition since it was last handed out, else 0. */
+function askedSinceHanded(p: Partition): number {
+  return p.askedAtMs > p.lastHandedMs ? 1 : 0;
+}
+
 /** Rows are kept by source and id: an id alone names nothing. */
 function rowKey(source: Source, itemId: string): string {
   return `${sourceKey(source)}|item:${itemId}`;
@@ -229,6 +245,9 @@ function newPartition(ref: PartitionRef, state: Partition['state'], epoch: numbe
     parts: [],
     receipt: null,
     firstPassMs: null,
+    asked: new Map(),
+    askedAllMs: -Infinity,
+    askedAtMs: -Infinity,
   };
 }
 
@@ -393,6 +412,10 @@ export class FakeIndex {
         this.noteRevision(taken.request.revision);
         return { contract: CONTRACT_VERSION, ok: true, revision: this.revision };
       }
+      case 'check_now': {
+        const taken = takeRequest(INDEX_OPERATIONS.check_now, request);
+        return taken.ok ? this.checkNow(taken.request) : taken.refusal;
+      }
     }
   }
 
@@ -470,7 +493,15 @@ export class FakeIndex {
       const key = keyOf(ref);
       const p = this.partitions.get(key);
       const searched = p !== undefined && p.state === 'active' && this.isOn(key);
-      partitions.push({ partition: ref, searched, lastSuccess: p?.lastSuccess ?? null });
+      const lastSuccess = p?.lastSuccess ?? null;
+      if (ref.kind === 'site') {
+        // A site's age to the hour, and nothing counted over its files (7.10).
+        partitions.push({ partition: ref, searched, lastSuccess: lastSuccess === null ? null : toHour(lastSuccess) });
+      } else {
+        // The asker's own mailbox, in full as status gives it to them; nothing searched, nothing covered.
+        const full = searched && p !== undefined;
+        partitions.push({ partition: ref, searched, lastSuccess, coverage: full ? this.coverage(p) : null, firstPass: full && p.firstPassMs !== null ? 'finished' : 'running' });
+      }
       if (!searched || seen.has(key)) continue;
       seen.add(key);
       for (const row of p.rows) {
@@ -605,19 +636,53 @@ export class FakeIndex {
     return status;
   }
 
-  /** Items whose confirmation is due: older than the recheck age, or older than the newest revision. Oldest first. */
+  /**
+   * Items whose confirmation is due: older than the recheck age, older than
+   * the newest revision, or older than a check_now that asked about them.
+   * Those asked about first, then the rest, each oldest first.
+   */
   private dueChecks(p: Partition): ItemRef[] {
     const recheckBefore = this.clock.nowMs() - LIMITS.recheckHours * HOUR_MS;
-    const oldest = new Map<string, Row>();
+    const oldest = new Map<string, { readonly row: Row; readonly asked: boolean }>();
     for (const r of p.rows) {
-      if (r.confirmedMs > recheckBefore && r.confirmedMs >= this.revisionAtMs) continue;
       const k = rowKey(r.source, r.itemId);
-      if (!oldest.has(k)) oldest.set(k, r);
+      const asked = r.confirmedMs < Math.max(p.askedAllMs, p.asked.get(k) ?? -Infinity);
+      if (!asked && r.confirmedMs > recheckBefore && r.confirmedMs >= this.revisionAtMs) continue;
+      if (!oldest.has(k)) oldest.set(k, { row: r, asked });
     }
     return [...oldest.values()]
-      .sort((a, b) => a.confirmedMs - b.confirmedMs)
+      .sort((a, b) => Number(b.asked) - Number(a.asked) || a.row.confirmedMs - b.row.confirmedMs)
       .slice(0, LIMITS.checkItems)
-      .map((r) => ({ source: r.source, itemId: r.itemId }));
+      .map(({ row }) => ({ source: row.source, itemId: row.itemId }));
+  }
+
+  /**
+   * Marks the items named, or every item the partition holds, due for
+   * checking now. Removes nothing: only a check result does that, under a
+   * work's lease.
+   */
+  private checkNow(req: CheckNowRequest): Answer<CheckNowResult> {
+    if (req.items?.some((i) => !sourceFits(req.partition, i.source)) === true) return refuse('invalid_request');
+    const key = keyOf(req.partition);
+    const p = this.partitions.get(key);
+    if (p === undefined || p.state !== 'active' || !this.isOn(key)) return { contract: CONTRACT_VERSION, ok: true, marked: 0 };
+    const now = this.clock.nowMs();
+    // Only an item confirmed before the ask is due (dueChecks compares with
+    // <), so one confirmed at this same instant isn't marked or counted.
+    const held = new Set(p.rows.filter((r) => r.confirmedMs < now).map((r) => rowKey(r.source, r.itemId)));
+    let marked = 0;
+    if (req.items === null) {
+      p.askedAllMs = now;
+      marked = held.size;
+    } else {
+      for (const k of new Set(req.items.map((i) => rowKey(i.source, i.itemId)))) {
+        if (!held.has(k)) continue;
+        p.asked.set(k, now);
+        marked += 1;
+      }
+    }
+    if (marked > 0) p.askedAtMs = now;
+    return { contract: CONTRACT_VERSION, ok: true, marked };
   }
 
   private due(req: DueRequest): Answer<DueResult> {
@@ -629,7 +694,8 @@ export class FakeIndex {
     for (const entry of this.partitions) {
       const [k, p] = entry;
       if (p.state !== 'active' || !this.isOn(k) || p.heldUntilMs > now) continue;
-      if (pick === undefined || p.lastHandedMs < pick[1].lastHandedMs) pick = entry;
+      // A partition check_now asked about since it was last handed out goes first.
+      if (pick === undefined || askedSinceHanded(p) > askedSinceHanded(pick[1]) || (askedSinceHanded(p) === askedSinceHanded(pick[1]) && p.lastHandedMs < pick[1].lastHandedMs)) pick = entry;
     }
     if (pick === undefined) return { contract: CONTRACT_VERSION, ok: true, work: null };
     const [k, p] = pick;

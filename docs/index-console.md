@@ -145,6 +145,14 @@ request couldn't be written, is released by the minute's retry round.
 The console shows each clear with the count before, the count after, and when
 the last backup still holding the data expires.
 
+**Clears from other systems.** Another system the firm runs can ask for a
+rebuild or a stop through the [index changes webhook](index-changes.md). Its
+clears take the same path and are listed with the others. A webhook rebuild
+can be **waiting for its slot**: rebuilds through the webhook are capped at
+one an hour per mailbox or site, and the target is held until the slot. An
+administrator's rebuild from the console never counts against that cap, and
+releases a partition the cap holds.
+
 **If this server is restored** from a backup taken while a clear was waiting,
 that request can be lost. The person who asked was told it hadn't happened.
 The alert names the request, so the operator restoring this server asks the
@@ -228,6 +236,12 @@ stays granted at the site until someone removes it there.
 | `GET /api/manage/index/admin/clears/{id}` | Global Administrator | One clear |
 | `POST /api/manage/index/admin/suspend` | Global Administrator | Suspends or resumes the sync copy |
 | `POST /api/manage/index/admin/end-all` | Global Administrator | Ends every grant and site |
+| `GET /api/manage/index/admin/systems` | Global Administrator | The webhook's credentials, and partitions its rebuild cap holds ([index changes webhook](index-changes.md)) |
+| `POST /api/manage/index/admin/systems` | Global Administrator | Issues a credential |
+| `POST /api/manage/index/admin/systems/{systemId}/revoke` | Global Administrator | Revokes one |
+
+The three `systems` routes also answer 404 while `MCP_INDEX_CHANGES_ENABLED` is
+off.
 
 ## Tables
 
@@ -243,6 +257,6 @@ grants](index-grants.md#the-stop-record)).
 ## The index's calls
 
 The console uses five of the index's calls, over the same transport, identity
-and protocol version (`6.1.1`) as `find`: `status`, `opt_in`, `stop`, `clear`
+and protocol version (`7.1.0`) as `find`: `status`, `opt_in`, `stop`, `clear`
 and `clear_status`. Every answer is checked field by field, and one that
 doesn't fit is treated as the index being unavailable.

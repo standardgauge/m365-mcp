@@ -83,4 +83,52 @@ describe('IndexConsole', () => {
     await waitFor(() => expect(calls.some((c) => c.url === '/api/manage/index/admin/sites')).toBe(true));
     expect(calls.find((c) => c.url === '/api/manage/index/admin/sites')?.body).toEqual({ screenId: 's'.repeat(32), lifetime: '90d', acknowledged: true });
   });
+
+  it('issues a credential for another system and shows its signing secret once, and offers a rebuild for a partition the cap holds', async () => {
+    const system = {
+      systemId: 'sys_aaaaaaaaaaaaaaaaaaaaaaaa', name: 'Offboarding', limits: { actions: ['stop'], mailboxes: 'any', sites: [] },
+      auth: { kind: 'secret', expiresAt: '2027-03-01T00:00:00Z' }, createdAt: '2026-12-01T00:00:00Z', createdBy: 'admin@fabrikam.com', revokedAt: null,
+    };
+    const held = { target: { kind: 'mailbox', owner: '11111111-1111-4111-8111-111111111111' }, heldAt: '2026-12-01T03:00:00Z' };
+    const calls = stubFetch(({ method, url }) => {
+      if (url === '/api/manage/index/admin' && method === 'GET') return { body: ADMIN_VIEW };
+      if (url === '/api/manage/index/admin/systems' && method === 'GET') return { body: { systems: [], capped: [held] } };
+      if (url === '/api/manage/index/admin/systems' && method === 'POST') return { status: 201, body: { system, secret: 'the-secret-value' } };
+      if (url === '/api/manage/index/admin/clear') return { status: 202, body: { requestId: 'clr_2', kind: 'rebuild', target: held.target, requestedAt: '2026-12-01T04:00:00Z', state: 'under_way', tries: 1, lastCode: null, countBefore: 3, countAfter: null, backupExpiresAt: null } };
+      return undefined;
+    });
+    render(<IndexAdmin userId="a" />);
+    expect(await screen.findByText('Other systems')).toBeInTheDocument();
+    await userEvent.type(screen.getByRole('textbox', { name: /Name/ }), 'Offboarding');
+    await userEvent.click(screen.getByRole('checkbox', { name: 'stop' }));
+    await userEvent.click(screen.getByRole('checkbox', { name: /Any person/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'Issue credential' }));
+    expect(await screen.findByText('the-secret-value')).toBeInTheDocument();
+    expect(calls.find((c) => c.url === '/api/manage/index/admin/systems' && c.method === 'POST')?.body).toEqual({
+      name: 'Offboarding',
+      limits: { actions: ['check', 'stop'], mailboxes: 'any', sites: [] },
+      auth: { kind: 'secret', days: 90 },
+    });
+    await userEvent.click(screen.getByRole('button', { name: 'Done' }));
+    expect(screen.queryByText('the-secret-value')).not.toBeInTheDocument();
+
+    expect(screen.getByText('Held by the rebuild cap')).toBeInTheDocument();
+    const rebuilds = screen.getAllByRole('button', { name: 'Clear and rebuild' });
+    await userEvent.click(rebuilds[rebuilds.length - 1]);
+    await waitFor(() => expect(calls.some((c) => c.url === '/api/manage/index/admin/clear')).toBe(true));
+    expect(calls.find((c) => c.url === '/api/manage/index/admin/clear')?.body).toEqual({ target: held.target, kind: 'rebuild' });
+  });
+
+  it('shows a webhook rebuild waiting for its slot', async () => {
+    stubFetch(({ url }) => {
+      if (url === '/api/manage/index/admin') {
+        return { body: { ...ADMIN_VIEW, clears: [{ requestId: 'clr_3', kind: 'rebuild', target: { kind: 'site', site: 's' }, requestedAt: '2026-12-01T00:10:00Z', state: 'joined', slotAt: '2026-12-01T01:00:00Z', tries: 0, lastCode: null, countBefore: null, countAfter: null, backupExpiresAt: null }] } };
+      }
+      if (url === '/api/manage/index/admin/systems') return { status: 404, body: { error: 'Not found' } };
+      return undefined;
+    });
+    render(<IndexAdmin userId="a" />);
+    expect(await screen.findByText('Waiting for its slot')).toBeInTheDocument();
+    expect(screen.queryByText('Other systems')).not.toBeInTheDocument();
+  });
 });

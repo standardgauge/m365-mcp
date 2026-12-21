@@ -1,7 +1,7 @@
 // Conformance tests for the index, which answers every call in the contract:
 // find, forget, opt_in, stop, clear, clear_status, status, subject_runs,
 // approve_subject_run, due, sources, write, check_results, presence,
-// pinned_list_lost and policy_revision. A real index passes these with a
+// pinned_list_lost, policy_revision and check_now. A real index passes these with a
 // harness over its test database; the fake passes them with its own. Content
 // goes in only the way m365-mcp sends it: due, the work's list of sources,
 // then write.
@@ -39,6 +39,7 @@ const IN_ARCHIVE: Source = { kind: 'mail_folder', folderId: ARCHIVE };
 const IN_DOCUMENTS: Source = { kind: 'drive', driveId: DOCUMENTS };
 const IN_RECORDS: Source = { kind: 'drive', driveId: RECORDS };
 const HOUR = 3600;
+const HOUR_MS = HOUR * 1000;
 
 const CONTOSO_TAG = 7_310_021;
 const NORTHWIND_TAG = 5_550_102;
@@ -296,6 +297,18 @@ function reportFor(answer: IndexResult<'status'>, partition: PartitionRef) {
   return answer.partitions.find((p) => samePartition(p.partition, partition));
 }
 
+function checkNow(side: IndexSide, partition: unknown, items: readonly { source: Source; itemId: string }[] | null) {
+  return call(side, 'check_now', { contract: V, partition, items });
+}
+
+/** Asks what is due once, sends that work's list, and returns the work. */
+async function dueOnce(side: IndexSide): Promise<Work> {
+  const answer = expectResult(await call(side, 'due', { contract: V, policyRevision: 1, endedGrants: [] }), 'due');
+  ensure(answer.work !== null, 'work was handed out');
+  expectResult(await sendList(side, answer.work, defaultSources(answer.work.partition)), 'the work\'s list of sources');
+  return answer.work;
+}
+
 function presence(side: IndexSide, work: Work, items: readonly { source: Source; itemId: string }[]) {
   return call(side, 'presence', { contract: V, partition: work.partition, epoch: work.epoch, optInRecord: work.optInRecord, lease: work.lease, policyRevision: 1, items });
 }
@@ -329,11 +342,11 @@ export function indexConformance(): readonly ConformanceCase<IndexSide>[] {
     {
       name: 'refuses a request from another major version, and one that does not fit the schema',
       async run(side) {
-        expectRefusal(await call(side, 'find', { contract: '7.0.0', person: PEOPLE.adele, question: 'q', partitions: [ADELE] }), 'version_unsupported', 'another major');
-        expectRefusal(await call(side, 'due', { contract: '5.0.0', policyRevision: 1, endedGrants: [] }), 'version_unsupported', 'the major before');
+        expectRefusal(await call(side, 'find', { contract: '8.0.0', person: PEOPLE.adele, question: 'q', partitions: [ADELE] }), 'version_unsupported', 'another major');
+        expectRefusal(await call(side, 'due', { contract: '6.1.1', policyRevision: 1, endedGrants: [] }), 'version_unsupported', 'the major before');
         expectRefusal(await call(side, 'find', { contract: V, person: PEOPLE.adele, question: 'q', partitions: [ADELE], debug: true }), 'invalid_request', 'an unknown field');
         expectRefusal(await call(side, 'find', { contract: V, person: 'Adele', question: 'q', partitions: [ADELE] }), 'invalid_request', 'a person who is not an object id');
-        expectResult(await call(side, 'find', { contract: '6.999.0', person: PEOPLE.adele, question: 'q', partitions: [ADELE] }), 'a later minor of its own major');
+        expectResult(await call(side, 'find', { contract: '7.999.0', person: PEOPLE.adele, question: 'q', partitions: [ADELE] }), 'a later minor of its own major');
       },
     },
     {
@@ -426,6 +439,62 @@ export function indexConformance(): readonly ConformanceCase<IndexSide>[] {
         same(answer.partitions.map((p) => p.partition), [ADELE, SITE_P, unknown], 'one report per partition, in order');
         same(answer.partitions.map((p) => p.searched), [true, true, false], 'a partition never indexed is not searched');
         same(answer.partitions.map((p) => p.lastSuccess), [synced, synced, null], 'last success for age');
+      },
+    },
+    {
+      name: 'gives the asker\'s own mailbox on find its coverage and first-pass state as status does, and never the counts behind it',
+      async run(side) {
+        await side.harness.advanceClock(37 * 60 + 12);
+        const { work, synced } = await populate(side);
+        const own = async () => {
+          const answer = expectResult(await find(side, [ADELE]), 'find');
+          const mine = expectResult(await status(side, { kind: 'person', person: PEOPLE.adele }), 'status');
+          const report = answer.partitions[0];
+          same([report?.coverage, report?.firstPass], [reportFor(mine, ADELE)?.coverage, reportFor(mine, ADELE)?.firstPass], 'the figures status gives her, the same');
+          return report;
+        };
+        same(await own(), { partition: ADELE, searched: true, lastSuccess: synced, coverage: 100, firstPass: 'running' }, 'her own mailbox in full, its age exact, its archive not walked yet');
+        const without = (itemId: string, reason: string) => ({ change: 'without_text', itemId, contentVersion: 'v2', itemDate: '2026-11-05T09:00:00Z', reason });
+        const items = [without(ITEMS.lunchPlan, 'unreadable'), without('AAMkAD-adele-photo', 'no_text')];
+        expectResult(await write(side, work.adele, IN_INBOX, [], { items, fromCursor: 'handle-z', more: true }), 'items without text');
+        same((await own())?.coverage, 66, 'two stored of three readable, rounded down; the photo is left out');
+        expectResult(await walk(side, work.adele, IN_ARCHIVE), 'the archive walked');
+        same((await own())?.firstPass, 'finished', 'finished once every source on the list is walked');
+        const both = expectResult(await find(side, [ADELE, SITE_P]), 'find with a site');
+        same(Object.keys(both.partitions[0] ?? {}).sort(), ['coverage', 'firstPass', 'lastSuccess', 'partition', 'searched'], 'never the counts behind it');
+        await call(side, 'stop', { contract: V, requestId: requestId(), target: ADELE, requestedBy: ADMIN });
+        const stopped = expectResult(await find(side, [ADELE]), 'after a stop').partitions[0];
+        same([stopped?.searched, stopped?.coverage, stopped?.firstPass], [false, null, 'running'], 'a mailbox not searched covers nothing');
+      },
+    },
+    {
+      name: 'gives a site\'s last success on find rounded down to the hour, and never its coverage or first-pass state',
+      async run(side) {
+        // A minute and a second before an hour, on whatever clock the side keeps.
+        const pastHour = (Date.parse(await side.harness.now()) % HOUR_MS) / 1000;
+        await side.harness.advanceClock((2 * HOUR - pastHour - 61) % HOUR);
+        const site = await siteWork(side);
+        expectResult(await sendList(side, site, [IN_DOCUMENTS]), 'one drive');
+        await side.harness.advanceClock(60);
+        const late = await side.harness.now();
+        expectResult(await write(side, site, IN_DOCUMENTS, SITE_ITEMS), 'a walk that ends a second before the hour');
+        const hour = Date.parse(late) - (HOUR - 1) * 1000;
+        same(hour % HOUR_MS, 0, 'a second before the hour');
+        same(await firstPass(side, SITE_P), 'finished', 'an administrator sees the first pass finished');
+        same(Date.parse(reportFor(expectResult(await status(side, ADMIN_VIEW), 'status'), SITE_P)?.lastSuccess ?? ''), Date.parse(late), 'and the exact time');
+        const report = async () => {
+          const answer = expectResult(await find(side, [SITE_P]), 'find');
+          same(answer.partitions.length, 1, 'one report');
+          const [only] = answer.partitions;
+          same(Object.keys(only ?? {}).sort(), ['lastSuccess', 'partition', 'searched'], 'no coverage or first-pass state, whoever asks');
+          return Date.parse(only?.lastSuccess ?? '');
+        };
+        same(await report(), hour, 'its last success rounded down to the hour');
+        await side.harness.advanceClock(1);
+        const next = await nextSiteWork(side);
+        expectResult(await sendList(side, next, [IN_DOCUMENTS]), 'the list again');
+        expectResult(await walk(side, next, IN_DOCUMENTS), 'walked again, past the next hour');
+        same(await report(), hour + HOUR_MS, 'the next hour, rounded down again');
       },
     },
     {
@@ -778,6 +847,98 @@ export function indexConformance(): readonly ConformanceCase<IndexSide>[] {
         same(workFor(await takeAll(side, 2), BIANCA).check, [], 'checked, so nothing due');
         await side.harness.advanceClock(LIMITS.holdSeconds);
         same(workFor(await takeAll(side, 3), BIANCA).check.length, BIANCA_ITEMS.length, 'a rise carried on due starts it too');
+      },
+    },
+    {
+      name: 'check_now marks the items named that it holds due at once, lists them before those due by age, and keeps them due until a check made after the ask confirms them',
+      async run(side) {
+        const { synced } = await populate(side);
+        await side.harness.advanceClock(LIMITS.holdSeconds);
+        const asked = [
+          { source: IN_INBOX, itemId: ITEMS.renewalQuote },
+          { source: IN_ARCHIVE, itemId: ITEMS.identityNote },
+          { source: IN_INBOX, itemId: 'AAMkAGI2-never-written' },
+        ];
+        same(expectResult(await checkNow(side, ADELE, asked), 'check now').marked, 1, 'only the item held under the folder named');
+        same(expectResult(await checkNow(side, ADELE, asked.slice(0, 1)), 'asked again').marked, 1, 'asking again marks it again');
+        same(await side.harness.vectors(ADELE), ROWS.adele, 'nothing removed by the ask');
+        const first = await dueOnce(side);
+        ensure(samePartition(first.partition, ADELE), 'the partition asked about');
+        same(first.check, [{ source: IN_INBOX, itemId: ITEMS.renewalQuote }], 'the item, once, and nothing not yet due');
+        expectResult(await checkResults(side, first, [{ source: IN_INBOX, itemId: ITEMS.renewalQuote, outcome: 'allowed' }], synced), 'a check made before the ask');
+        await side.harness.advanceClock(LIMITS.holdSeconds);
+        const again = workFor(await takeAll(side), ADELE);
+        same(again.check, [{ source: IN_INBOX, itemId: ITEMS.renewalQuote }], 'still due after a check made before the ask');
+        expectResult(await checkResults(side, again, [{ source: IN_INBOX, itemId: ITEMS.renewalQuote, outcome: 'allowed' }], await side.harness.now()), 'checked now');
+        await side.harness.advanceClock(LIMITS.holdSeconds);
+        ensure((await takeAll(side)).every((w) => w.check.length === 0), 'nothing due once it is checked');
+        // The other two are now due by age; the one just checked is not, until it is asked about again.
+        await side.harness.advanceClock(LIMITS.recheckHours * HOUR - 3 * LIMITS.holdSeconds);
+        expectResult(await checkNow(side, ADELE, [{ source: IN_INBOX, itemId: ITEMS.renewalQuote }]), 'asked about again');
+        await side.harness.advanceClock(1);
+        const mixed = workFor(await takeAll(side), ADELE);
+        same(mixed.check[0], { source: IN_INBOX, itemId: ITEMS.renewalQuote }, 'the item asked about before those due by age, though it is the newest');
+        same(mixed.check.slice(1).map((c) => c.itemId).sort(), [ITEMS.lunchPlan, ITEMS.identityNote].sort(), 'then those due by age');
+      },
+    },
+    {
+      name: 'check_now with no items marks every item the partition holds, hands it out before partitions whose turn comes first, and only a check result removes one',
+      async run(side) {
+        await populate(side);
+        await side.harness.advanceClock(LIMITS.holdSeconds);
+        // Hand the site out last, so in its usual turn it would come after the others.
+        for (let i = 0; i < 3; i += 1) {
+          if (samePartition((await dueOnce(side)).partition, SITE_P)) break;
+          await side.harness.advanceClock(1);
+        }
+        await side.harness.advanceClock(LIMITS.holdSeconds);
+        same(expectResult(await checkNow(side, SITE_P, null), 'check the site now').marked, SITE_ITEMS.length, 'every item the site holds');
+        same(await side.harness.vectors(SITE_P), ROWS.site, 'nothing removed by the ask');
+        const found = expectResult(await find(side, [SITE_P], {}, 'Contoso migration plan'), 'find');
+        ensure(found.candidates.some((c) => c.itemId === ITEMS.migrationPlan), 'nothing hidden by the ask');
+        const work = await dueOnce(side);
+        ensure(samePartition(work.partition, SITE_P), 'the site goes first, ahead of its turn');
+        same(work.check.map((c) => c.itemId).sort(), SITE_ITEMS.map((i) => i.itemId).sort(), 'each of its items');
+        const answer = expectResult(
+          await checkResults(side, work, [
+            { source: IN_DOCUMENTS, itemId: ITEMS.migrationPlan, outcome: 'removed' },
+            { source: IN_DOCUMENTS, itemId: ITEMS.scopeDoc, outcome: 'allowed' },
+          ], await side.harness.now()),
+          'check results',
+        );
+        same([answer.confirmed, answer.removed], [1, 1], 'confirmed and removed');
+        same(await side.harness.vectors(SITE_P), ROWS.site - 2, 'the refused item goes, by its check result');
+        await side.harness.advanceClock(LIMITS.holdSeconds);
+        same(workFor(await takeAll(side), SITE_P).check, [], 'nothing left due');
+      },
+    },
+    {
+      name: 'check_now marks nothing confirmed at the same instant as the ask, as due counts it, and marks it once the clock has moved',
+      async run(side) {
+        // populate's writes confirm every item at this instant; the clock hasn't moved.
+        await populate(side);
+        same(expectResult(await checkNow(side, ADELE, [{ source: IN_INBOX, itemId: ITEMS.renewalQuote }]), 'named, at the same instant').marked, 0, 'an item confirmed at the ask is not due');
+        same(expectResult(await checkNow(side, SITE_P, null), 'whole, at the same instant').marked, 0, 'nor is any item of a partition confirmed at the ask');
+        await side.harness.advanceClock(LIMITS.holdSeconds);
+        ensure((await takeAll(side)).every((w) => w.check.length === 0), 'nothing due from an ask at the same instant');
+        same(expectResult(await checkNow(side, ADELE, [{ source: IN_INBOX, itemId: ITEMS.renewalQuote }]), 'named, later').marked, 1, 'the item, once the clock has moved');
+        same(expectResult(await checkNow(side, SITE_P, null), 'whole, later').marked, SITE_ITEMS.length, 'every item of the site, once the clock has moved');
+      },
+    },
+    {
+      name: 'check_now answers marked 0 for a target that is stopped or was never on, and refuses the firm, a source of the wrong kind and more items than the limit',
+      async run(side) {
+        await populate(side);
+        expectResult(await call(side, 'stop', { contract: V, requestId: requestId(), target: BIANCA, requestedBy: ADMIN }), 'stop Bianca');
+        same(expectResult(await checkNow(side, BIANCA, null), 'a stopped mailbox').marked, 0, 'nothing to check');
+        same(expectResult(await checkNow(side, { kind: 'site', site: OTHER_SITE }, null), 'a site never on').marked, 0, 'nothing to check');
+        await side.harness.advanceClock(LIMITS.holdSeconds);
+        ensure(!(await takeAll(side)).some((w) => samePartition(w.partition, BIANCA)), 'a stopped target is still never handed out');
+        expectRefusal(await checkNow(side, FIRM, null), 'invalid_request', 'the whole firm');
+        expectRefusal(await checkNow(side, ADELE, [{ source: IN_DOCUMENTS, itemId: ITEMS.renewalQuote }]), 'invalid_request', 'a drive under a mailbox');
+        const many = Array.from({ length: LIMITS.checkNowItems + 1 }, (_, i) => ({ source: IN_INBOX, itemId: `AAMkAGI2-many-${i}` }));
+        expectRefusal(await checkNow(side, ADELE, many), 'invalid_request', 'more items than one call takes');
+        expectRefusal(await checkNow(side, ADELE, []), 'invalid_request', 'an empty list, which is not the whole partition');
       },
     },
     {

@@ -110,6 +110,9 @@ describe('no route or tool reaches the change feed', () => {
     expect(off.routes.length).toBeGreaterThan(20);
     expect(on.tools).toEqual(off.tools);
     expect(on.routes).toEqual(off.routes);
-    for (const r of [...on.routes, ...on.tools]) expect(r).not.toMatch(/change|delta|cursor|reconcile/i);
+    // The index changes webhook takes calls from other systems and reaches none of the feed's code (the
+    // import walk above); its path is fixed by the index's design. These two exact routes are the exception.
+    const WEBHOOK = new Set(['http indexChanges api/index/changes POST', 'http indexChangesStatus api/index/changes/{changeId} GET']);
+    for (const r of [...on.routes, ...on.tools]) if (!WEBHOOK.has(r.trim())) expect(r).not.toMatch(/change|delta|cursor|reconcile/i);
   }, 120_000);
 });

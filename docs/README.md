@@ -17,6 +17,10 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   lets the sync-only copy read their mail for a retrieval index, through a
   separate `Mail.Read`-only registration; the lifetime, every way it ends, the
   stop record, and what every read passes
+- [Index changes webhook](index-changes.md) — off by default: other systems
+  the firm runs ask this server to check, rebuild or stop what the index holds
+  for a mailbox or site, each with its own limited credential, under a rebuild
+  cap.
 - [Search index console](index-console.md) — off by default: opting a mailbox
   in and out, picking shared sites, clearing a person, a site or the firm, and
   what counts as cleared; the suspend and end-all switches

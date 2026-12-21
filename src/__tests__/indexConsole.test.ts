@@ -1002,7 +1002,8 @@ describe('with the feature off', () => {
     delete process.env[INDEX_GRANTS_ENV];
     const tablesBefore = [...memoryTables.tables.keys()].sort();
     const names = [...handlers.keys()].filter((n) => n.startsWith('indexConsole') || n.startsWith('manageIndex') || n === 'indexConsentCallback');
-    expect(names.length).toBe(14);
+    // Fourteen console routes, and the three for the webhook's credentials (docs/index-changes.md).
+    expect(names.length).toBe(17);
     for (const name of names) {
       const req = { method: 'POST', headers: new Headers(), query: new URLSearchParams(), params: {}, json: async () => ({}) } as unknown as HttpRequest;
       const res = await handlers.get(name)!(req, { error: () => undefined } as unknown as InvocationContext);

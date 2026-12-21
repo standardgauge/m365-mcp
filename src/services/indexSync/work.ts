@@ -50,6 +50,7 @@ import { GrantRefused } from '../indexGrants/config.js';
 import type { CheckOutcome, ReadOutcome } from '../indexBatch.js';
 import type { SwitchState, WalkScope, WalkVerdict } from './control.js';
 import { mailboxEntries, type SyncTagRead, type TagState } from './tags.js';
+import type { CheckAskQueue } from './checkNow.js';
 import {
   isTryLater,
   retryAfterMs,
@@ -113,6 +114,11 @@ export interface SyncDeps {
   sleep(ms: number): Promise<boolean>;
   /** True once the loop is stopping, read on every step, so a stop ends the work at its next step. */
   stopped(): boolean;
+  /**
+   * Asks from other systems to check items now, which the loop sends as
+   * check_now before it asks what is due (checkNow.ts). Absent, there are none.
+   */
+  checkAsks?: CheckAskQueue;
 }
 
 export type WorkResult =

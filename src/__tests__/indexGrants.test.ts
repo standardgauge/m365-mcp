@@ -1118,12 +1118,15 @@ function siteModuleTables(): string[] {
   return [...new Set(names)];
 }
 
-/** The tables the sync loop names (services/indexSync): its switch and full-resync cap. */
+/**
+ * The tables the sync loop names (services/indexSync): its switch and
+ * full-resync cap, and the asks to check now it sends, whose table the
+ * webhook's module names (services/indexChanges/checkAsks.ts).
+ */
 function syncLoopTables(): string[] {
   const dir = join(__dirname, '..', 'services', 'indexSync');
-  return [...new Set(readdirSync(dir)
-    .filter((f) => f.endsWith('.ts'))
-    .flatMap((f) => [...readFileSync(join(dir, f), 'utf8').matchAll(/\b\w*TABLE\w*\s*=\s*'(\w+)'|getTableClient\(\s*'(\w+)'/g)].map((m) => m[1] ?? m[2])))];
+  const files = [...readdirSync(dir).filter((f) => f.endsWith('.ts')).map((f) => join(dir, f)), join(__dirname, '..', 'services', 'indexChanges', 'checkAsks.ts')];
+  return [...new Set(files.flatMap((f) => [...readFileSync(f, 'utf8').matchAll(/\b\w*TABLE\w*\s*=\s*'(\w+)'|getTableClient\(\s*'(\w+)'/g)].map((m) => m[1] ?? m[2])))];
 }
 
 describe('the tables the sync copy uses', () => {
@@ -1166,10 +1169,11 @@ describe('the tables the sync copy uses', () => {
     const site = siteModuleTables();
     expect(site.filter((t) => !listed.includes(t))).toEqual([]);
     const loop = syncLoopTables();
-    expect(loop.sort()).toEqual(['IndexSyncControl', 'IndexSyncResyncCap']);
-    // The switch is read-only to the copy it stops; only the cap is written.
+    expect(loop.sort()).toEqual(['IndexCheckAsks', 'IndexSyncControl', 'IndexSyncResyncCap']);
+    // The switch is read-only to the copy it stops; the cap and the asks it settles are written.
     expect(SYNC_READ_TABLES as readonly string[]).toContain('IndexSyncControl');
     expect(SYNC_READ_WRITE_TABLES as readonly string[]).toContain('IndexSyncResyncCap');
+    expect(SYNC_READ_WRITE_TABLES as readonly string[]).toContain('IndexCheckAsks');
     expect([...new Set([...touched, ...site, ...loop])].sort()).toEqual([...listed].sort());
   });
 });
