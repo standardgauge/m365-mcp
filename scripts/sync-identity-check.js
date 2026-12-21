@@ -34,10 +34,11 @@
  *      session), and exactly the image-pull identity and its own two: the
  *      Graph identity, declared once unconditionally and named exactly
  *      '${appName}-sync', and the storage identity, named exactly
- *      '${appName}-sync-storage'. Its one secret is the index grant key, a
- *      Key Vault reference to the module's own 'mcp-index-grant-key' secret,
- *      read with the storage identity and bound to MCP_INDEX_GRANT_KEY; no
- *      other secret, no secret value, no other secretRef. Every Azure role
+ *      '${appName}-sync-storage'. Its secrets are exactly SYNC_SECRETS below,
+ *      the index grant key and the grant registration's client secret, each a
+ *      Key Vault reference to the module's own secret of that name, read with
+ *      the storage identity and bound to its one setting; no other secret, no
+ *      secret value, no other secretRef. Every Azure role
  *      the module assigns goes to the storage identity, never the Graph
  *      identity. The image-pull identity is a parameter, so every template
  *      deploying the module must pass it the resolved acrPullIdentity and
@@ -81,10 +82,10 @@
  *      tables: Storage Table Data Reader on each table in READ_TABLES and
  *      Storage Table Data Contributor on each in READ_WRITE_TABLES, every one
  *      scoped to that table and not the account, plus Key Vault Secrets User
- *      on the grant key secret alone. Nothing on any other table, and in
+ *      on each of its own secrets alone. Nothing on any other table, and in
  *      particular nothing on the session, MSAL cache or install nonce tables.
  *      Its id appears in no resource but the sync app and those assignments.
- *      The sync app's one secret is the grant key, by reference, read with the
+ *      The sync app's secrets are SYNC_SECRETS, by reference, read with the
  *      storage identity. infra/sync-tables.json, which the template loops over,
  *      must list exactly the same tables, and src/services/syncTables.ts,
  *      which refuses any other table at runtime, is held to it by
@@ -130,10 +131,16 @@ const SYNC_USER_IDENTITIES = ['${acrPullIdentityId}', '${syncIdentity.id}', '${s
 const SESSION_KEYS = ['MCP_SESSION_HMAC_KEY', 'MCP_DATA_ENCRYPTION_KEY'];
 const SYNC_IDENTITY_REFS = ['acrPullIdentityId', 'syncStorageIdentity.id'];
 
-// The sync app's one secret: the index grant key, by Key Vault reference.
-const GRANT_KEY_SECRET = 'mcp-index-grant-key';
-const GRANT_KEY_ENV = 'MCP_INDEX_GRANT_KEY';
-const GRANT_KEY_SECRET_SYMBOL = 'grantKeySecret';
+// The sync app's secrets, each by Key Vault reference to a secret the module
+// declares: the index grant key, and the client secret of the separate grant
+// registration that redeems a grant's refresh token (docs/index-grants.md).
+// `secret` names both the vault secret and the app's secret, `env` the one
+// setting bound to it, `symbol` the module's declaration of the vault secret.
+const SYNC_SECRETS = [
+  { secret: 'mcp-index-grant-key', env: 'MCP_INDEX_GRANT_KEY', symbol: 'grantKeySecret' },
+  { secret: 'mcp-index-grant-client-secret', env: 'MCP_INDEX_GRANT_CLIENT_SECRET', symbol: 'grantClientSecretSecret' },
+];
+const SYNC_SECRET_NAMES = SYNC_SECRETS.map((s) => s.secret).join(', ');
 
 /**
  * The tables the sync copy may open (point 8). Read only where it only reads;
@@ -509,16 +516,16 @@ function closedGraph(file, src, code, found, names) {
 }
 
 /**
- * Point 4, the sync app's secrets: exactly one, the grant key, as a Key Vault
- * reference to the module's own 'mcp-index-grant-key' secret read with the
- * storage identity, and bound to MCP_INDEX_GRANT_KEY and nothing else.
+ * Point 4, the sync app's secrets: exactly SYNC_SECRETS, each a Key Vault
+ * reference to the module's own secret of that name read with the storage
+ * identity, and bound to its one setting and nothing else.
  */
-function grantKeyOnly(app, found) {
+function syncSecretsOnly(app, found) {
   const problems = [];
   const at = app.code.search(/\n\s*secrets\s*:\s*\[/i);
   const secretCount = (app.code.match(/\bsecrets\s*:/gi) || []).length;
   if (at === -1 || secretCount !== 1) {
-    problems.push(`the sync app must declare one secrets list holding only ${GRANT_KEY_SECRET}`);
+    problems.push(`the sync app must declare one secrets list holding only ${SYNC_SECRET_NAMES}`);
   } else {
     const open = app.code.indexOf('[', at);
     let depth = 0;
@@ -527,27 +534,48 @@ function grantKeyOnly(app, found) {
       if (app.code[end] === '[') depth += 1;
       else if (app.code[end] === ']' && --depth === 0) break;
     }
-    const entries = (app.code.slice(open + 1, end).match(/\{/g) || []).length;
-    if (entries !== 1) problems.push(`the sync app carries ${entries} secrets; it may carry only ${GRANT_KEY_SECRET}`);
-    const body = app.src.slice(open + 1, end);
-    const entry = (re) => (body.match(re) || [])[1];
-    if (/\bvalue\s*:/i.test(app.code.slice(open, end))) problems.push('the sync app carries a secret value; its one secret is a Key Vault reference');
-    if (entry(/\bname\s*:\s*'([^']*)'/) !== GRANT_KEY_SECRET) problems.push(`the sync app's secret is not named '${GRANT_KEY_SECRET}'`);
-    if ((entry(/\bkeyVaultUrl\s*:\s*([^\n]+)/) || '').trim() !== `${GRANT_KEY_SECRET_SYMBOL}.properties.secretUriWithVersion`) {
-      problems.push(`the sync app's secret does not reference ${GRANT_KEY_SECRET_SYMBOL}.properties.secretUriWithVersion`);
+    // Each entry, as source, located by its braces in the lexed text.
+    const entries = [];
+    for (let i = open + 1, d = 0, from = -1; i < end; i += 1) {
+      if (app.code[i] === '{' && d++ === 0) from = i;
+      else if (app.code[i] === '}' && --d === 0) entries.push({ src: app.src.slice(from, i + 1), code: app.code.slice(from, i + 1) });
     }
-    if ((entry(/\bidentity\s*:\s*([^\n]+)/) || '').trim() !== `${SYNC_STORAGE_IDENTITY_SYMBOL}.id`) {
-      problems.push(`the sync app's secret is not read with ${SYNC_STORAGE_IDENTITY_SYMBOL}`);
+    if (entries.length !== SYNC_SECRETS.length) problems.push(`the sync app carries ${entries.length} secrets; it may carry only ${SYNC_SECRET_NAMES}`);
+    if (/\bvalue\s*:/i.test(app.code.slice(open, end))) problems.push('the sync app carries a secret value; its secrets are Key Vault references');
+    const named = new Map();
+    for (const e of entries) {
+      const field = (re) => ((e.src.match(re) || [])[1] || '').trim();
+      const name = field(/\bname\s*:\s*'([^']*)'/);
+      const want = SYNC_SECRETS.find((x) => x.secret === name);
+      if (!want) {
+        problems.push(`the sync app's secret '${name}' is not one of ${SYNC_SECRET_NAMES}`);
+        continue;
+      }
+      if (named.has(name)) problems.push(`the sync app carries '${name}' more than once`);
+      named.set(name, e);
+      if (field(/\bkeyVaultUrl\s*:\s*([^\n]+)/) !== `${want.symbol}.properties.secretUriWithVersion`) {
+        problems.push(`the sync app's secret '${name}' does not reference ${want.symbol}.properties.secretUriWithVersion`);
+      }
+      if (field(/\bidentity\s*:\s*([^\n]+)/) !== `${SYNC_STORAGE_IDENTITY_SYMBOL}.id`) {
+        problems.push(`the sync app's secret '${name}' is not read with ${SYNC_STORAGE_IDENTITY_SYMBOL}`);
+      }
+    }
+    for (const want of SYNC_SECRETS) {
+      if (entries.length === SYNC_SECRETS.length && !named.has(want.secret)) problems.push(`the sync app does not carry '${want.secret}'`);
     }
   }
   const refs = [...app.src.matchAll(/\bsecretRef\s*:\s*'([^']*)'/gi)].map((m) => m[1]);
-  if (refs.length !== 1 || refs[0] !== GRANT_KEY_SECRET) problems.push(`the sync app's secretRefs are ${refs.join(', ') || 'none'}; it may use only '${GRANT_KEY_SECRET}'`);
-  if (!new RegExp(`name:\\s*'${GRANT_KEY_ENV}',\\s*secretRef:\\s*'${GRANT_KEY_SECRET}'`).test(app.src)) problems.push(`the sync app does not bind ${GRANT_KEY_ENV} to '${GRANT_KEY_SECRET}'`);
-  const secrets = found.filter((d) => d.symbol === GRANT_KEY_SECRET_SYMBOL);
-  if (secrets.length !== 1 || !isType(secrets[0], 'Microsoft.KeyVault/vaults/secrets') || secrets[0].existing || secrets[0].condition !== null || secrets[0].loop) {
-    problems.push(`'${GRANT_KEY_SECRET_SYMBOL}' must be one unconditional Microsoft.KeyVault/vaults/secrets declared in this file`);
-  } else if (declProps(secrets[0]).get('name') !== `'${GRANT_KEY_SECRET}'`) {
-    problems.push(`'${GRANT_KEY_SECRET_SYMBOL}' must be named exactly '${GRANT_KEY_SECRET}'`);
+  const sortedRefs = [...refs].sort().join(', ');
+  const wantRefs = SYNC_SECRETS.map((x) => x.secret).sort().join(', ');
+  if (sortedRefs !== wantRefs) problems.push(`the sync app's secretRefs are ${refs.join(', ') || 'none'}; it may use only ${SYNC_SECRET_NAMES}, each once`);
+  for (const want of SYNC_SECRETS) {
+    if (!new RegExp(`name:\\s*'${want.env}',\\s*secretRef:\\s*'${want.secret}'`).test(app.src)) problems.push(`the sync app does not bind ${want.env} to '${want.secret}'`);
+    const secrets = found.filter((d) => d.symbol === want.symbol);
+    if (secrets.length !== 1 || !isType(secrets[0], 'Microsoft.KeyVault/vaults/secrets') || secrets[0].existing || secrets[0].condition !== null || secrets[0].loop) {
+      problems.push(`'${want.symbol}' must be one unconditional Microsoft.KeyVault/vaults/secrets declared in this file`);
+    } else if (declProps(secrets[0]).get('name') !== `'${want.secret}'`) {
+      problems.push(`'${want.symbol}' must be named exactly '${want.secret}'`);
+    }
   }
   return problems;
 }
@@ -625,7 +653,7 @@ function checkTemplates(files) {
       }
       const app = apps[0];
       if (/\bingress\s*:/i.test(app.code)) fail(file, 'the sync app has an ingress; it must have no address');
-      for (const p of grantKeyOnly(app, found)) fail(file, p);
+      for (const p of syncSecretsOnly(app, found)) fail(file, p);
       if (!/name:\s*'MCP_RUN_MODE',\s*value:\s*'sync'/.test(app.src)) fail(file, "the sync app does not set MCP_RUN_MODE to 'sync'");
       if (!/name:\s*'AzureWebJobsDisableHomepage',\s*value:\s*'true'/.test(app.src)) fail(file, "the sync app does not turn off the host's landing page");
       for (const key of SESSION_KEYS) {
@@ -863,31 +891,47 @@ function checkSnapshots(snapshots) {
     }
     if (prop(config, 'ingress')) fail(sync, 'the sync app has an ingress; it must have no address');
 
-    // Its one secret: the grant key, by reference, read with one of its own.
+    // Its secrets: SYNC_SECRETS, by reference, each read with the same one
+    // of its own identities, the storage identity.
     const secrets = prop(config, 'secrets');
     const secretList = Array.isArray(secrets) ? secrets : secrets ? [secrets] : [];
-    if (secretList.length !== 1) {
-      fail(sync, `the sync app carries ${secretList.length} secrets; it may carry only ${GRANT_KEY_SECRET}`);
+    if (secretList.length !== SYNC_SECRETS.length) {
+      fail(sync, `the sync app carries ${secretList.length} secrets; it may carry only ${SYNC_SECRET_NAMES}`);
       continue;
     }
-    const secret = secretList[0];
-    const storageId = lower(prop(secret, 'identity'));
-    if (prop(secret, 'name') !== GRANT_KEY_SECRET) fail(sync, `the sync app's secret is '${prop(secret, 'name')}', expected '${GRANT_KEY_SECRET}'`);
-    if (prop(secret, 'value') !== undefined) fail(sync, 'the sync app carries a secret value; its one secret is a Key Vault reference');
-    if (!own.includes(storageId)) {
-      fail(sync, `the sync app's secret is read with '${prop(secret, 'identity')}', not an identity of its own`);
-      continue;
+    const storageId = lower(prop(secretList[0], 'identity'));
+    let secretsOk = true;
+    const seenSecrets = new Set();
+    for (const secret of secretList) {
+      const name = prop(secret, 'name');
+      if (!SYNC_SECRETS.some((x) => x.secret === name)) fail(sync, `the sync app's secret is '${name}', expected one of ${SYNC_SECRET_NAMES}`);
+      else if (seenSecrets.has(name)) fail(sync, `the sync app carries '${name}' more than once`);
+      seenSecrets.add(name);
+      if (prop(secret, 'value') !== undefined) fail(sync, 'the sync app carries a secret value; its secrets are Key Vault references');
+      if (lower(prop(secret, 'identity')) !== storageId || !own.includes(storageId)) {
+        fail(sync, `the sync app's secret '${name}' is read with '${prop(secret, 'identity')}', not the one identity of its own its secrets are read with`);
+        secretsOk = false;
+      }
     }
+    if (!secretsOk) continue;
     const graphId = own.find((id) => id !== storageId);
     if (!graphId.endsWith('-sync')) fail(sync, `the sync app's Graph identity is '${graphId}', expected one named <appName>-sync`);
     if (!storageId.endsWith('-sync-storage')) fail(sync, `the sync app's storage identity is '${storageId}', expected one named <appName>-sync-storage`);
-    const grantKeySecrets = syncRes.filter((r) => lower(prop(r, 'type')) === VAULT_SECRET_TYPE && lower(prop(r, 'id')).endsWith(`/secrets/${GRANT_KEY_SECRET}`));
-    if (grantKeySecrets.length !== 1) {
-      fail(sync, `must deploy exactly one Key Vault secret '${GRANT_KEY_SECRET}', found ${grantKeySecrets.length}`);
-      continue;
+    const vaultSecrets = [];
+    for (const want of SYNC_SECRETS) {
+      const deployed = syncRes.filter((r) => lower(prop(r, 'type')) === VAULT_SECRET_TYPE && lower(prop(r, 'id')).endsWith(`/secrets/${want.secret}`));
+      if (deployed.length !== 1) {
+        fail(sync, `must deploy exactly one Key Vault secret '${want.secret}', found ${deployed.length}`);
+        secretsOk = false;
+        continue;
+      }
+      vaultSecrets.push(deployed[0]);
+      const id = lower(prop(deployed[0], 'id'));
+      const ref = secretList.find((x) => prop(x, 'name') === want.secret);
+      if (ref && !lower(prop(ref, 'keyVaultUrl')).includes(`'${id}'`)) fail(sync, `the sync app's secret '${want.secret}' does not reference '${prop(deployed[0], 'id')}'`);
     }
-    const grantKeyId = lower(prop(grantKeySecrets[0], 'id'));
-    if (!lower(prop(secret, 'keyVaultUrl')).includes(`'${grantKeyId}'`)) fail(sync, `the sync app's secret does not reference '${prop(grantKeySecrets[0], 'id')}'`);
+    if (!secretsOk) continue;
+    const vaultSecretIds = vaultSecrets.map((r) => lower(prop(r, 'id')));
 
     const homepage = (prop(prop(prop(app, 'properties'), 'template'), 'containers') || []).some((c) =>
       (prop(c, 'env') || []).some((e) => prop(e, 'name') === 'AzureWebJobsDisableHomepage' && prop(e, 'value') === 'true'),
@@ -898,12 +942,14 @@ function checkSnapshots(snapshots) {
         const name = String(prop(e, 'name') ?? '');
         if (SESSION_KEYS.some((k) => k.toLowerCase() === name.toLowerCase())) fail(sync, `the sync app names ${name}; it must hold no session store key`);
         const ref = prop(e, 'secretRef');
-        if (ref !== undefined && !(ref === GRANT_KEY_SECRET && name === GRANT_KEY_ENV)) fail(sync, `the sync app binds ${name} to secret '${ref}'; only ${GRANT_KEY_ENV} may name a secret`);
+        if (ref !== undefined && !SYNC_SECRETS.some((x) => x.secret === ref && x.env === name)) {
+          fail(sync, `the sync app binds ${name} to secret '${ref}'; only ${SYNC_SECRETS.map((x) => `${x.env} to '${x.secret}'`).join(' and ')} may name a secret`);
+        }
       }
     }
 
     // The storage identity's roles: exactly one per listed table, scoped to
-    // the table, and one on the grant key secret. A role names its principal
+    // the table, and one on each of its secrets. A role names its principal
     // by a reference to the identity's resource id.
     const key = (r) => `${lower(prop(r, 'type'))} ${lower(prop(r, 'id'))}`;
     const before = new Map(baseRes.map((r) => [key(r), canonical(r)]));
@@ -922,7 +968,7 @@ function checkSnapshots(snapshots) {
     const wanted = new Map([
       ...READ_TABLES.map((t) => [`${tablePrefix}${t.toLowerCase()}`, TABLE_READER_ROLE]),
       ...READ_WRITE_TABLES.map((t) => [`${tablePrefix}${t.toLowerCase()}`, TABLE_CONTRIBUTOR_ROLE]),
-      [grantKeyId, KEY_VAULT_SECRETS_USER_ROLE],
+      ...vaultSecretIds.map((id) => [id, KEY_VAULT_SECRETS_USER_ROLE]),
     ]);
     const storageRoles = syncRes.filter((r) => lower(prop(r, 'type')) === ROLE_ASSIGNMENT_TYPE && principalOf(r).includes(`'${storageId}'`));
     for (const r of syncRes) {
@@ -937,7 +983,7 @@ function checkSnapshots(snapshots) {
       if (table !== null && SESSION_TABLES.some((t) => t.toLowerCase() === table)) {
         fail(sync, `the storage identity holds a role on ${table}; it must hold none on the session, MSAL cache or install nonce tables`);
       } else if (!wanted.has(scope)) {
-        fail(sync, `the storage identity holds a role on '${scope}'; it may hold roles only on single sync tables and the grant key secret`);
+        fail(sync, `the storage identity holds a role on '${scope}'; it may hold roles only on single sync tables and the sync app's own secrets`);
       } else if (wanted.get(scope) !== roleOf(r)) {
         fail(sync, `the storage identity holds role ${roleOf(r)} on '${scope}', expected ${wanted.get(scope)}`);
       }
@@ -949,18 +995,18 @@ function checkSnapshots(snapshots) {
       if (scope.startsWith(tablePrefix) && !after.has(`${TABLE_TYPE} ${scope}`)) fail(sync, `does not create table '${scope}'`);
     }
 
-    // Turning syncCopy on adds the sync app, its two identities, the grant key
-    // secret, the sync tables and the storage identity's roles, and changes
+    // Turning syncCopy on adds the sync app, its two identities, its Key Vault
+    // secrets, the sync tables and the storage identity's roles, and changes
     // nothing else: every default resource is there, unchanged.
     for (const [k, value] of before) {
       if (!after.has(k)) fail(sync, `drops '${k}', which the default deploys`);
       else if (canonical(after.get(k)) !== value) fail(sync, `changes '${k}' from what the default deploys`);
     }
-    const expected = new Set([key(app), `${IDENTITY_TYPE} ${graphId}`, `${IDENTITY_TYPE} ${storageId}`, key(grantKeySecrets[0]), ...storageRoles.map(key)]);
+    const expected = new Set([key(app), `${IDENTITY_TYPE} ${graphId}`, `${IDENTITY_TYPE} ${storageId}`, ...vaultSecrets.map(key), ...storageRoles.map(key)]);
     const syncTableIds = new Set([...READ_TABLES, ...READ_WRITE_TABLES].map((t) => `${TABLE_TYPE} ${tablePrefix}${t.toLowerCase()}`));
     for (const k of after.keys()) {
       if (before.has(k) || expected.has(k) || syncTableIds.has(k)) continue;
-      fail(sync, `adds '${k}'; the sync copy may add only its app, its own identities, the grant key secret, the sync tables and the storage identity's roles on them`);
+      fail(sync, `adds '${k}'; the sync copy may add only its app, its own identities, its Key Vault secrets, the sync tables and the storage identity's roles on them`);
     }
     for (const k of expected) {
       if (!after.has(k)) fail(sync, `does not deploy '${k}'`);

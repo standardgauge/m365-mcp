@@ -10,3 +10,6 @@ param mcpSessionHmacKey = 'placeholder-not-a-secret'
 param mcpDataEncryptionKey = 'placeholder-not-a-secret'
 param syncCopy = true
 param mcpIndexGrantKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' // placeholder, not a secret
+param mcpIndexGrantClientId = '00000000-0000-0000-0000-00000000960e'
+param mcpIndexGrantClientSecret = 'placeholder-not-a-secret'
+param mcpIndexMailWindowDays = 365

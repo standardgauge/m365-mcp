@@ -53,13 +53,27 @@ The answering copy, where people opt in, needs all of them except the window
 and the daily cap. The sync copy needs all of them and must hold neither
 `MCP_DATA_ENCRYPTION_KEY` nor `MCP_SESSION_HMAC_KEY`.
 
-With `syncCopy` on, the templates deliver `MCP_INDEX_GRANT_KEY` to the sync
-copy from Key Vault (template parameter `mcpIndexGrantKey`), readable only by
-the sync copy's storage identity, and turn grants on there. The deployment
-refuses a key that isn't 64 hex characters or that decodes to either session
-store key, and the sync copy refuses to start without a usable one. They don't yet set
-the registration's settings or the window on either copy
-([sync-only copy](sync-copy.md#deploying-it)).
+With `syncCopy` on, the templates give the sync copy every setting above but
+the redirect URI, which only the consent flow reads, and turn grants on there
+([sync-only copy](sync-copy.md#deploying-it)):
+
+| Template parameter | Setting | How it reaches the sync copy |
+|---|---|---|
+| `mcpIndexGrantKey` | `MCP_INDEX_GRANT_KEY` | Key Vault secret `mcp-index-grant-key` |
+| `mcpIndexGrantClientSecret` | `MCP_INDEX_GRANT_CLIENT_SECRET` | Key Vault secret `mcp-index-grant-client-secret` |
+| `mcpIndexGrantClientId` | `MCP_INDEX_GRANT_CLIENT_ID` | Plain setting |
+| `azureTenantId` | `AZURE_TENANT_ID` | Plain setting |
+| `mcpIndexMailWindowDays` | `MCP_INDEX_MAIL_WINDOW_DAYS` | Plain setting |
+| `mcpIndexGrantDailyOperations` (optional, `0` for the default) | `MCP_INDEX_GRANT_DAILY_OPERATIONS` | Plain setting, only when set |
+
+Only the sync copy's storage identity may read the two secrets. The deployment
+refuses a grant key that isn't 64 hex characters or that decodes to either
+session store key, a missing client id or client secret, a grant client id
+equal to `azureClientId`, and a window outside 1 to 3650 days. The sync copy
+refuses to start with any of them missing or unusable, so it never becomes
+ready unable to open a grant. The templates don't yet give the answering copy
+the grant key or the registration; it needs them once the console page lands
+(below).
 
 ### The grant registration
 
@@ -267,9 +281,11 @@ No table is created until grants are on and something is done with one.
 ## What isn't here
 
 - **The sync loop** that asks the index what is due and calls
-  `openGrantForSync`.
-- **The sync copy's grant registration settings** in the templates. The
-  templates deliver the grant key to the sync copy, not yet the registration's
-  client id, secret or the window.
+  `openGrantForSync`, and that confirms pending stops with the index.
+- **The grant settings on the answering copy** in the templates. The grant
+  key and the grant registration's client secret are written to Key Vault by
+  the sync module, readable by the sync copy's storage identity alone; the
+  answering copy needs both, the client id and the redirect URI for the
+  console's opt-in.
 - **Sync reads without matching index writes.** The alert that compares the
   two needs the index's half.
