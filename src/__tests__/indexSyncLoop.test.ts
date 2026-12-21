@@ -6,9 +6,12 @@
  * What these tests hold:
  *  - two copies running together never work the same partition, and a copy
  *    whose hold ran out reads nothing more and writes nothing more;
- *  - a stopped target is never read: not when this server's stop record
- *    covers it, not when the opt-in numbers disagree, and not after the index
- *    says it is stopped part way through, which also ends the grant here;
+ *  - a target stopped on this server is never read: not when its stop record
+ *    covers the grant at open, not when the stop lands after the work was
+ *    handed out, and not when the opt-in numbers disagree;
+ *  - a target stopped only on the index costs at most the one folder-list
+ *    read the work had already started, never a message: the refusal ends the
+ *    work, ends the grant here, and nothing is read after it;
  *  - the firm-wide switch stops a work at its next step;
  *  - the whole source list goes before any write; every message carries the
  *    work's epoch, opt-in number and lease;
@@ -178,6 +181,8 @@ function mailbox(o: string, folders: Record<string, string[]> = { inbox: ['m1', 
 
 function sessionFor(box: Mailbox): MailboxSession {
   const read = async (op: string): Promise<void> => {
+    // As the real session's checks do before every operation: the stop record first, nothing read past it.
+    if (box.stopped) throw new GrantRefused('stopped', 'stopped');
     box.reads.push(op);
     await new Promise((r) => setImmediate(r));
     await box.onRead?.(op);
@@ -364,7 +369,7 @@ describe('one work', () => {
   });
 });
 
-describe('a stopped target is never read', () => {
+describe('a target stopped on this server is never read', () => {
   it('not when this server\'s stop record covers the grant', async () => {
     const r = rig();
     const o = owner(1);
@@ -384,25 +389,58 @@ describe('a stopped target is never read', () => {
     expect(box.reads).toEqual([]);
   });
 
-  it('not after the index says it is stopped, which ends the grant here', async () => {
+  it('not when the stop lands after the work was handed out, before the folder list', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { inbox: ['m1'], archive: ['m2'] });
+    let opened = false;
+    const openGrant = r.deps.openGrant;
+    r.deps.openGrant = async (who, optIn) => {
+      const session = await openGrant(who, optIn);
+      opened = true;
+      // An opt-out, an administrator or the webhook writes this server's stop record now.
+      box.stopped = true;
+      return session;
+    };
+    const result = await processWork(await dueWork(r), r.deps, newTagState());
+    expect(opened).toBe(true);
+    expect(result).toEqual({ outcome: 'dropped', why: 'grant:stopped' });
+    expect(box.reads).toEqual([]);
+    expect(r.index.callsFor(o, 'sources')).toEqual([]);
+    expect(r.index.callsFor(o, 'write')).toEqual([]);
+  });
+});
+
+/**
+ * A stop the index makes on its own reaches this server only as a
+ * `target_stopped` refusal: contract 4.0.0 has no call that asks whether a
+ * target is still live before a read, and the source list has to be read
+ * before it can be sent. So these tests hold the narrower guarantee
+ * docs/index-sync.md states, not zero reads.
+ */
+describe('a target stopped only on the index', () => {
+  it('costs the one folder-list read already started, no message, and ends the grant here', async () => {
     const r = rig();
     const o = owner(1);
     const box = add(r, o, { inbox: ['m1'], archive: ['m2'] });
     const work = await dueWork(r);
-    // Stopped between due and the source list.
+    // Stopped on the index between due and the source list; this server's record doesn't know.
     r.index.partitions.get(o)!.stopped = true;
     const result = await processWork(work, r.deps, newTagState());
     expect(result).toEqual({ outcome: 'dropped', why: 'sources:target_stopped' });
+    // Exactly the folder list: no change feed page, no message read, no check.
     expect(box.reads).toEqual(['folders']);
+    expect(r.index.callsFor(o, 'write')).toEqual([]);
+    expect(r.index.callsFor(o, 'check_results')).toEqual([]);
     expect(r.stopsRecorded).toEqual([{ owner: o, record: work.optInRecord + 1 }]);
-    // And the next work is never read: the index hands out nothing, and the grant is ended.
+    // And the next work is never read: the grant is ended here, whatever the index hands out.
     r.index.partitions.get(o)!.stopped = false;
     r.clock.now += 700_000;
     expect(await processWork(await dueWork(r), r.deps, newTagState())).toEqual({ outcome: 'not_read', why: 'grant:stopped' });
     expect(box.reads).toEqual(['folders']);
   });
 
-  it('not part way through a walk', async () => {
+  it('part way through a walk, nothing is read after the refusal', async () => {
     const r = rig();
     const o = owner(1);
     const box = add(r, o, { a: ['m1'], b: ['m2'], c: ['m3'] });

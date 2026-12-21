@@ -64,6 +64,29 @@ partition was cleared), `lease_lost` (the hold ended or the partition went to
 another caller), and `target_stopped`. On `target_stopped` the loop also ends
 the matching grant here (`recordIndexStop`), so a stop holds on both sides.
 
+### What a stop guarantees
+
+How far a stop reaches depends on where it was made.
+
+- **A stop made on this server is never read past.** Opting out, an
+  administrator, the webhook and the 14-day rule all write this server's stop
+  record first. The grant checks that record when it opens and again before
+  every operation, the folder list included. So a stop that lands after the
+  work was handed out still comes before the first Graph request.
+- **A stop the index makes on its own can cost one folder-list read.**
+  This server hears of it only as `target_stopped` on its next call to the
+  index. Contract 4.0.0 has no call that asks whether a target is still live
+  before a read, and the source list has to be read before it can be sent.
+  So a stop that lands on the index between `due` and `sources` lets the
+  folder list be read once. That read is folder ids and names, no message,
+  and it is never sent. The refusal ends the work and the grant here, and
+  nothing more is read. A stop that lands mid-walk works the same way: at
+  most the page already being read, never a page after the refusal.
+
+Closing the second gap entirely would take a pre-read call in the contract.
+Even that would only shrink the window, because a stop can still land between
+the call and the read.
+
 A work that ran out of hold after the index took its list still counts as a
 successful sync for the 14-day rule: a large mailbox takes many works.
 
