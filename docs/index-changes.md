@@ -60,10 +60,12 @@ at once, one claims it and carries on from what the failed try noted; the
 other answers `503 unavailable` and, retried, finds the same call. A request
 whose call was claimed from under it writes nothing more to it, so a call is
 never cleared twice or set back from kept. A write that fails may still have
-been stored, so a request never gives back a rebuild slot on a failure alone:
-it reads the call, and the clear, again first, and gives the slot back only
-when neither names a clear for it. Anything it can't tell leaves the slot
-counted. A call is answered only once it is kept: if reading it
+been stored, so nothing is undone on a failure alone: a rebuild slot given
+back, a clear's request id forgotten or its hold let go. The request reads
+again first and undoes only what that read proves didn't land. Anything it
+can't tell stays as it is: the slot counted, the id noted on the call, the
+target held. The retry reads the clear again under that id and either finds
+it kept or, once its hold has been let go, starts again with a new one. A call is answered only once it is kept: if reading it
 back for the answer fails, the request answers `503 unavailable`, the call
 stays kept, and a retry answers it without doing anything again.
 

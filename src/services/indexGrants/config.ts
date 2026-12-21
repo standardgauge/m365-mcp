@@ -124,6 +124,7 @@ export type GrantRefusal =
   | 'folder-refused'
   | 'suspended'
   | 'held'
+  | 'released'
   | 'try-again';
 
 export class GrantRefused extends Error {

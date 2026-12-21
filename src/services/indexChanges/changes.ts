@@ -542,19 +542,21 @@ async function doChange(
     } catch (err) {
       // Whether the clear was kept is read, not assumed: a write that failed may still have been
       // stored. Kept, it stays noted, so a retry answers it; so does a `try-again`, which wrote
-      // nothing and leaves the id good.
+      // nothing and leaves the id good. Not known, it stays noted too: the retry's requestClear
+      // reads it again, finds the clear if it was kept, and is refused `released` if it can't be.
+      // Only a read showing it wasn't kept forgets it.
       const kept = err instanceof GrantRefused && err.reason === 'try-again' ? undefined : await clearKept(tenantId, result.requestId);
-      if (kept === false || kept === null) {
-        // Its hold was let go, so its id is spent: forget it, so a retry starts afresh.
+      if (kept === false) {
+        // Not kept: forget the id, so a retry starts afresh with a new one.
         const spent = result;
         results.splice(i, 1, null);
         const forgotten = await note('retry').then(
           () => true,
           async () => (await owner.names(spent.requestId)) === false,
         );
-        // The slot is given back only when the clear provably wasn't kept and the call provably
-        // no longer names it. Anything not known leaves it counted: fewer rebuilds, never one uncounted.
-        if (kept === false && forgotten && spent.slotAt !== undefined) {
+        // The slot is given back only when the call provably no longer names the clear. Anything
+        // not known leaves it counted: fewer rebuilds, never one uncounted.
+        if (forgotten && spent.slotAt !== undefined) {
           await abandonSlot(tenantId, target, spent.slotAt, spent.notBefore !== undefined ? spent.requestId : null);
         }
       }

@@ -3,7 +3,7 @@ import { getTableClient } from '../storageClient.js';
 import { logAccess } from '../auditLog.js';
 import { GrantRefused, grantTenant, requireGrantsEnabled } from '../indexGrants/config.js';
 import { endGrant, listGrantOwners, type EndReason } from '../indexGrants/grantStore.js';
-import { confirmStop, readControl, releaseHold, stopIdFor, writeHold } from '../indexGrants/stopRecord.js';
+import { confirmStop, holdReleased, readControl, releaseHold, stopIdFor, writeHold } from '../indexGrants/stopRecord.js';
 import { removeChosenSites } from './chosenSites.js';
 import { covers, indexConsoleCalls, type ClearKind, type ClearStatus, type IndexTarget, type Requester } from './indexCalls.js';
 
@@ -318,6 +318,15 @@ export async function requestClear(input: {
     } catch (err) {
       if (statusOf(err) !== 404) throw new GrantRefused('try-again', 'the clear could not be read');
     }
+    // Never kept. If its hold was let go the id is spent: holds are appended and never
+    // re-armed, so a clear kept under it now would go unheld.
+    let released: boolean;
+    try {
+      released = await holdReleased(tenantId, requestId);
+    } catch {
+      throw new GrantRefused('try-again', 'the hold could not be read');
+    }
+    if (released) throw new GrantRefused('released', 'this request id was never kept and its hold was let go');
   }
 
   // The hold first: from here the sync copy reads nothing the clear covers.
@@ -355,9 +364,17 @@ export async function requestClear(input: {
       }
       return toView(kept);
     }
-    // Nothing was asked: let go of the hold. If that fails too, the retry loop releases it (releaseOrphanHolds).
-    await releaseHold(tenantId, requestId, now).catch(() => undefined);
-    throw new GrantRefused('record-unavailable', `the clear could not be kept: ${err instanceof Error ? err.message : String(err)}`);
+    // A write that failed may still have been stored, so only a read says whether it landed. Stored, it
+    // goes on as kept. Proven not stored, nothing was asked: let go of the hold. Not known, the hold
+    // stays; the retry loop releases it once no request turns up for it (releaseOrphanHolds).
+    const stored = await getRequest(tenantId, requestId).then(
+      (kept) => (kept.kind === input.kind && sameTarget(kept.target, input.target) ? true : null),
+      (readErr: unknown) => (statusOf(readErr) === 404 ? false : null),
+    );
+    if (stored !== true) {
+      if (stored === false) await releaseHold(tenantId, requestId, now).catch(() => undefined);
+      throw new GrantRefused('record-unavailable', `the clear could not be kept: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   logAccess({
     tenantId,

@@ -303,6 +303,25 @@ export async function releaseHold(tenantId: string, requestId: string, now: numb
   await appendControl(tenantId, `release_${requestId}`, { requestId, at: new Date(now).toISOString() }, 'release');
 }
 
+/**
+ * Whether a clear request's hold has been released. Holds are appended and
+ * never re-armed, so a request id whose hold was released can't hold its
+ * target again. Throws GrantRefused(`record-unavailable`) when that can't be
+ * read.
+ */
+export async function holdReleased(tenantId: string, requestId: string): Promise<boolean> {
+  requireGrantsEnabled();
+  if (!REQUEST_ID.test(requestId)) throw new Error('not a request id');
+  try {
+    await ensureTable();
+    await getTableClient(TABLE).getEntity(controlTarget(tenantId), `release_${requestId}`);
+    return true;
+  } catch (err) {
+    if (statusOf(err) === 404) return false;
+    throw new GrantRefused('record-unavailable', `the hold could not be read: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 function holdTargetOf(v: unknown): HoldTarget {
   if (typeof v === 'string') {
     try {
