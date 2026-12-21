@@ -53,6 +53,15 @@ its own. The body is at most 256 KB.
 work once, and answers what that work's state is now. The same request id
 with a different body is refused, `409 request_id_reused`.
 
+One request works on a call at a time. A retry of a call that failed part
+way, or that a request started more than two minutes ago and hasn't finished,
+first claims the call's record against the version it read. Of two retries
+at once, one claims it and carries on from what the failed try noted; the
+other answers `503 unavailable` and, retried, finds the same call. A request
+whose call was claimed from under it writes nothing more to it and gives back
+a rebuild slot it took and hadn't noted, so a call is never cleared twice or
+set back from kept.
+
 ### Answers
 
 Every answer carries the call's `changeId`, which `GET
