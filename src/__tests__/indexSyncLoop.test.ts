@@ -593,6 +593,45 @@ describe('the tag list', () => {
     expect(state.lastAccepted).toMatchObject({ number: 8 });
   });
 
+  it('a stale refusal naming a wait sends the replacement only after it', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o);
+    r.index.newest = { number: 7, digest: 'older-list-digest-aaaa' };
+    r.tags.value = describeRead(entries, KEY);
+    const writeTimes: number[] = [];
+    r.index.intercept = (c) => {
+      if (c !== 'write') return undefined;
+      writeTimes.push(r.clock.now);
+      return writeTimes.length === 1
+        ? { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'tag_list_stale', kind: 'refused', retryAfterSeconds: 30, newest: r.index.newest } }
+        : undefined;
+    };
+    const state = newTagState();
+    expect((await processWork(await dueWork(r), r.deps, state)).outcome).toBe('done');
+    expect(r.sleeps).toEqual([30_000]);
+    expect(writeTimes[1] - writeTimes[0]).toBeGreaterThanOrEqual(30_000);
+    const writes = r.index.callsFor(o, 'write').map((w) => w.body);
+    expect(writes[1].listUpdate).toMatchObject({ replaces: { number: 7, digest: 'older-list-digest-aaaa' } });
+    expect(state.lastAccepted).toMatchObject({ number: 8 });
+  });
+
+  it('a stale refusal naming a wait past the hold ends the work: the loop backs off instead', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o);
+    r.index.newest = { number: 7, digest: 'older-list-digest-aaaa' };
+    r.tags.value = describeRead(entries, KEY);
+    r.index.intercept = (c) =>
+      c === 'write' ? { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'tag_list_stale', kind: 'refused', retryAfterSeconds: 900, newest: r.index.newest } } : undefined;
+    const state = newTagState();
+    expect(await processWork(await dueWork(r), r.deps, state)).toEqual({ outcome: 'dropped', why: 'write:tag_list_stale', backOffMs: 900_000 });
+    expect(r.sleeps).toEqual([]);
+    expect(r.index.callsFor(o, 'write')).toHaveLength(1);
+    // The next work still replaces the version the index named.
+    expect(state.lastAccepted).toEqual({ number: 7, digest: 'older-list-digest-aaaa' });
+  });
+
   it('a pinned walk carries exactly the pinned version and no update', async () => {
     const r = rig();
     const o = owner(1);
@@ -1169,21 +1208,21 @@ describe('the index\'s word on when to come back', () => {
     expect(box.reads).toEqual(['folders']);
   });
 
-  it('a stale tag list refusal that names a wait ends the work instead of being answered at once', async () => {
+  it('a stale tag list refusal that names a wait past the hold ends the work instead of being answered at once', async () => {
     const r = rig();
     const o = owner(1);
     add(r, o, { a: ['m1'] });
     r.index.newest = { number: 7, digest: 'older-list-digest-aaaa' };
     r.tags.value = describeRead([{ number: 1, name: 'Project Larch', otherNames: [], type: 'deal', description: '' }], KEY);
-    r.index.intercept = (c) => (c === 'write' ? { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'tag_list_stale', kind: 'refused', newest: r.index.newest, retryAfterSeconds: 30 } } : undefined);
+    r.index.intercept = (c) => (c === 'write' ? { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'tag_list_stale', kind: 'refused', newest: r.index.newest, retryAfterSeconds: 900 } } : undefined);
     const state = newTagState();
-    expect(await processWork(await dueWork(r), r.deps, state)).toEqual({ outcome: 'dropped', why: 'write:tag_list_stale', backOffMs: 30_000 });
+    expect(await processWork(await dueWork(r), r.deps, state)).toEqual({ outcome: 'dropped', why: 'write:tag_list_stale', backOffMs: 900_000 });
     expect(r.index.callsFor(o, 'write')).toHaveLength(1);
     expect(r.sleeps).toEqual([]);
     // The next work replaces the index's newest version on its first write.
     expect(state.lastAccepted).toEqual({ number: 7, digest: 'older-list-digest-aaaa' });
     r.index.intercept = undefined;
-    r.clock.now += 700_000;
+    r.clock.now += 1_000_000;
     expect((await processWork(await dueWork(r), r.deps, state)).outcome).toBe('done');
     expect(r.index.callsFor(o, 'write').at(-1)?.body.listUpdate).toMatchObject({ replaces: { number: 7, digest: 'older-list-digest-aaaa' } });
   });
