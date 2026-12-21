@@ -167,7 +167,10 @@ index a clear; the index counts nothing.
   search leaves it out and the sync copy reads nothing for it. Every call
   before that slot joins the same rebuild, and at the slot this server sends
   the index one clear for all of them. The call's id shows it as joined until
-  the index has written that entry, and under way after.
+  the index has written that entry, and under way after. Calls that join at
+  the same moment all keep the one clear under the slot's id: whichever keeps
+  it first, the others find it kept and answer it as theirs, and none of them
+  lets go of its hold or gives back its slot.
 - A call that would make a fourth rebuild in 24 hours answers `429
   rebuild_cap`, and so does every later call for that partition, however long
   after, until an administrator releases it. The log carries `ALERT index
