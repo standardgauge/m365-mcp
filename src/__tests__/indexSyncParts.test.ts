@@ -184,11 +184,11 @@ describe('the folder list', () => {
       { id: 'inbox', displayName: 'Inbox', childFolderCount: 1 },
       { id: 'junk-id', displayName: 'Junk Email', childFolderCount: 1 },
       { id: 'legal', displayName: 'Legal', childFolderCount: 1 },
-      { id: 'archive', displayName: 'Archive' },
+      { id: 'archive', displayName: 'Archive', childFolderCount: 0 },
     ],
-    '/me/mailFolders/inbox/childFolders': [{ id: 'inbox-clients', displayName: 'Clients' }],
-    '/me/mailFolders/junk-id/childFolders': [{ id: 'junk-child', displayName: 'Spam' }],
-    '/me/mailFolders/legal/childFolders': [{ id: 'legal-child', displayName: 'Matters' }],
+    '/me/mailFolders/inbox/childFolders': [{ id: 'inbox-clients', displayName: 'Clients', childFolderCount: 0 }],
+    '/me/mailFolders/junk-id/childFolders': [{ id: 'junk-child', displayName: 'Spam', childFolderCount: 0 }],
+    '/me/mailFolders/legal/childFolders': [{ id: 'legal-child', displayName: 'Matters', childFolderCount: 0 }],
   };
 
   it('lists every folder that passes policy, and reads nothing inside an excluded or denied one', async () => {
@@ -200,7 +200,7 @@ describe('the folder list', () => {
   });
 
   it('follows Graph\'s pages', async () => {
-    const many: Record<string, Folder[]> = { '/me/mailFolders': Array.from({ length: 7 }, (_, i) => ({ id: `f${i}`, displayName: `F${i}` })) };
+    const many: Record<string, Folder[]> = { '/me/mailFolders': Array.from({ length: 7 }, (_, i) => ({ id: `f${i}`, displayName: `F${i}`, childFolderCount: 0 })) };
     const { graph } = graphOf(many, 3);
     const list = await listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 });
     expect(list).toEqual({ overLimit: false, folderIds: ['f0', 'f1', 'f2', 'f3', 'f4', 'f5', 'f6'] });
@@ -209,6 +209,69 @@ describe('the folder list', () => {
   it('says only that the list is over the limit', async () => {
     const { graph } = graphOf(tree);
     expect(await listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 2 })).toEqual({ overLimit: true });
+  });
+
+  // A malformed answer must refuse the list, never shorten it: the index reads a
+  // folder left off the list as gone and removes what it holds for it.
+  function pageGraph(pageFor: (path: string) => unknown): { api(path: string): unknown } {
+    return {
+      api(path: string) {
+        const chain: Record<string, unknown> = {};
+        chain.select = () => chain;
+        chain.top = () => chain;
+        chain.get = async () => pageFor(path);
+        return chain;
+      },
+    };
+  }
+  const listWith = (graph: unknown) => listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 });
+
+  it.each([
+    ['no page at all', null],
+    ['a page that is a list', []],
+    ['a page with no value', {}],
+    ['a value that is not a list', { value: { id: 'inbox' } }],
+    ['a next link that is not a link', { value: [], '@odata.nextLink': 7 }],
+    ['an empty next link', { value: [], '@odata.nextLink': '' }],
+    ['a null next link', { value: [], '@odata.nextLink': null }],
+    ['folders and a null next link', { value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 0 }], '@odata.nextLink': null }],
+  ])('is refused when Graph answers %s', async (_, page) => {
+    await expect(listWith(pageGraph(() => page))).rejects.toMatchObject({ reason: 'graph-malformed' });
+  });
+
+  it('is refused when a later page or a child folder listing is malformed', async () => {
+    const later = pageGraph((path) => (path === '/me/mailFolders'
+      ? { value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 0 }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders?skip=1' }
+      : { value: [{ id: 'archive', displayName: 'Archive' }] }));
+    await expect(listWith(later)).rejects.toMatchObject({ reason: 'graph-malformed' });
+    const laterNull = pageGraph((path) => (path === '/me/mailFolders'
+      ? { value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 0 }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders?skip=1' }
+      : { value: [{ id: 'archive', displayName: 'Archive', childFolderCount: 0 }], '@odata.nextLink': null }));
+    await expect(listWith(laterNull)).rejects.toMatchObject({ reason: 'graph-malformed' });
+    const child = graphOf({
+      '/me/mailFolders': [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 1 }],
+      '/me/mailFolders/inbox/childFolders': [{ id: 'inbox-clients' } as Folder],
+    });
+    await expect(listWith(child.graph)).rejects.toMatchObject({ reason: 'graph-malformed' });
+  });
+
+  it('is refused when a later page links back to the listing\'s first page', async () => {
+    const first = 'https://graph.microsoft.com/v1.0/me/mailFolders';
+    const paths: string[] = [];
+    const graph = pageGraph((path) => {
+      paths.push(path);
+      if (paths.length > 10) throw new Error('still reading');
+      return path === '/me/mailFolders'
+        ? { value: [{ id: 'f0', displayName: 'F0', childFolderCount: 0 }], '@odata.nextLink': `${first}?skip=1` }
+        : { value: [{ id: 'f1', displayName: 'F1', childFolderCount: 0 }], '@odata.nextLink': first };
+    });
+    await expect(listWith(graph)).rejects.toMatchObject({ reason: 'graph-malformed' });
+    expect(paths).toEqual(['/me/mailFolders', `${first}?skip=1`]);
+  });
+
+  it('still skips a child folder deleted while the list was read', async () => {
+    const { graph } = graphOf({ '/me/mailFolders': [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 1 }] });
+    expect(await listWith(graph)).toEqual({ overLimit: false, folderIds: ['inbox'] });
   });
 
   it('is refused whole when mail is off for the person, and when a rule can\'t be read', async () => {

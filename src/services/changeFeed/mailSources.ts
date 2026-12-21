@@ -23,8 +23,8 @@
  * answer is read the same way: a page with no `value` array, or a folder with
  * no id, no name or an unreadable child count, refuses the whole list
  * (`graph-malformed`) rather than leave that folder off it. So does a
- * continuation that is there but unusable (not a string, empty, or one the
- * walk was already given), or a walk that runs past its page bound: a list
+ * continuation that is there but unusable (null, not a string, empty, or one
+ * the walk was already given), or a walk that runs past its page bound: a list
  * cut short by a bad link is as wrong as one with a bad row, and a link that
  * repeats would otherwise be followed for ever.
  *
@@ -46,6 +46,8 @@ import type { GraphLike } from './immutableIds.js';
 /** Folders per Graph page. */
 const PAGE_SIZE = 100;
 
+const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
+
 export type MailSourceList =
   | { overLimit: false; folderIds: string[] }
   /** More folders than `limit` pass policy. No ids: the index is told the list is over its limit and nothing else. */
@@ -55,6 +57,10 @@ interface FolderRow {
   id: string;
   displayName: string;
   childFolderCount: number;
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 function malformed(detail: string): ChangeFeedRefused {
@@ -103,17 +109,25 @@ async function readPage(walk: Walk, read: () => Promise<unknown>): Promise<unkno
   return read();
 }
 
-/** Every page of a folder listing. Only Graph's own continuation is followed, and each one once. */
+/**
+ * Every page of a folder listing. Only Graph's own continuation is followed,
+ * and never to a page the walk already asked for, its own first page included:
+ * a link that repeats or cycles would otherwise read until the walk's page
+ * bound, so it refuses the list at once. A page is checked whole, its next
+ * link included, before any of its rows is used.
+ */
 async function* pages(graph: GraphLike, path: string, walk: Walk): AsyncGenerator<FolderRow[]> {
+  walk.links.add(`${GRAPH_BASE}${path}`);
   let page = await readPage(walk, () => graph.api(path).select('id,displayName,childFolderCount').top(PAGE_SIZE).get());
   for (;;) {
+    if (!isObject(page)) throw malformed('Graph returned a folder page that is not an object');
+    // Graph leaves the link out once paging is done. Anything else present, null included,
+    // is not that, so it can't be read as the last page.
+    const next = page['@odata.nextLink'];
+    if (next !== undefined && (typeof next !== 'string' || next === '')) throw malformed('Graph returned a folder page with a next link that is not a link');
     yield rowsOf(page);
-    const body = (page ?? {}) as Record<string, unknown>;
-    // Absent is the end of the list. Present but unusable is not: it would end the list short.
-    if (!Object.prototype.hasOwnProperty.call(body, '@odata.nextLink') || body['@odata.nextLink'] === undefined || body['@odata.nextLink'] === null) return;
-    const next = body['@odata.nextLink'];
-    if (typeof next !== 'string' || next === '') throw malformed('Graph returned a folder page with an unusable next link');
-    if (!next.startsWith('https://graph.microsoft.com/v1.0/')) throw new ChangeFeedRefused('link-refused', 'Graph returned a folder link off its own host');
+    if (typeof next !== 'string') return;
+    if (!next.startsWith(`${GRAPH_BASE}/`)) throw new ChangeFeedRefused('link-refused', 'Graph returned a folder link off its own host');
     if (walk.links.has(next)) throw malformed('Graph returned a folder link the list had already followed');
     walk.links.add(next);
     page = await readPage(walk, () => graph.api(next).get());
