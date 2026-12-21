@@ -21,7 +21,9 @@
  *  - check keeps asks the sync copy sends as check_now, and alerts when they
  *    aren't sent;
  *  - unusual volume alerts;
- *  - with the feature off, both routes answer 404 and nothing is written.
+ *  - with the feature off, both routes answer 404 and nothing is written;
+ *    and the sync copy, which reads the setting itself, neither reads nor
+ *    settles an ask already waiting and sends the index nothing.
  */
 import { jest } from '@jest/globals';
 import { generateKeyPairSync, randomBytes, sign as signData, type KeyObject } from 'crypto';
@@ -55,6 +57,7 @@ import { changeIdFor, resetChangesForTests, VOLUME_ALERT_MARKER } from '../servi
 import { alertStaleAsks, planCheckAsks, resetCheckAsksForTests, STALE_ASK_MARKER, STALE_ASK_MS, waitingCheckAsks } from '../services/indexChanges/checkAsks.js';
 import { setKeySetFetchForTests } from '../services/indexChanges/entraToken.js';
 import { sendCheckAsks, tableCheckAskQueue } from '../services/indexSync/checkNow.js';
+import { productionDeps } from '../services/indexSync/loop.js';
 import { WriterClient } from '../services/indexSync/writer.js';
 import { INDEX_PROTOCOL_VERSION } from '../services/meaningBackend.js';
 import type { UserSession } from '../services/tokenCache.js';
@@ -533,7 +536,7 @@ describe('check', () => {
       return { contract: INDEX_PROTOCOL_VERSION, ok: true, marked: 150 };
     });
     const queue = tableCheckAskQueue();
-    await sendCheckAsks({ waiting: () => queue.waiting(), liveGrant: async (p) => p.kind === 'mailbox' }, writer, () => false);
+    await sendCheckAsks({ enabled: () => queue.enabled(), waiting: () => queue.waiting(), liveGrant: async (p) => p.kind === 'mailbox' }, writer, () => false);
     expect(sent.map((c) => c.call)).toEqual(['check_now']);
     expect(sent[0].body).toEqual(expect.objectContaining({ partition: MAILBOX }));
     expect((sent[0].body.items as unknown[]).length).toBe(150);
@@ -586,6 +589,73 @@ describe('with the feature off', () => {
     for (const t of ['IndexChangeNonces', 'IndexChangeRequests', 'IndexCheckAsks', 'IndexRebuildCap']) expect(tables).not.toContain(t);
     expect(memoryTables.rows('IndexChangeSystems')).toHaveLength(rowsBefore);
     expect(index.calls).toEqual([]);
+  });
+
+  /** Every read and write of IndexCheckAsks from here on. */
+  function watchAsks(): string[] {
+    const seen: string[] = [];
+    memoryTables.beforeGet = (t) => void (t === 'IndexCheckAsks' && seen.push('get'));
+    memoryTables.beforeList = (t) => void (t === 'IndexCheckAsks' && seen.push('list'));
+    memoryTables.beforeWrite = (t, op) => void (t === 'IndexCheckAsks' && seen.push(op));
+    return seen;
+  }
+
+  function countingWriter(): { writer: WriterClient; calls: string[] } {
+    const calls: string[] = [];
+    const writer = new WriterClient(async (call) => {
+      calls.push(call);
+      return { contract: INDEX_PROTOCOL_VERSION, ok: true, marked: 1 };
+    });
+    return { writer, calls };
+  }
+
+  it('in the sync copy, an ask already waiting is neither read nor settled, and nothing is sent', async () => {
+    const s = await issue(ALL);
+    await post(s, { requestId: 'relabel-0062', action: 'check', targets: [MAILBOX] });
+    const before = memoryTables.rows('IndexCheckAsks');
+    expect(before).toHaveLength(1);
+
+    delete process.env[INDEX_CHANGES_ENV];
+    const seen = watchAsks();
+    const { writer, calls } = countingWriter();
+    const queue = tableCheckAskQueue();
+    for (let i = 0; i < 3; i++) expect(await sendCheckAsks({ ...queue, liveGrant: async () => true }, writer, () => false)).toBe(0);
+    expect(await queue.waiting()).toEqual([]);
+    expect(seen).toEqual([]);
+    expect(calls).toEqual([]);
+    expect(memoryTables.rows('IndexCheckAsks')).toEqual(before);
+
+    // Turned back on, the same ask goes.
+    process.env[INDEX_CHANGES_ENV] = 'true';
+    expect(await sendCheckAsks({ ...queue, liveGrant: async () => true }, writer, () => false)).toBe(1);
+    expect(calls).toEqual(['check_now']);
+  });
+
+  it('in the sync copy, switching it off part way through a batch sends nothing more', async () => {
+    const s = await issue(ALL);
+    await post(s, { requestId: 'relabel-0063', action: 'check', targets: [MAILBOX, { kind: 'site', site: SITE }] });
+    expect(memoryTables.rows('IndexCheckAsks')).toHaveLength(2);
+    const calls: string[] = [];
+    const writer = new WriterClient(async (call) => {
+      calls.push(call);
+      delete process.env[INDEX_CHANGES_ENV];
+      return { contract: INDEX_PROTOCOL_VERSION, ok: true, marked: 1 };
+    });
+    expect(await sendCheckAsks({ ...tableCheckAskQueue(), liveGrant: async () => true }, writer, () => false)).toBe(1);
+    expect(calls).toEqual(['check_now']);
+    process.env[INDEX_CHANGES_ENV] = 'true';
+    expect(await waitingCheckAsks(TENANT, 10)).toHaveLength(1);
+  });
+
+  it('the sync loop\'s own queue reads the setting on every step', () => {
+    const settings = { writer: { url: new URL('https://10.0.0.4'), audience: 'api://index-writer', identityClientId: '00000000-0000-0000-0000-000000000001' }, workers: 1 };
+    const queue = productionDeps(settings).checkAsks;
+    expect(queue?.enabled()).toBe(true);
+    delete process.env[INDEX_CHANGES_ENV];
+    expect(queue?.enabled()).toBe(false);
+    process.env[INDEX_CHANGES_ENV] = 'true';
+    delete process.env[INDEX_GRANTS_ENV];
+    expect(queue?.enabled()).toBe(false);
   });
 
   it('is off while index grants are off, whatever its own setting', async () => {

@@ -4,8 +4,9 @@ Status: built, off by default. It is on when index grants are on
 (`MCP_INDEX_GRANTS_ENABLED=true`, [index grants](index-grants.md)) and
 `MCP_INDEX_CHANGES_ENABLED=true`. With either off, both webhook routes and the
 three credential routes answer 404, nothing is read or written for it, and
-the tool list is unchanged. The sync copy also reads its asks table, every 30
-seconds while it is empty, and finds nothing.
+the tool list is unchanged. The sync copy reads the same two settings itself:
+with either off there, it doesn't read its asks table and sends the index
+nothing, even for asks kept while the webhook was on.
 
 This server sees its own rule changes. It doesn't see an offboarding script,
 a relabeling run, a permissions cleanup or a folder reorganization. Those can
@@ -222,12 +223,18 @@ hour. Every accepted and refused call is in the audit log.
 
 | Setting | Copy | Default | |
 |---|---|---|---|
-| `MCP_INDEX_CHANGES_ENABLED` | Answering | off | Turns the webhook on, together with `MCP_INDEX_GRANTS_ENABLED`. |
+| `MCP_INDEX_CHANGES_ENABLED` | Both | off | Turns the webhook on, together with `MCP_INDEX_GRANTS_ENABLED`. In the sync copy, turns on sending `check` asks. |
 | `MCP_INDEX_CHANGES_ALERT_PER_HOUR` | Answering | 60 | Calls from one system in an hour above which the operator is alerted. |
 | `MCP_INDEX_CHANGES_AUDIENCES` | Answering | none | Extra audiences an Entra token may carry, comma separated. |
 
-The sync copy needs no setting: it sends whatever asks are waiting. Its
-storage identity holds Storage Table Data Contributor on `IndexCheckAsks`,
+Set `MCP_INDEX_CHANGES_ENABLED` on the sync copy as well as the answering
+copy; the template sets it on neither. The sync copy reads it before it reads
+`IndexCheckAsks` and again before each ask it sends, so turning it off there
+stops a batch part way through. Off, asks already waiting are neither read,
+settled nor sent: they stay waiting until it is turned on again, and with the
+answering copy off as well nothing alerts on them. To turn the webhook off,
+turn it off on both copies; off on the answering copy alone stops new calls
+but not asks already kept. Its storage identity holds Storage Table Data Contributor on `IndexCheckAsks`,
 which the template creates with `syncCopy` on. An install whose template
 predates this table reapplies it; until then the sync copy reads the missing
 table as empty, and asks wait and alert.
