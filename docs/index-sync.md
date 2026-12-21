@@ -32,6 +32,10 @@ ask sends the revision again. `due` and every message under a work carry the
 revision too, so when the call is refused or goes unanswered the loop asks
 anyway, and sends the call again before its next ask.
 
+The loop reads the setting and the switch again after the call comes back.
+A stop or a switched-off switch that lands while the call is with the writer
+means `due` isn't asked: the call is the last thing sent.
+
 ## What one work does
 
 The index hands out one partition at a time and holds it for that caller for

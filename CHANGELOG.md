@@ -94,7 +94,8 @@ forward on its image alone.
   before it asks what is due, whenever the revision has risen past the last
   one the index acknowledged from this process. A refused or unanswered call
   doesn't hold up the ask, since `due` carries the revision too, and is sent
-  again before the next one ([docs/index-sync.md](docs/index-sync.md#before-each-ask)).
+  again before the next one. A stop or the switch turning off while that call
+  is out means `due` isn't asked ([docs/index-sync.md](docs/index-sync.md#before-each-ask)).
 - Tags for `search_by_meaning` ([docs/search-by-meaning-tags.md](docs/search-by-meaning-tags.md)),
   off unless `SEARCH_BY_MEANING_TAGS_ENABLED=true`. A firm keeps a SharePoint
   list of deal, client and subject names, each with a number
