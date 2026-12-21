@@ -398,10 +398,28 @@ second, each on that table alone; an existing install gets them by applying
 its template again with `syncCopy=true`. Without the switch table the switch
 reads as stopped, so the loop does nothing.
 
+## Checking now
+
+Another system the firm runs can ask for items, or a whole mailbox or site,
+to be checked now, through the [index changes webhook](index-changes.md). The
+webhook lands on the answering copy, which keeps each ask in `IndexCheckAsks`
+already split into `check_now` calls: one partition, and up to 200 items or
+none for the whole partition.
+
+At the start of each step, before it asks what is due, the loop sends up to
+20 waiting asks. One for a partition without a live grant here is settled
+`skipped` and nothing is sent. Taken, it is `marked`; refused for good,
+`dropped`; refused as try again or unanswered, it stays and goes again, the
+same request, at the start of the next step. The table is read every step
+while it holds asks, and every 30 seconds while it is empty; a missing table
+reads as empty. `check_now` carries no work fields and hides nothing: the
+index lists the marked items first the next time it hands the partition out,
+and the loop answers them as for any check.
+
 ## The contract
 
 Every message between the loop and the index is fixed by the index's
-contract, version `6.1.1`. The index publishes it as a kit: the messages and
+contract, version `7.1.0`. The index publishes it as a kit: the messages and
 their ceilings, the refusal codes, and the conformance cases each side has to
 pass. The kit is copied in whole into [`src/contract/`](../src/contract/) and
 never edited here; its manifest holds a hash of every file, and
@@ -414,13 +432,16 @@ The same test runs the kit's m365-mcp conformance cases against this loop:
 `SyncLoop`, `processWork` and the writer client as they are, with only what
 sits behind a grant (the folder list, change feed, batch read and batch
 check, and the presence listing) answered by a double over the kit's
-synthetic fixture. 23 of the 37 cases pass, among them a list of 45 to check
-answered in three calls, the weekly presence check, and the policy revision
-sent before `due`. The other 14 are listed in the test with the reason each fails, and run as
-expected failures, so one that starts passing has to come off the list:
+synthetic fixture, and the asks to check now are kept in memory instead of in
+`IndexCheckAsks`. NPASS of NALL cases pass, among them a list of 45 to check
+answered in three calls, the weekly presence check, the policy revision sent
+before `due`, and `check_now` split into calls of 200 and sent again after a
+passing refusal. The other NFAIL are listed in the test with the reason each
+fails, and run as expected failures, so one that starts passing has to come
+off the list:
 
-- Ten go on to a shared site, which this build doesn't read. In two of them
-  the mailbox half passes first.
+- NSITE go on to a shared site, which this build doesn't read. In NHALF of
+  them the mailbox half passes first.
 - A mailbox write carries no tag entries (see Tags). That fails the case on
   the entries a holder can open, the case on reading the list again after a
   stale refusal, which also resends the list read at the start of the work,
@@ -433,7 +454,8 @@ What 6.0.0 changed for this loop is the list to check: up to 200 a handing
 out, where 5.0.0 allowed 20, so that 200 confirmations a hold keep a
 20,000-item mailbox inside the recheck age. 6.1.0 lets pinned work list
 cursors, which the loop already followed. 6.1.1 changes the index's side
-only.
+only. 7.0.0 adds the asker's own mailbox coverage and first-pass state to
+`find`, which the loop doesn't make. 7.1.0 adds `check_now` (above).
 
 ## What it doesn't do
 

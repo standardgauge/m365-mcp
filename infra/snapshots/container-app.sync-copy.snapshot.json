@@ -884,6 +884,12 @@
       "type": "Microsoft.Storage/storageAccounts/tableServices/tables"
     },
     {
+      "apiVersion": "2023-01-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stexample/tableServices/default/tables/IndexCheckAsks",
+      "name": "stexample/default/IndexCheckAsks",
+      "type": "Microsoft.Storage/storageAccounts/tableServices/tables"
+    },
+    {
       "apiVersion": "2022-04-01",
       "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stexample/tableServices/default/tables/IndexChosenSites/providers/Microsoft.Authorization/roleAssignments/a2586640-b448-5294-995f-e8dc66442f69",
       "name": "a2586640-b448-5294-995f-e8dc66442f69",
@@ -1052,6 +1058,17 @@
       "apiVersion": "2022-04-01",
       "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stexample/tableServices/default/tables/IndexSyncResyncCap/providers/Microsoft.Authorization/roleAssignments/a61003b7-241d-5ac5-8b62-3236527e514f",
       "name": "a61003b7-241d-5ac5-8b62-3236527e514f",
+      "properties": {
+        "principalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-sync-storage', '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal",
+        "roleDefinitionId": "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3"
+      },
+      "type": "Microsoft.Authorization/roleAssignments"
+    },
+    {
+      "apiVersion": "2022-04-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Storage/storageAccounts/stexample/tableServices/default/tables/IndexCheckAsks/providers/Microsoft.Authorization/roleAssignments/d73b205d-0eac-53d5-91b4-f91ef714214c",
+      "name": "d73b205d-0eac-53d5-91b4-f91ef714214c",
       "properties": {
         "principalId": "[reference('/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.ManagedIdentity/userAssignedIdentities/m365-mcp-sync-storage', '2023-01-31').principalId]",
         "principalType": "ServicePrincipal",

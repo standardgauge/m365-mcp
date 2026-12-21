@@ -23,7 +23,10 @@ m365-mcp makes every call, and the index answers every one. The index calls
 nothing back. Each call says, in `by`, which copy of m365-mcp makes it, and
 `callsBy` lists them.
 
-- From the copy that answers people: `find`, `forget`, `opt_in`, `stop`,
+- From the copy that answers people: `find`, which answers candidates and,
+  for each partition searched, its last success, with the asker's own
+  mailbox's coverage and first-pass state, and a site's last success rounded
+  down to the hour with nothing counted over its files; `forget`, `opt_in`, `stop`,
   `clear` and `clear_status`; `status`, for the console, which shows a person
   their own mailbox and an administrator every partition and the health
   signals, and gives every viewer the newest control record number, which
@@ -42,7 +45,10 @@ nothing back. Each call says, in `by`, which copy of m365-mcp makes it, and
   cursor), `check_results` (allowed, removed or try again for the items `due`
   handed out), `presence` (which of a few recent items are stored, for the
   weekly check `due` asks for), `pinned_list_lost` (the list a pinned walk
-  needs is gone) and `policy_revision`.
+  needs is gone), `policy_revision`, and `check_now` (named items, or a
+  whole mailbox or site, are due for checking at once, because another system
+  asked; the next `due` lists them first, and only a check result removes
+  one).
 
 The tag list never travels by name except as the entries a write is matched
 against. A list update describes a version by keyed digests, and the index
@@ -58,7 +64,7 @@ Every request and answer carries `contract`. An answer is a result with
 `ok: true` or a refusal with `ok: false`:
 
 ```json
-{ "contract": "6.1.1", "ok": false, "refusal": { "code": "throttled", "kind": "try_again", "retryAfterSeconds": 30 } }
+{ "contract": "7.1.0", "ok": false, "refusal": { "code": "throttled", "kind": "try_again", "retryAfterSeconds": 30 } }
 ```
 
 `refused` means the same request gets the same answer. `try_again` means send
@@ -70,8 +76,8 @@ it again later.
 import { expectContractVersion } from './contract/version';
 import { verifyKit } from './contract/verify';
 
-it('builds against contract 6.1.1, unmodified', () => {
-  expectContractVersion('6.1.1');
+it('builds against contract 7.1.0, unmodified', () => {
+  expectContractVersion('7.1.0');
   expect(verifyKit(join(__dirname, '..', 'contract'))).toEqual([]);
 });
 ```
@@ -90,8 +96,9 @@ describe('contract conformance', () => {
 
 `makeSide` builds a fresh side for each test, with the fixture loaded and no
 grants, and a harness that can set up each situation the tests need: see
-`conformance/sides.ts`. The suite runs the side's sync step, and its
-console's opt-in screen (`showOptIn`), against a scripted index, which fails
+`conformance/sides.ts`. The suite runs the side's sync step, its
+console's opt-in screen (`showOptIn`), and what it sends when another system
+asks it to check something now (`checkNow`), against a scripted index, which fails
 the test on any request that doesn't fit the schema. The
 fakes show one way to do it. `indexConformance` is the same for the index,
 which is called directly.

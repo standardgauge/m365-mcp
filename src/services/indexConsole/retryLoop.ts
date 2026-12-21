@@ -1,4 +1,8 @@
-import { indexGrantsEnabled } from '../indexGrants/config.js';
+import { grantTenant, indexGrantsEnabled } from '../indexGrants/config.js';
+import { sweepNonces } from '../indexChanges/auth.js';
+import { alertStaleAsks } from '../indexChanges/checkAsks.js';
+import { indexChangesEnabled } from '../indexChanges/config.js';
+import { listSystems } from '../indexChanges/systems.js';
 import { endEveryGrantWhileOff } from '../indexGrants/grantStore.js';
 import { removeEveryChosenSiteWhileOff } from './chosenSites.js';
 import { setIndexEnrolment } from '../meaningSearch.js';
@@ -10,7 +14,9 @@ import { retryWaiting, RETRY_INTERVAL_MS } from './requests.js';
  *
  * With grants on, it does two things: search reads enrolment from the
  * console's own records (enrolment.ts), and every minute each clear still
- * waiting for the index is sent again (requests.ts).
+ * waiting for the index is sent again (requests.ts). With the webhook on too,
+ * the minute also alerts on asks to check that haven't been sent and sweeps
+ * old nonces (docs/index-changes.md).
  *
  * With grants off, enrolment answers nothing, and turning the feature off
  * ends every grant and removes every chosen site (threat review C8; C10, no
@@ -52,9 +58,25 @@ export async function tick(): Promise<void> {
     await retryWaiting();
   } catch (err) {
     console.error('[indexConsole] retry round failed:', err instanceof Error ? err.message : String(err));
+  }
+  try {
+    if (indexChangesEnabled()) await changesRound();
+  } catch (err) {
+    console.error('[indexConsole] webhook round failed:', err instanceof Error ? err.message : String(err));
   } finally {
     running = false;
   }
+}
+
+/**
+ * The webhook's share of the minute (docs/index-changes.md): alert on asks to
+ * check that the sync copy hasn't sent, and sweep signed requests' nonces
+ * once their timestamps have left the window.
+ */
+async function changesRound(): Promise<void> {
+  const tenantId = grantTenant();
+  await alertStaleAsks(tenantId);
+  await sweepNonces((await listSystems(tenantId)).map((s) => s.systemId));
 }
 
 export function startIndexConsole(): void {

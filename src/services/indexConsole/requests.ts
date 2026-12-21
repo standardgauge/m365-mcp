@@ -73,6 +73,12 @@ export interface WaitingRequest {
   indexState: ClearStatus['state'] | null;
   /** When the index was last asked for this accepted clear's counts, so the console asks for each in turn. */
   refreshedAt: string | null;
+  /**
+   * For a webhook rebuild joined to a later slot (indexChanges/rebuildCap.ts):
+   * not sent before this time. The target is held meanwhile, as for any
+   * waiting request.
+   */
+  notBefore: string | null;
 }
 
 /** What the console shows for one clear. */
@@ -81,8 +87,14 @@ export interface ClearView {
   kind: ClearKind;
   target: IndexTarget;
   requestedAt: string;
-  /** `not_cleared_yet` until the index has recorded it, `under_way` until its count is zero, then `done`. */
-  state: 'not_cleared_yet' | 'under_way' | 'done';
+  /**
+   * `joined` while a webhook rebuild waits for its slot, `not_cleared_yet`
+   * until the index has recorded it, `under_way` until its count is zero,
+   * then `done`.
+   */
+  state: 'joined' | 'not_cleared_yet' | 'under_way' | 'done';
+  /** For `joined`: when the slot is, and the rebuild will be sent. */
+  slotAt: string | null;
   tries: number;
   lastCode: string | null;
   countBefore: number | null;
@@ -173,6 +185,7 @@ function viewOf(e: RequestEntity): WaitingRequest | null {
     backupExpiresAt: str(e.backupExpiresAt),
     indexState,
     refreshedAt: str(e.refreshedAt),
+    notBefore: str(e.notBefore),
   };
 }
 
@@ -240,7 +253,7 @@ async function patch(tenantId: string, requestId: string, fields: Record<string,
  */
 async function stopHere(tenantId: string, req: WaitingRequest): Promise<void> {
   const target = req.target;
-  const reason: EndReason = req.requestedBy.kind === 'person' ? 'opted-out' : 'admin';
+  const reason: EndReason = req.requestedBy.kind === 'person' ? 'opted-out' : req.requestedBy.kind === 'system' ? 'webhook' : 'admin';
   const owners = target.kind === 'mailbox' ? [target.owner] : target.kind === 'firm' ? await listGrantOwners(tenantId) : [];
   const client = await table();
   const requestedAtMs = Date.parse(req.requestedAt);
@@ -267,6 +280,14 @@ async function stopHere(tenantId: string, req: WaitingRequest): Promise<void> {
  * The request is kept, then sent once now; the retry loop sends it again
  * until the index records it. Returns what the console shows.
  *
+ * With `notBefore` later than now, it is kept and held but not sent until
+ * then: a webhook rebuild joined to a later slot. `requestId` fixes the
+ * request's id, which the webhook noted before the request was kept, so a
+ * call that loses its answer and tries again finds the same request. Throws
+ * GrantRefused(`try-again`) when that can't be told, before anything is
+ * written; the id is still good. After `record-unavailable` its hold has been
+ * released, and the id must not be used again.
+ *
  * Throws GrantRefused(`record-unavailable`) when the hold or the request
  * can't be kept here: then nothing was ended or asked, and the caller says
  * so. Once the request is kept, a failure ending a stop's grants or sending it
@@ -278,11 +299,24 @@ export async function requestClear(input: {
   target: IndexTarget;
   requestedBy: Requester;
   now?: number;
+  notBefore?: number;
+  requestId?: string;
 }): Promise<ClearView> {
   requireGrantsEnabled();
   const tenantId = grantTenant(input.tenantId);
   const now = input.now ?? Date.now();
-  const requestId = `clr_${randomBytes(18).toString('base64url')}`;
+  const requestId = input.requestId ?? newClearRequestId();
+  const notBefore = input.notBefore !== undefined && input.notBefore > now ? new Date(input.notBefore).toISOString() : '';
+  if (input.requestId !== undefined) {
+    // Kept by an earlier try of the same call: answer what it is now. Anything
+    // but "no such request" stops here, before anything is written, so the id
+    // stays good for the next try.
+    try {
+      return toView(await getRequest(tenantId, requestId));
+    } catch (err) {
+      if (statusOf(err) !== 404) throw new GrantRefused('try-again', 'the clear could not be read');
+    }
+  }
 
   // The hold first: from here the sync copy reads nothing the clear covers.
   await writeHold(tenantId, requestId, input.target, now);
@@ -302,6 +336,7 @@ export async function requestClear(input: {
       state: 'waiting',
       stoppedHere: input.kind === 'stop' ? 'false' : 'true',
       tries: '0',
+      notBefore,
     });
   } catch (err) {
     // Nothing was asked: let go of the hold. If that fails too, the retry loop releases it (releaseOrphanHolds).
@@ -315,15 +350,17 @@ export async function requestClear(input: {
     operation: input.kind === 'stop' ? 'index.clear_stop' : 'index.clear_rebuild',
     resource: targetLabel(input.target),
     result: 'allowed',
-    reason: `request ${requestId}`,
+    reason: `request ${requestId}${input.requestedBy.kind === 'system' ? ` from system ${input.requestedBy.id}` : ''}${notBefore ? `, joined to the slot at ${notBefore}` : ''}`,
     source: 'http',
   });
 
   let sent: WaitingRequest | null = null;
-  try {
-    sent = await sendOnce(tenantId, requestId, now);
-  } catch (err) {
-    console.error(`[indexConsole] clear ${requestId} kept, not yet sent:`, err instanceof Error ? err.message : String(err));
+  if (!notBefore) {
+    try {
+      sent = await sendOnce(tenantId, requestId, now);
+    } catch (err) {
+      console.error(`[indexConsole] clear ${requestId} kept, not yet sent:`, err instanceof Error ? err.message : String(err));
+    }
   }
   try {
     return toView(sent ?? (await getRequest(tenantId, requestId)));
@@ -333,15 +370,21 @@ export async function requestClear(input: {
       requestId, kind: input.kind, target: input.target, requestedBy: input.requestedBy, requestedAt: new Date(now).toISOString(),
       state: 'waiting', stoppedHere: input.kind !== 'stop', tries: 0, lastTryAt: null, lastCode: null, alertedAt: null,
       clearId: null, record: null, countBefore: null, countAfter: null, backupExpiresAt: null, indexState: null, refreshedAt: null,
+      notBefore: notBefore || null,
     });
   }
+}
+
+/** A new clear request id. */
+export function newClearRequestId(): string {
+  return `clr_${randomBytes(18).toString('base64url')}`;
 }
 
 function targetLabel(t: IndexTarget): string {
   return t.kind === 'mailbox' ? `mailbox:${t.owner}` : t.kind === 'site' ? `site:${t.site}` : 'firm';
 }
 
-async function getRequest(tenantId: string, requestId: string): Promise<WaitingRequest> {
+export async function getRequest(tenantId: string, requestId: string): Promise<WaitingRequest> {
   const client = await table();
   const view = viewOf((await client.getEntity<RequestEntity>(tenantId, requestId)) as RequestEntity);
   if (!view) throw new GrantRefused('record-unavailable', 'the request row could not be read');
@@ -367,6 +410,7 @@ async function confirmStops(tenantId: string, requestId: string, now: number): P
 async function sendOnce(tenantId: string, requestId: string, now: number): Promise<WaitingRequest | null> {
   const req = await getRequest(tenantId, requestId);
   if (req.state !== 'waiting') return req;
+  if (req.notBefore && now < Date.parse(req.notBefore)) return req;
   if (!req.stoppedHere) {
     try {
       await stopHere(tenantId, req);
@@ -470,6 +514,7 @@ export async function retryWaiting(tenantIdIn?: string, now: number = Date.now()
   }
   for (const r of [...requests].reverse()) {
     if (r.state !== 'waiting') continue;
+    if (r.notBefore && now < Date.parse(r.notBefore)) continue;
     if (r.lastTryAt && now - Date.parse(r.lastTryAt) < RETRY_INTERVAL_MS) continue;
     try {
       await sendOnce(tenantId, r.requestId, now);
@@ -481,8 +526,9 @@ export async function retryWaiting(tenantIdIn?: string, now: number = Date.now()
   return sent;
 }
 
-function toView(r: WaitingRequest): ClearView {
-  let state: ClearView['state'] = 'not_cleared_yet';
+export function toView(r: WaitingRequest): ClearView {
+  // A joined rebuild shows as joined until the index has written its entry, then as any other.
+  let state: ClearView['state'] = r.notBefore ? 'joined' : 'not_cleared_yet';
   if (r.state === 'accepted') state = r.indexState === 'done' && r.countAfter === 0 ? 'done' : 'under_way';
   return {
     requestId: r.requestId,
@@ -490,6 +536,7 @@ function toView(r: WaitingRequest): ClearView {
     target: r.target,
     requestedAt: r.requestedAt,
     state,
+    slotAt: state === 'joined' ? r.notBefore : null,
     tries: r.tries,
     lastCode: r.state === 'waiting' ? r.lastCode : null,
     countBefore: r.countBefore,

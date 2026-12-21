@@ -15,7 +15,9 @@ interface ClearView {
   kind: ClearKind;
   target: Target;
   requestedAt: string;
-  state: 'not_cleared_yet' | 'under_way' | 'done';
+  state: 'joined' | 'not_cleared_yet' | 'under_way' | 'done';
+  /** For a webhook rebuild joined to a later slot: when it goes. */
+  slotAt?: string | null;
   tries: number;
   lastCode: string | null;
   countBefore: number | null;
@@ -86,6 +88,19 @@ function LifetimePicker({ menu, value, onChange }: { menu: Menu; value: Lifetime
 /** One clear: not cleared yet until the index records it, then the counts and the backup date. */
 function ClearRow({ c }: { c: ClearView }) {
   const what = c.kind === 'stop' ? 'Clear and stop' : 'Clear and rebuild';
+  if (c.state === 'joined') {
+    return (
+      <li className="readiness-check readiness-check--open">
+        <span className="readiness-status">Waiting for its slot</span>
+        <div className="readiness-info">
+          <span className="readiness-title">{what} from another system, asked {when(c.requestedAt)}</span>
+          <span className="readiness-desc">
+            A rebuild through the webhook runs at most once an hour. This one goes at {when(c.slotAt ?? null)}, and nothing is searched or synced for it meanwhile.
+          </span>
+        </div>
+      </li>
+    );
+  }
   if (c.state === 'not_cleared_yet') {
     return (
       <li className="readiness-check readiness-check--open">
@@ -301,6 +316,161 @@ export function IndexMyMailbox({ userId }: { userId: string }) {
   );
 }
 
+// Mirrors services/indexChanges/admin.ts. Hidden while the webhook is off.
+
+type ChangeAction = 'check' | 'rebuild' | 'stop';
+
+interface SystemCredential {
+  systemId: string;
+  name: string;
+  limits: { actions: ChangeAction[]; mailboxes: 'any' | string[]; sites: string[] };
+  auth: { kind: 'entra'; objectId: string } | { kind: 'secret'; expiresAt: string };
+  createdAt: string;
+  createdBy: string;
+  revokedAt: string | null;
+}
+
+interface SystemsView {
+  systems: SystemCredential[];
+  capped: Array<{ target: { kind: 'mailbox'; owner: string } | { kind: 'site'; site: string } | null; heldAt: string | null }>;
+}
+
+const ACTIONS: ChangeAction[] = ['check', 'rebuild', 'stop'];
+
+function listOf(text: string): string[] {
+  return text.split(/[\s,]+/).map((t) => t.trim()).filter((t) => t !== '');
+}
+
+/**
+ * Other systems that call the webhook: their credentials, issued and revoked
+ * here, and the partitions the rebuild cap holds. Renders nothing while the
+ * webhook is off.
+ */
+export function IndexSystems({ userId, busy, onRebuild }: { userId: string; busy: boolean; onRebuild: (target: Target) => void }) {
+  const [view, setView] = useState<SystemsView | null>(null);
+  const [hidden, setHidden] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [issued, setIssued] = useState<{ name: string; systemId: string; secret: string | null } | null>(null);
+  const [name, setName] = useState('');
+  const [actions, setActions] = useState<ChangeAction[]>(['check']);
+  const [anyMailbox, setAnyMailbox] = useState(false);
+  const [mailboxes, setMailboxes] = useState('');
+  const [sites, setSites] = useState('');
+  const [authKind, setAuthKind] = useState<'secret' | 'entra'>('secret');
+  const [days, setDays] = useState(90);
+  const [objectId, setObjectId] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      const { status, data } = await call<SystemsView>('/api/manage/index/admin/systems', userId);
+      if (status === 404) { setHidden(true); return; }
+      if (status !== 200) throw new Error(data.error ?? `HTTP ${status}`);
+      setView(data);
+      setError(null);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [userId]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const issue = async () => {
+    setError(null);
+    const body = {
+      name,
+      limits: { actions, mailboxes: anyMailbox ? 'any' : listOf(mailboxes), sites: listOf(sites) },
+      auth: authKind === 'secret' ? { kind: 'secret', days } : { kind: 'entra', objectId: objectId.trim() },
+    };
+    const { status, data } = await call<{ system: SystemCredential; secret: string | null }>('/api/manage/index/admin/systems', userId, body);
+    if (status !== 201) { setError(data.error ?? `HTTP ${status}`); return; }
+    setIssued({ name: data.system.name, systemId: data.system.systemId, secret: data.secret });
+    setName('');
+    void load();
+  };
+
+  const revoke = async (s: SystemCredential) => {
+    if (!window.confirm(`Revoke the credential for ${s.name}? Its next call is refused.`)) return;
+    const { status, data } = await call<{ ok: boolean }>(`/api/manage/index/admin/systems/${encodeURIComponent(s.systemId)}/revoke`, userId, {});
+    if (status !== 200) setError(data.error ?? `HTTP ${status}`);
+    void load();
+  };
+
+  if (hidden || !view) return error ? <div className="error-msg">{error}</div> : null;
+
+  return (
+    <>
+      <h3>Other systems</h3>
+      <p className="section-hint">
+        Systems the firm runs can ask this server to check, rebuild or stop what the index holds, through the webhook at /api/index/changes.
+        Each has its own credential, limited to the actions and the mailboxes or sites named here. None can search, read, opt anyone in or clear the whole firm.
+      </p>
+      {error && <div className="error-msg">{error}</div>}
+      {issued && (
+        <div className="settings-restore" role="status">
+          <p>Issued for {issued.name}. Its id is <code>{issued.systemId}</code>.</p>
+          {issued.secret && <p>Its signing secret, shown this once: <code>{issued.secret}</code></p>}
+          <button onClick={() => setIssued(null)}>Done</button>
+        </div>
+      )}
+      <ul className="readiness-list">
+        {view.systems.map((s) => (
+          <li key={s.systemId} className={`readiness-check${s.revokedAt ? ' readiness-check--open' : ''}`}>
+            <span className="readiness-status">{s.revokedAt ? 'Revoked' : s.auth.kind === 'secret' && Date.parse(s.auth.expiresAt) <= Date.now() ? 'Expired' : 'Active'}</span>
+            <div className="readiness-info">
+              <span className="readiness-title">{s.name}</span>
+              <span className="readiness-desc">
+                May ask {s.limits.actions.join(', ')} for {s.limits.mailboxes === 'any' ? 'any person\'s mailbox' : `${s.limits.mailboxes.length} named mailboxes`} and {s.limits.sites.length} named sites.
+                {' '}{s.auth.kind === 'entra' ? `Entra identity ${s.auth.objectId}.` : `Signed requests, secret until ${when(s.auth.expiresAt)}.`}
+                {s.revokedAt ? ` Revoked ${when(s.revokedAt)}.` : ''}
+              </span>
+              {!s.revokedAt && <span><button disabled={busy} onClick={() => { void revoke(s); }}>Revoke</button></span>}
+            </div>
+          </li>
+        ))}
+      </ul>
+      <div className="settings-restore">
+        <label>Name: <input value={name} onChange={(e) => setName(e.target.value)} /></label>
+        <br />
+        {ACTIONS.map((a) => (
+          <label key={a}>
+            <input type="checkbox" checked={actions.includes(a)} onChange={(e) => setActions(e.target.checked ? [...actions, a] : actions.filter((x) => x !== a))} /> {a}{' '}
+          </label>
+        ))}
+        <br />
+        <label><input type="checkbox" checked={anyMailbox} onChange={(e) => setAnyMailbox(e.target.checked)} /> Any person&apos;s mailbox</label>
+        {!anyMailbox && <label> or these people, by object id: <input value={mailboxes} onChange={(e) => setMailboxes(e.target.value)} /></label>}
+        <br />
+        <label>Sites, by id: <input value={sites} onChange={(e) => setSites(e.target.value)} /></label>
+        <br />
+        <label><input type="radio" checked={authKind === 'secret'} onChange={() => setAuthKind('secret')} /> Signing secret, for</label>{' '}
+        <input type="number" aria-label="Days" min={1} max={365} value={days} onChange={(e) => setDays(Number(e.target.value))} /> days{' '}
+        <label><input type="radio" checked={authKind === 'entra'} onChange={() => setAuthKind('entra')} /> Entra identity, object id</label>{' '}
+        <input aria-label="Object id" value={objectId} onChange={(e) => setObjectId(e.target.value)} disabled={authKind !== 'entra'} />
+        <br />
+        <button disabled={busy || name.trim() === '' || actions.length === 0} onClick={() => { void issue(); }}>Issue credential</button>
+      </div>
+      {view.capped.length > 0 && (
+        <>
+          <h4>Held by the rebuild cap</h4>
+          <p className="section-hint">These were asked to rebuild a fourth time in 24 hours through the webhook. A rebuild from this console releases one.</p>
+          <ul className="readiness-list">
+            {view.capped.map((c) => (
+              <li key={c.target ? JSON.stringify(c.target) : `unreadable-${c.heldAt ?? ''}`} className="readiness-check readiness-check--open">
+                <span className="readiness-status">Held</span>
+                <div className="readiness-info">
+                  <span className="readiness-title">{c.target ? (c.target.kind === 'mailbox' ? c.target.owner : c.target.site) : 'A row that could not be read'}</span>
+                  <span className="readiness-desc">Since {when(c.heldAt)}.</span>
+                  {c.target && <span><button disabled={busy} onClick={() => { if (c.target) onRebuild(c.target); void load(); }}>Clear and rebuild</button></span>}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </>
+  );
+}
+
 /** The administrator's side: sites, mailboxes, clears and the switches. Renders its own section, and nothing while the feature is off. */
 export function IndexAdmin({ userId }: { userId: string }) {
   const [view, setView] = useState<AdminView | null>(null);
@@ -466,6 +636,8 @@ export function IndexAdmin({ userId }: { userId: string }) {
           <ul className="readiness-list">{view.clears.map((c) => <ClearRow key={c.requestId} c={c} />)}</ul>
         </>
       )}
+
+      <IndexSystems userId={userId} busy={busy} onRebuild={(t) => { void clear(t, 'rebuild'); }} />
     </CollapsibleSection>
   );
 }

@@ -1,0 +1,596 @@
+/**
+ * The webhook other systems call to check, rebuild or stop
+ * (services/indexChanges, docs/index-changes.md).
+ *
+ * What these tests hold:
+ *  - a signed request is taken once: the same signed request sent again is
+ *    refused as replayed, and a retry signed again with the same request id
+ *    is the same call, doing the work once;
+ *  - a secret past its expiry is refused, and so is a timestamp outside the
+ *    window, a wrong signature and a revoked credential;
+ *  - a target outside the credential's limits, or an action it may not ask,
+ *    refuses the whole call and does nothing; the firm can't be named;
+ *  - a Microsoft workload's app-only Entra token is taken, and a delegated
+ *    token, another audience or another key is refused;
+ *  - the rebuild cap: one rebuild a partition an hour, calls inside the hour
+ *    join one later slot and hold the target, a fourth in 24 hours answers
+ *    rebuild_cap and so does every later call until an administrator's
+ *    rebuild from the console releases it;
+ *  - rebuild and stop succeed only once the index has written the entry;
+ *    otherwise they answer an error and the request stays waiting and held;
+ *  - check keeps asks the sync copy sends as check_now, and alerts when they
+ *    aren't sent;
+ *  - unusual volume alerts;
+ *  - with the feature off, both routes answer 404 and nothing is written.
+ */
+import { jest } from '@jest/globals';
+import { generateKeyPairSync, randomBytes, sign as signData, type KeyObject } from 'crypto';
+import type { HttpRequest, HttpResponseInit, InvocationContext } from '@azure/functions';
+
+jest.mock('@azure/data-tables', () => jest.requireActual<{ dataTablesModule: unknown }>('./fixtures/memoryTables').dataTablesModule);
+jest.mock('../services/telemetry.js', () => ({}));
+
+const handlers = new Map<string, (req: HttpRequest, ctx: InvocationContext) => Promise<HttpResponseInit>>();
+jest.mock('@azure/functions', () => ({
+  app: { http: (name: string, opts: { handler: (req: HttpRequest, ctx: InvocationContext) => Promise<HttpResponseInit> }) => handlers.set(name, opts.handler) },
+}));
+
+process.env.AZURE_STORAGE_CONNECTION_STRING = 'UseDevelopmentStorage=true';
+process.env.AZURE_TENANT_ID = '99999999-9999-4999-8999-999999999999';
+
+import { memoryTables } from './fixtures/memoryTables';
+import { GRANT_KEY_ENV, INDEX_GRANTS_ENV } from '../services/indexGrants/config.js';
+import { resetGrantStoreForTests } from '../services/indexGrants/grantStore.js';
+import { readControl, resetStopRecordForTests } from '../services/indexGrants/stopRecord.js';
+import { setIndexConsoleCallsForTests, type CallOutcome, type ClearStatus, type IndexConsoleCalls, type IndexStatus, type IndexTarget } from '../services/indexConsole/indexCalls.js';
+import { isHeld, resetRequestsForTests, retryWaiting, RETRY_INTERVAL_MS } from '../services/indexConsole/requests.js';
+import { stopIndexConsoleForTests, tick } from '../services/indexConsole/retryLoop.js';
+import { resetChosenSitesForTests } from '../services/indexConsole/chosenSites.js';
+import { adminClear } from '../services/indexConsole/consoleService.js';
+import { INDEX_CHANGES_ENV, VOLUME_ALERT_ENV } from '../services/indexChanges/config.js';
+import { NONCE_KEEP_MS, resetNoncesForTests, signRequest, sweepNonces } from '../services/indexChanges/auth.js';
+import { issueSystem, resetSystemsForTests, revokeSystem, type SystemCredential } from '../services/indexChanges/systems.js';
+import { CAP_ALERT_MARKER, REBUILD_SPACING_MS, resetRebuildCapForTests } from '../services/indexChanges/rebuildCap.js';
+import { changeIdFor, resetChangesForTests, VOLUME_ALERT_MARKER } from '../services/indexChanges/changes.js';
+import { alertStaleAsks, planCheckAsks, resetCheckAsksForTests, STALE_ASK_MARKER, STALE_ASK_MS, waitingCheckAsks } from '../services/indexChanges/checkAsks.js';
+import { setKeySetFetchForTests } from '../services/indexChanges/entraToken.js';
+import { sendCheckAsks, tableCheckAskQueue } from '../services/indexSync/checkNow.js';
+import { WriterClient } from '../services/indexSync/writer.js';
+import { INDEX_PROTOCOL_VERSION } from '../services/meaningBackend.js';
+import type { UserSession } from '../services/tokenCache.js';
+
+const TENANT = '99999999-9999-4999-8999-999999999999';
+const OWNER = '11111111-1111-4111-8111-111111111111';
+const OTHER = '22222222-2222-4222-8222-222222222222';
+const ADMIN = '33333333-3333-4333-8333-333333333333';
+const WORKLOAD = '44444444-4444-4444-8444-444444444444';
+const SITE = 'fabrikam.sharepoint.com,aaaa,bbbb';
+const MAILBOX: IndexTarget = { kind: 'mailbox', owner: OWNER };
+const HOUR = 60 * 60_000;
+const DAY = 24 * HOUR;
+const HOST = 'https://mcp.example.com';
+
+// ── A fake index for the clear calls ──
+
+class FakeIndex implements IndexConsoleCalls {
+  record = 0;
+  calls: string[] = [];
+  down = false;
+  /** Clears answer in progress until this is set, then done with a zero count. */
+  finished = false;
+  private answered = new Map<string, CallOutcome<ClearStatus>>();
+  private clears = new Map<string, ClearStatus>();
+
+  async status(): Promise<CallOutcome<IndexStatus>> {
+    return { ok: true, value: { partitions: [], newestRecord: this.record } };
+  }
+
+  async optIn(): Promise<CallOutcome<{ record: number }>> {
+    return { ok: false, kind: 'refused', code: 'invalid_request' };
+  }
+
+  private async clearCall(kind: 'stop' | 'rebuild', input: { requestId: string; target: IndexTarget }): Promise<CallOutcome<ClearStatus>> {
+    this.calls.push(`${kind}:${input.target.kind === 'mailbox' ? input.target.owner : input.target.kind === 'site' ? input.target.site : 'firm'}`);
+    if (this.down) return { ok: false, kind: 'try_again', code: 'unavailable' };
+    const first = this.answered.get(input.requestId);
+    if (first) return first;
+    const status: ClearStatus = { clearId: `c-${input.requestId}`, requestId: input.requestId, kind, target: input.target, state: 'in_progress', record: ++this.record, countBefore: 7, countAfter: null, backupExpiresAt: '2026-12-11T00:00:00Z' };
+    this.clears.set(status.clearId, status);
+    const outcome: CallOutcome<ClearStatus> = { ok: true, value: status };
+    this.answered.set(input.requestId, outcome);
+    return outcome;
+  }
+
+  stop(input: { requestId: string; target: IndexTarget }) {
+    return this.clearCall('stop', input);
+  }
+
+  clear(input: { requestId: string; target: IndexTarget }) {
+    return this.clearCall('rebuild', input);
+  }
+
+  async clearStatus(input: { clearId: string; requestId: string }): Promise<CallOutcome<ClearStatus>> {
+    const c = this.clears.get(input.clearId);
+    if (!c) return { ok: false, kind: 'refused', code: 'not_found' };
+    return { ok: true, value: this.finished ? { ...c, state: 'done', countAfter: 0 } : c };
+  }
+
+  sent(prefix: string): string[] {
+    return this.calls.filter((c) => c.startsWith(prefix));
+  }
+}
+
+let index: FakeIndex;
+
+// ── Calling the routes ──
+
+// Loaded into this test's own module registry, so the routes use the fake index set below.
+require('../functions/index/indexChanges');
+
+interface Call {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+function request(method: 'POST' | 'GET', path: string, headers: Record<string, string>, body: string): HttpRequest {
+  return {
+    method,
+    url: `${HOST}${path}`,
+    headers: new Headers(headers),
+    params: path.startsWith('/api/index/changes/') ? { changeId: path.slice('/api/index/changes/'.length) } : {},
+    query: new URLSearchParams(),
+    arrayBuffer: async () => new TextEncoder().encode(body).buffer,
+  } as unknown as HttpRequest;
+}
+
+async function invoke(name: string, req: HttpRequest): Promise<Call> {
+  const res = await handlers.get(name)!(req, { error: () => undefined } as unknown as InvocationContext);
+  return { status: res.status ?? 200, body: (res.jsonBody ?? {}) as Record<string, unknown> };
+}
+
+interface Signer {
+  id: string;
+  secret: string;
+}
+
+function signedHeaders(s: Signer, method: string, path: string, body: string, opts: { at?: number; nonce?: string } = {}): Record<string, string> {
+  const timestamp = String(Math.floor((opts.at ?? Date.now()) / 1000));
+  const nonce = opts.nonce ?? randomBytes(16).toString('base64url');
+  return {
+    'content-type': 'application/json',
+    'x-index-system': s.id,
+    'x-index-timestamp': timestamp,
+    'x-index-nonce': nonce,
+    'x-index-signature': signRequest(s.secret, method, path, timestamp, nonce, body),
+  };
+}
+
+async function post(s: Signer, payload: unknown, opts: { at?: number; nonce?: string } = {}): Promise<Call> {
+  const body = JSON.stringify(payload);
+  return invoke('indexChanges', request('POST', '/api/index/changes', signedHeaders(s, 'POST', '/api/index/changes', body, opts), body));
+}
+
+async function look(s: Signer, changeId: string): Promise<Call> {
+  const path = `/api/index/changes/${changeId}`;
+  return invoke('indexChangesStatus', request('GET', path, signedHeaders(s, 'GET', path, ''), ''));
+}
+
+async function issue(limits: unknown, days = 30, now?: number): Promise<Signer & { system: SystemCredential }> {
+  const issued = await issueSystem({ name: 'offboarding', limits, auth: { kind: 'secret', days }, createdBy: 'admin@fabrikam.com', now });
+  if (!issued?.secret) throw new Error('not issued');
+  return { id: issued.system.systemId, secret: issued.secret, system: issued.system };
+}
+
+const ALL = { actions: ['check', 'rebuild', 'stop'], mailboxes: 'any', sites: [SITE] };
+
+function adminSession(): UserSession {
+  return { userId: ADMIN, email: 'admin@fabrikam.com', tenantId: TENANT, displayName: 'Admin', homeAccountId: '', accessToken: 'at', expiresAt: Date.now() + HOUR, sessionToken: 's', sessionCreatedAt: Date.now() } as unknown as UserSession;
+}
+
+function errorsLogged(spy: jest.SpiedFunction<typeof console.error>, marker: string): number {
+  return spy.mock.calls.filter((c) => c.some((a) => typeof a === 'string' && a.includes(marker))).length;
+}
+
+beforeEach(() => {
+  memoryTables.clear();
+  memoryTables.beforeWrite = null;
+  resetGrantStoreForTests();
+  resetStopRecordForTests();
+  resetChosenSitesForTests();
+  resetRequestsForTests();
+  resetSystemsForTests();
+  resetNoncesForTests();
+  resetRebuildCapForTests();
+  resetChangesForTests();
+  resetCheckAsksForTests();
+  stopIndexConsoleForTests();
+  delete process.env.MCP_RUN_MODE;
+  delete process.env[VOLUME_ALERT_ENV];
+  process.env[INDEX_GRANTS_ENV] = 'true';
+  process.env[INDEX_CHANGES_ENV] = 'true';
+  process.env[GRANT_KEY_ENV] = randomBytes(32).toString('hex');
+  process.env.MCP_SESSION_HMAC_KEY = randomBytes(32).toString('hex');
+  process.env.MCP_DATA_ENCRYPTION_KEY = randomBytes(32).toString('hex');
+  process.env.AZURE_CLIENT_ID = 'main-registration';
+  index = new FakeIndex();
+  setIndexConsoleCallsForTests(index);
+});
+
+afterEach(() => {
+  jest.useRealTimers();
+  jest.restoreAllMocks();
+});
+
+afterAll(() => {
+  setIndexConsoleCallsForTests();
+  setKeySetFetchForTests();
+});
+
+// ── Signing ──
+
+describe('a signed request', () => {
+  it('is taken once: the same signed request again is refused as replayed and does nothing', async () => {
+    const s = await issue(ALL);
+    const payload = { requestId: 'leaver-0001', action: 'stop', targets: [MAILBOX] };
+    const nonce = randomBytes(16).toString('base64url');
+    const first = await post(s, payload, { nonce });
+    expect(first.status).toBe(200);
+    expect(first.body).toEqual(expect.objectContaining({ action: 'stop', state: 'under_way', changeId: changeIdFor(s.id, 'leaver-0001') }));
+    const replay = await post(s, payload, { nonce });
+    expect([replay.status, replay.body.error]).toEqual([409, 'replayed']);
+    expect(index.sent('stop')).toHaveLength(1);
+  });
+
+  it('retried with a new signature and the same request id, is the same call and does the work once', async () => {
+    const s = await issue(ALL);
+    const payload = { requestId: 'leaver-0002', action: 'stop', targets: [MAILBOX] };
+    const a = await post(s, payload);
+    const b = await post(s, payload);
+    expect([a.status, b.status]).toEqual([200, 200]);
+    expect(b.body.changeId).toBe(a.body.changeId);
+    expect(index.sent('stop')).toHaveLength(1);
+    // The same request id with another body is not the same call.
+    const other = await post(s, { ...payload, targets: [{ kind: 'mailbox', owner: OTHER }] });
+    expect([other.status, other.body.error]).toEqual([409, 'request_id_reused']);
+    expect(index.sent('stop')).toHaveLength(1);
+  });
+
+  it('under a secret past its expiry is refused, and nothing is done', async () => {
+    const issuedAt = Date.now() - 31 * DAY;
+    const s = await issue(ALL, 30, issuedAt);
+    const res = await post(s, { requestId: 'leaver-0003', action: 'stop', targets: [MAILBOX] });
+    expect([res.status, res.body.error]).toEqual([401, 'secret_expired']);
+    expect(index.calls).toEqual([]);
+    expect(await isHeld(TENANT, MAILBOX)).toBe(false);
+  });
+
+  it('is refused with a timestamp outside five minutes, a wrong signature, an unknown or revoked credential, or no signature', async () => {
+    const s = await issue(ALL);
+    const payload = { requestId: 'leaver-0004', action: 'stop', targets: [MAILBOX] };
+    expect((await post(s, payload, { at: Date.now() - 6 * 60_000 })).status).toBe(401);
+    expect((await post(s, payload, { at: Date.now() + 6 * 60_000 })).status).toBe(401);
+    expect((await post({ id: s.id, secret: 'not-the-secret' }, payload)).status).toBe(401);
+    expect((await post({ id: `sys_${'x'.repeat(24)}`, secret: s.secret }, payload)).status).toBe(401);
+    const body = JSON.stringify(payload);
+    expect((await invoke('indexChanges', request('POST', '/api/index/changes', { 'content-type': 'application/json' }, body))).status).toBe(401);
+    // Signed for another path.
+    const wrongPath = signedHeaders(s, 'POST', '/api/index/other', body);
+    expect((await invoke('indexChanges', request('POST', '/api/index/changes', wrongPath, body))).status).toBe(401);
+    await revokeSystem(TENANT, s.id);
+    expect((await post(s, payload)).status).toBe(401);
+    expect(index.calls).toEqual([]);
+  });
+
+  it('keeps nonces only while their timestamps can still be inside the window', async () => {
+    const s = await issue(ALL);
+    await post(s, { requestId: 'leaver-0005', action: 'check', targets: [MAILBOX] });
+    expect(memoryTables.rows('IndexChangeNonces')).toHaveLength(1);
+    expect(await sweepNonces([s.id], Date.now() + NONCE_KEEP_MS - 1000)).toBe(0);
+    expect(await sweepNonces([s.id], Date.now() + NONCE_KEEP_MS + 1000)).toBe(1);
+    expect(memoryTables.rows('IndexChangeNonces')).toHaveLength(0);
+  });
+});
+
+// ── Limits ──
+
+describe('a credential\'s limits', () => {
+  it('refuse a target outside them, and the whole call does nothing', async () => {
+    const s = await issue({ actions: ['stop'], mailboxes: [OWNER], sites: [] });
+    const res = await post(s, { requestId: 'leaver-0010', action: 'stop', targets: [MAILBOX, { kind: 'mailbox', owner: OTHER }] });
+    expect([res.status, res.body.error]).toEqual([403, 'outside_limits']);
+    const site = await post(s, { requestId: 'leaver-0011', action: 'stop', targets: [{ kind: 'site', site: SITE }] });
+    expect([site.status, site.body.error]).toEqual([403, 'outside_limits']);
+    expect(index.calls).toEqual([]);
+    expect(await isHeld(TENANT, MAILBOX)).toBe(false);
+    expect(memoryTables.rows('IndexChangeRequests')).toHaveLength(0);
+  });
+
+  it('refuse an action it may not ask, an item outside its sites, and the firm', async () => {
+    const s = await issue({ actions: ['check'], mailboxes: 'any', sites: [] });
+    const rebuild = await post(s, { requestId: 'reorg-0012', action: 'rebuild', targets: [MAILBOX] });
+    expect([rebuild.status, rebuild.body.error]).toEqual([403, 'action_not_allowed']);
+    const item = await post(s, { requestId: 'label-0013', action: 'check', targets: [{ kind: 'item', partition: { kind: 'site', site: SITE }, source: { kind: 'drive', driveId: 'b!d' }, itemId: '01ABC' }] });
+    expect([item.status, item.body.error]).toEqual([403, 'outside_limits']);
+    const firm = await post(s, { requestId: 'label-0014', action: 'check', targets: [{ kind: 'firm' }] });
+    expect([firm.status, firm.body.error]).toEqual([400, 'invalid_request']);
+    expect(index.calls).toEqual([]);
+  });
+
+  it('can\'t be issued for the firm, for nothing, or with no actions', async () => {
+    for (const limits of [
+      { actions: ['stop'], mailboxes: [], sites: [] },
+      { actions: [], mailboxes: 'any', sites: [] },
+      { actions: ['search'], mailboxes: 'any', sites: [] },
+      { actions: ['stop'], mailboxes: 'firm', sites: [] },
+    ]) {
+      expect(await issueSystem({ name: 'x', limits, auth: { kind: 'secret', days: 30 }, createdBy: 'a' })).toBeNull();
+    }
+    expect(await issueSystem({ name: 'x', limits: ALL, auth: { kind: 'secret', days: 366 }, createdBy: 'a' })).toBeNull();
+  });
+
+  it('show another system\'s call to nobody else', async () => {
+    const a = await issue(ALL);
+    const b = await issue(ALL);
+    const res = await post(a, { requestId: 'leaver-0015', action: 'stop', targets: [MAILBOX] });
+    expect((await look(a, res.body.changeId as string)).status).toBe(200);
+    expect((await look(b, res.body.changeId as string)).status).toBe(404);
+  });
+});
+
+// ── Entra ──
+
+describe('an Entra app-only token', () => {
+  let key: KeyObject;
+
+  function token(claims: Record<string, unknown>, kid = 'k1', signer: KeyObject = key): string {
+    const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url');
+    const now = Math.floor(Date.now() / 1000);
+    const body = Buffer.from(JSON.stringify({ iss: `https://login.microsoftonline.com/${TENANT}/v2.0`, tid: TENANT, aud: 'main-registration', iat: now - 60, nbf: now - 60, exp: now + 3600, oid: WORKLOAD, sub: WORKLOAD, ...claims })).toString('base64url');
+    const sig = signData('RSA-SHA256', Buffer.from(`${header}.${body}`), signer).toString('base64url');
+    return `${header}.${body}.${sig}`;
+  }
+
+  async function bearer(t: string, payload: unknown): Promise<Call> {
+    return invoke('indexChanges', request('POST', '/api/index/changes', { authorization: `Bearer ${t}`, 'content-type': 'application/json' }, JSON.stringify(payload)));
+  }
+
+  beforeEach(async () => {
+    const pair = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    key = pair.privateKey;
+    const jwk = { ...pair.publicKey.export({ format: 'jwk' }), kid: 'k1' };
+    setKeySetFetchForTests(async () => [jwk]);
+    await issueSystem({ name: 'relabel job', limits: { actions: ['check'], mailboxes: 'any', sites: [] }, auth: { kind: 'entra', objectId: WORKLOAD }, createdBy: 'a' });
+  });
+
+  it('is taken for the workload it was issued to', async () => {
+    const res = await bearer(token({}), { requestId: 'relabel-0020', action: 'check', targets: [MAILBOX] });
+    expect([res.status, res.body.state]).toEqual([202, 'queued']);
+  });
+
+  it('is refused when delegated, for another audience, another tenant, another identity, expired, or signed by another key', async () => {
+    const other = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
+    const now = Math.floor(Date.now() / 1000);
+    const payload = { requestId: 'relabel-0021', action: 'check', targets: [MAILBOX] };
+    for (const t of [
+      token({ scp: 'User.Read' }),
+      token({ aud: 'https://graph.microsoft.com' }),
+      token({ tid: OTHER }),
+      token({ iss: `https://login.microsoftonline.com/${OTHER}/v2.0` }),
+      token({ oid: OTHER, sub: OTHER }),
+      token({ sub: OTHER }),
+      token({ exp: now - 600 }),
+      token({}, 'k1', other),
+      token({}, 'k2'),
+    ]) {
+      expect((await bearer(t, payload)).status).toBe(401);
+    }
+    expect(memoryTables.rows('IndexCheckAsks')).toHaveLength(0);
+  });
+
+  it('can\'t be issued twice for one identity', async () => {
+    expect(await issueSystem({ name: 'again', limits: ALL, auth: { kind: 'entra', objectId: WORKLOAD }, createdBy: 'a' })).toBeNull();
+  });
+});
+
+// ── Rebuild and stop ──
+
+describe('rebuild and stop', () => {
+  it('succeed only once the index has written the entry; until then an error, with the target held and the request retried', async () => {
+    const s = await issue(ALL);
+    index.down = true;
+    const payload = { requestId: 'leaver-0030', action: 'stop', targets: [MAILBOX] };
+    const first = await post(s, payload);
+    expect([first.status, first.body.error, first.body.state]).toEqual([503, 'not_cleared_yet', 'not_cleared_yet']);
+    expect(await isHeld(TENANT, MAILBOX)).toBe(true);
+    expect((await readControl(TENANT)).holds.map((h) => h.target)).toEqual([MAILBOX]);
+
+    index.down = false;
+    await retryWaiting(TENANT, Date.now() + RETRY_INTERVAL_MS);
+    const retried = await post(s, payload);
+    expect([retried.status, retried.body.state]).toEqual([200, 'under_way']);
+    expect(await isHeld(TENANT, MAILBOX)).toBe(false);
+    // Sent twice by the retry, never a second request.
+    expect(new Set(index.sent('stop'))).toEqual(new Set([`stop:${OWNER}`]));
+    index.finished = true;
+    const seen = await look(s, retried.body.changeId as string);
+    expect(seen.body).toEqual(expect.objectContaining({ state: 'done', clears: [expect.objectContaining({ target: MAILBOX, state: 'done', countBefore: 7, countAfter: 0 })] }));
+  });
+
+  it('answers 503 when the clear can\'t be kept, does nothing, and a retry keeps it', async () => {
+    const s = await issue(ALL);
+    memoryTables.beforeWrite = (table, op) => {
+      if (table === 'IndexRequests' && op === 'create') throw Object.assign(new Error('down'), { statusCode: 503 });
+    };
+    const payload = { requestId: 'reorg-0031', action: 'rebuild', targets: [MAILBOX] };
+    const failed = await post(s, payload);
+    expect([failed.status, failed.body.error]).toEqual([503, 'unavailable']);
+    expect(index.calls).toEqual([]);
+    expect(await isHeld(TENANT, MAILBOX)).toBe(false);
+    memoryTables.beforeWrite = null;
+    const ok = await post(s, payload);
+    expect([ok.status, ok.body.state]).toEqual([200, 'under_way']);
+    expect(index.sent('rebuild')).toHaveLength(1);
+  });
+});
+
+describe('the rebuild cap', () => {
+  it('rebuilds once an hour, joins calls inside the hour to one later slot with the target held, and caps the fourth in 24 hours until an administrator releases it', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    const t0 = Date.parse('2026-12-01T08:00:00Z');
+    jest.setSystemTime(t0);
+    const s = await issue(ALL);
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const rebuild = (n: number) => post(s, { requestId: `reorg-${String(n).padStart(4, '0')}`, action: 'rebuild', targets: [MAILBOX] });
+
+    // The first goes at once.
+    const first = await rebuild(1);
+    expect([first.status, first.body.state]).toEqual([200, 'under_way']);
+    expect(index.sent('rebuild')).toHaveLength(1);
+
+    // Inside the hour: joined to the slot an hour after the first, and the target is held.
+    jest.setSystemTime(t0 + 10 * 60_000);
+    const second = await rebuild(2);
+    const slot = new Date(t0 + REBUILD_SPACING_MS).toISOString();
+    expect([second.status, second.body.state]).toEqual([202, 'joined']);
+    expect(second.body.clears).toEqual([expect.objectContaining({ state: 'joined', slotAt: slot })]);
+    expect(await isHeld(TENANT, MAILBOX)).toBe(true);
+    jest.setSystemTime(t0 + 40 * 60_000);
+    const third = await rebuild(3);
+    expect([third.status, third.body.state]).toEqual([202, 'joined']);
+    // Both joined the same rebuild: nothing more sent yet, one clear waiting.
+    expect(index.sent('rebuild')).toHaveLength(1);
+    expect(memoryTables.rows('IndexRequests').filter((r) => r.state === 'waiting')).toHaveLength(1);
+
+    // Not before the slot, even on the minute's retry.
+    await retryWaiting(TENANT, t0 + 59 * 60_000);
+    expect(index.sent('rebuild')).toHaveLength(1);
+    // At the slot one clear goes for both calls, and each shows as under way.
+    jest.setSystemTime(t0 + REBUILD_SPACING_MS + 1000);
+    await retryWaiting(TENANT);
+    expect(index.sent('rebuild')).toHaveLength(2);
+    expect((await look(s, second.body.changeId as string)).body.state).toBe('under_way');
+    expect((await look(s, third.body.changeId as string)).body.state).toBe('under_way');
+    expect(await isHeld(TENANT, MAILBOX)).toBe(false);
+
+    // The third slot, two hours in.
+    jest.setSystemTime(t0 + 2 * HOUR + 1000);
+    expect((await rebuild(4)).status).toBe(200);
+    expect(index.sent('rebuild')).toHaveLength(3);
+
+    // A fourth in 24 hours: capped, and nothing sent or held.
+    jest.setSystemTime(t0 + 3 * HOUR + 2000);
+    const capped = await rebuild(5);
+    expect([capped.status, capped.body.error]).toEqual([429, 'rebuild_cap']);
+    expect(index.sent('rebuild')).toHaveLength(3);
+    expect(await isHeld(TENANT, MAILBOX)).toBe(false);
+    expect(errorsLogged(errors, CAP_ALERT_MARKER)).toBe(1);
+
+    // Still capped once the day has passed: only an administrator releases it.
+    jest.setSystemTime(t0 + 2 * DAY);
+    expect((await rebuild(6)).status).toBe(429);
+    // Another partition isn't touched by it; a stop is never rationed.
+    expect((await post(s, { requestId: 'reorg-0007', action: 'rebuild', targets: [{ kind: 'site', site: SITE }] })).status).toBe(200);
+    expect((await post(s, { requestId: 'leaver-0008', action: 'stop', targets: [MAILBOX] })).status).toBe(200);
+
+    // An administrator's rebuild from the console doesn't count, and releases the cap.
+    await adminClear(adminSession(), MAILBOX, 'rebuild');
+    const released = await rebuild(9);
+    expect([released.status, released.body.state]).toEqual([200, 'under_way']);
+    // The same request id as the capped call, retried after the release, now goes too.
+    jest.setSystemTime(t0 + 2 * DAY + 2 * HOUR);
+    expect((await rebuild(6)).status).toBe(200);
+  });
+
+  it('counts only webhook rebuilds: an administrator\'s rebuilds never cap a partition', async () => {
+    const s = await issue(ALL);
+    for (let i = 0; i < 4; i++) await adminClear(adminSession(), MAILBOX, 'rebuild');
+    const res = await post(s, { requestId: 'reorg-0040', action: 'rebuild', targets: [MAILBOX] });
+    expect([res.status, res.body.state]).toEqual([200, 'under_way']);
+  });
+});
+
+// ── Check ──
+
+describe('check', () => {
+  const item = (n: number) => ({ kind: 'item', partition: MAILBOX, source: { kind: 'mail_folder', folderId: 'inbox' }, itemId: `msg-${n}` });
+
+  it('keeps asks the sync copy sends as check_now, and hides nothing', async () => {
+    const s = await issue(ALL);
+    const targets = [...Array.from({ length: 150 }, (_, i) => item(i)), item(3), { kind: 'site', site: SITE }];
+    const res = await post(s, { requestId: 'relabel-0050', action: 'check', targets });
+    expect([res.status, res.body.state]).toEqual([202, 'queued']);
+    expect(res.body.checks).toEqual([
+      { partition: MAILBOX, items: 150, state: 'waiting', marked: null },
+      { partition: { kind: 'site', site: SITE }, items: null, state: 'waiting', marked: null },
+    ]);
+    expect(index.calls).toEqual([]);
+    expect(await isHeld(TENANT, MAILBOX)).toBe(false);
+
+    // The sync copy sends them: the mailbox has a live grant here, the site isn't chosen.
+    const sent: Array<{ call: string; body: Record<string, unknown> }> = [];
+    const writer = new WriterClient(async (call, body) => {
+      sent.push({ call, body });
+      return { contract: INDEX_PROTOCOL_VERSION, ok: true, marked: 150 };
+    });
+    const queue = tableCheckAskQueue();
+    await sendCheckAsks({ waiting: () => queue.waiting(), liveGrant: async (p) => p.kind === 'mailbox' }, writer, () => false);
+    expect(sent.map((c) => c.call)).toEqual(['check_now']);
+    expect(sent[0].body).toEqual(expect.objectContaining({ partition: MAILBOX }));
+    expect((sent[0].body.items as unknown[]).length).toBe(150);
+    const seen = await look(s, res.body.changeId as string);
+    expect(seen.body).toEqual(expect.objectContaining({ state: 'sent', checks: [expect.objectContaining({ state: 'marked', marked: 150 }), expect.objectContaining({ state: 'skipped' })] }));
+  });
+
+  it('splits more than 200 items in one mailbox into calls of 200, each item once', () => {
+    const many = Array.from({ length: 205 }, (_, i) => ({ kind: 'item' as const, partition: { kind: 'mailbox' as const, owner: OWNER }, source: { kind: 'mail_folder' as const, folderId: 'inbox' }, itemId: `m${i}` }));
+    const plan = planCheckAsks([...many, many[0]]);
+    expect(plan.map((p) => p.items?.length)).toEqual([200, 5]);
+  });
+
+  it('keeps an ask refused as try again for the next step, and alerts once when one waits too long', async () => {
+    const s = await issue(ALL);
+    await post(s, { requestId: 'relabel-0051', action: 'check', targets: [MAILBOX] });
+    const writer = new WriterClient(async () => ({ contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'unavailable', kind: 'try_again' } }));
+    await sendCheckAsks({ ...tableCheckAskQueue(), liveGrant: async () => true }, writer, () => false);
+    expect(await waitingCheckAsks(TENANT, 10)).toEqual([expect.objectContaining({ items: null, tries: 1, lastCode: 'unavailable' })]);
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    expect(await alertStaleAsks(TENANT, Date.now() + STALE_ASK_MS - 1000)).toBe(0);
+    expect(await alertStaleAsks(TENANT, Date.now() + STALE_ASK_MS + 1000)).toBe(1);
+    expect(await alertStaleAsks(TENANT, Date.now() + STALE_ASK_MS + 2000)).toBe(0);
+    expect(errorsLogged(errors, STALE_ASK_MARKER)).toBe(1);
+  });
+});
+
+// ── Volume ──
+
+it('alerts once an hour when a system makes more calls than the threshold', async () => {
+  process.env[VOLUME_ALERT_ENV] = '3';
+  const s = await issue(ALL);
+  const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  for (let i = 0; i < 6; i++) await post(s, { requestId: `relabel-01${String(i).padStart(2, '0')}`, action: 'check', targets: [MAILBOX] });
+  expect(errorsLogged(errors, VOLUME_ALERT_MARKER)).toBe(1);
+});
+
+// ── Off ──
+
+describe('with the feature off', () => {
+  it('both routes answer 404, nothing is read or written, and the minute does nothing for it', async () => {
+    const s = await issue(ALL);
+    delete process.env[INDEX_CHANGES_ENV];
+    const rowsBefore = memoryTables.rows('IndexChangeSystems').length;
+    expect((await post(s, { requestId: 'leaver-0060', action: 'stop', targets: [MAILBOX] })).status).toBe(404);
+    expect((await look(s, changeIdFor(s.id, 'leaver-0060'))).status).toBe(404);
+    // The console's own minute still runs with grants on; nothing of the webhook's does.
+    await tick();
+    const tables = [...memoryTables.tables.keys()];
+    for (const t of ['IndexChangeNonces', 'IndexChangeRequests', 'IndexCheckAsks', 'IndexRebuildCap']) expect(tables).not.toContain(t);
+    expect(memoryTables.rows('IndexChangeSystems')).toHaveLength(rowsBefore);
+    expect(index.calls).toEqual([]);
+  });
+
+  it('is off while index grants are off, whatever its own setting', async () => {
+    const s = await issue(ALL);
+    delete process.env[INDEX_GRANTS_ENV];
+    expect((await post(s, { requestId: 'leaver-0061', action: 'stop', targets: [MAILBOX] })).status).toBe(404);
+  });
+});

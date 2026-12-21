@@ -1,0 +1,118 @@
+import { app, HttpRequest, HttpResponseInit, InvocationContext } from '@azure/functions';
+import { withSecurity } from '../../services/securityHeaders.js';
+import { logAccess } from '../../services/auditLog.js';
+import { authenticateSystem } from '../../services/indexChanges/auth.js';
+import { parseChangeCall, takeChange, viewChange, type ChangeView } from '../../services/indexChanges/changes.js';
+import { ChangeRefused, indexChangesEnabled, MAX_BODY_BYTES, type ChangeRefusal } from '../../services/indexChanges/config.js';
+
+/**
+ * The webhook other systems call when they change something the index holds
+ * (docs/index-changes.md).
+ *
+ *   POST /api/index/changes               { requestId, action, targets } checks, rebuilds or stops
+ *   GET  /api/index/changes/{changeId}    one call, with its counts
+ *
+ * Only a system's own credential reaches these routes: an Entra app-only
+ * token or a signed request (indexChanges/auth.ts). No session, agent key or
+ * console cookie is taken, and no other route takes these credentials. Both
+ * routes answer 404 unless MCP_INDEX_GRANTS_ENABLED and
+ * MCP_INDEX_CHANGES_ENABLED are both on, as if they didn't exist.
+ */
+
+const NOT_FOUND: HttpResponseInit = { status: 404, jsonBody: { error: 'Not found' } };
+const NO_STORE = { 'Cache-Control': 'no-store' };
+
+const STATUS = new Map<ChangeRefusal, number>([
+  ['unauthenticated', 401],
+  ['secret_expired', 401],
+  ['replayed', 409],
+  ['action_not_allowed', 403],
+  ['outside_limits', 403],
+  ['invalid_request', 400],
+  ['request_id_reused', 409],
+  ['rebuild_cap', 429],
+  ['not_found', 404],
+  ['unavailable', 503],
+]);
+
+function refused(err: ChangeRefused): HttpResponseInit {
+  return { status: STATUS.get(err.code) ?? 500, jsonBody: { error: err.code, message: err.message }, headers: NO_STORE };
+}
+
+/**
+ * The answer to a call, by its state. A rebuild or stop succeeds only once
+ * the index has written every entry; a rebuild joined to a later slot is
+ * 202, which isn't success; anything still waiting for the index is an error
+ * the caller retries with the same request id.
+ */
+function answer(view: ChangeView): HttpResponseInit {
+  switch (view.state) {
+    case 'rebuild_cap':
+      return { status: 429, jsonBody: { error: 'rebuild_cap', ...view }, headers: NO_STORE };
+    case 'not_cleared_yet':
+      return { status: 503, jsonBody: { error: 'not_cleared_yet', ...view }, headers: { ...NO_STORE, 'Retry-After': '60' } };
+    case 'joined':
+    case 'queued':
+    case 'sent':
+      return { status: 202, jsonBody: view, headers: NO_STORE };
+    default:
+      return { status: 200, jsonBody: view, headers: NO_STORE };
+  }
+}
+
+async function readBody(request: HttpRequest): Promise<Buffer | null> {
+  const declared = Number(request.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) return null;
+  const body = Buffer.from(await request.arrayBuffer());
+  return body.length > MAX_BODY_BYTES ? null : body;
+}
+
+function pathOf(request: HttpRequest): string {
+  return new URL(request.url).pathname;
+}
+
+function auditRefusal(err: ChangeRefused, operation: string): void {
+  try {
+    logAccess({ tenantId: process.env.AZURE_TENANT_ID ?? '', userId: 'system', userEmail: '', operation, resource: 'index changes', result: 'denied', reason: err.code, source: 'http' });
+  } catch {
+    // The refusal still goes back to the caller.
+  }
+}
+
+async function post(request: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> {
+  if (!indexChangesEnabled()) return NOT_FOUND;
+  try {
+    const body = await readBody(request);
+    if (body === null) return { status: 413, jsonBody: { error: 'invalid_request', message: 'the body is too large' }, headers: NO_STORE };
+    const { system } = await authenticateSystem({ method: 'POST', path: pathOf(request), headers: request.headers, body });
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body.toString('utf8')) as unknown;
+    } catch {
+      throw new ChangeRefused('invalid_request', 'the body is not JSON');
+    }
+    return answer(await takeChange(system, parseChangeCall(parsed)));
+  } catch (err) {
+    if (err instanceof ChangeRefused) {
+      if (err.code !== 'unavailable') auditRefusal(err, 'index.change');
+      return refused(err);
+    }
+    context.error('index changes error:', err instanceof Error ? err.message : String(err));
+    return { status: 503, jsonBody: { error: 'unavailable', message: 'the call could not be taken; try again' }, headers: NO_STORE };
+  }
+}
+
+async function get(request: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> {
+  if (!indexChangesEnabled()) return NOT_FOUND;
+  try {
+    const { system } = await authenticateSystem({ method: 'GET', path: pathOf(request), headers: request.headers, body: Buffer.alloc(0) });
+    return { status: 200, jsonBody: await viewChange(system, request.params.changeId ?? ''), headers: NO_STORE };
+  } catch (err) {
+    if (err instanceof ChangeRefused) return refused(err);
+    context.error('index changes error:', err instanceof Error ? err.message : String(err));
+    return { status: 503, jsonBody: { error: 'unavailable', message: 'the call could not be read; try again' }, headers: NO_STORE };
+  }
+}
+
+app.http('indexChanges', { methods: ['POST'], authLevel: 'anonymous', route: 'api/index/changes', handler: withSecurity(post) });
+app.http('indexChangesStatus', { methods: ['GET'], authLevel: 'anonymous', route: 'api/index/changes/{changeId}', handler: withSecurity(get) });

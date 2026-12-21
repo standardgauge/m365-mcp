@@ -126,6 +126,15 @@ export interface McpHarness {
   advanceClock(seconds: number): Promise<void>;
 }
 
+/**
+ * What another system the firm runs asked m365-mcp to check now, through its
+ * webhook (7.9, "Clearing when something else changes"), once m365-mcp has
+ * taken the call: named items, or a whole mailbox or site. Never the firm.
+ */
+export type CheckAsk =
+  | { readonly kind: 'items'; readonly items: readonly ItemAt[] }
+  | { readonly kind: 'partition'; readonly partition: PartitionRef };
+
 /** One opt-in screen the console showed. */
 export interface OptInScreen {
   /**
@@ -152,6 +161,19 @@ export interface McpSide {
    * `index`.
    */
   readonly showOptIn: (index: Caller<IndexOp>, viewer: Viewer, target: PartitionRef, kind: OptInRequest['kind']) => Promise<OptInScreen>;
+  /**
+   * m365-mcp took a webhook call asking it to check `ask` now. Its sync copy
+   * marks what was asked with `check_now`: for each mailbox or site with a
+   * live grant, the items by source and id in calls of at most
+   * LIMITS.checkNowItems, or one call with `items: null` for the whole
+   * partition. Nothing for one without a live grant, and nothing but
+   * `check_now`: the check itself happens when `due` hands the items out. A
+   * call refused as try again is kept and sent again, the same request, in the
+   * next sync step before it asks what is due; one refused for good is
+   * dropped. Resolves when every call has been answered. It calls nothing but
+   * `index`.
+   */
+  readonly checkNow: (index: Caller<IndexOp>, ask: CheckAsk) => Promise<void>;
   readonly harness: McpHarness;
 }
 

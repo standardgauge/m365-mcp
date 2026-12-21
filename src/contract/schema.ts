@@ -2,7 +2,7 @@
 // the index makes none back. The copy of m365-mcp that answers people makes
 // find, forget, opt_in, stop, clear, clear_status, status, subject_runs and
 // approve_subject_run. The sync copy makes due, sources, write,
-// check_results, presence, pinned_list_lost and policy_revision. Each call says which copy
+// check_results, presence, pinned_list_lost, policy_revision and check_now. Each call says which copy
 // makes it, in `by`, and the index answers it from no other.
 //
 // Every request and every answer carries `contract`, the version in
@@ -66,6 +66,8 @@ export const LIMITS = {
   checkItems: 200,
   /** Most items in one forget. */
   forgetItems: 50,
+  /** Most items one check_now names. m365-mcp splits a longer ask into as many calls as it needs. */
+  checkNowItems: 200,
   /** A cursor handle stays usable this long after its successor is first used. */
   cursorGraceDays: 8,
   /** How long due holds a partition for the m365-mcp it handed it to. */
@@ -236,6 +238,15 @@ const ANY_CALL: readonly CallRefusalCode[] = ['version_unsupported', 'invalid_re
 
 // Index side.
 
+/**
+ * Whether a partition's first pass has finished: every source on the newest
+ * list m365-mcp sent has been walked from the start once. `running` until
+ * then, including before any list has arrived.
+ */
+export const FIRST_PASS_STATES = ['running', 'finished'] as const;
+export type FirstPass = (typeof FIRST_PASS_STATES)[number];
+const FirstPassState = oneOf(FIRST_PASS_STATES);
+
 const DateRange = obj({}, { from: Time, to: Time });
 
 export const FindRequest = obj(
@@ -275,13 +286,54 @@ const Candidate = obj(
   { tagMatch: bool() },
 );
 
-const PartitionReport = obj({
-  partition: PartitionRef,
-  /** False when the partition was skipped: clearing, stopped, or never indexed. */
-  searched: bool(),
-  /** The partition's last successful sync, for age in every answer. */
-  lastSuccess: nullable(Time),
-});
+const HOUR_MS = 3_600_000;
+
+/** The time rounded down to the hour, as find gives a site's last success. */
+export function toHour(time: string): string {
+  const ms = Date.parse(time);
+  return new Date(ms - (((ms % HOUR_MS) + HOUR_MS) % HOUR_MS)).toISOString();
+}
+
+const PartitionReportFields = obj(
+  {
+    partition: PartitionRef,
+    /** False when the partition was skipped: clearing, stopped, or never indexed. */
+    searched: bool(),
+    /**
+     * The partition's last successful sync, for age in every answer. A
+     * mailbox's as it was recorded; a site's rounded down to the hour, since
+     * how long a site's pass ran says how many files it has (7.10).
+     */
+    lastSuccess: nullable(Time),
+  },
+  {
+    /**
+     * A mailbox's coverage, as status gives it to the owner: a whole percent,
+     * rounded down, null before anything readable has been sent. Never the
+     * counts behind it. On every mailbox, and never on a site, whoever asks:
+     * anything counted over a site's files goes only to an administrator,
+     * through status (7.10). Null on a mailbox that wasn't searched.
+     */
+    coverage: nullable(int({ min: 0, max: 100 })),
+    /** On exactly the partitions coverage goes on. `running` on a mailbox that wasn't searched. */
+    firstPass: FirstPassState,
+  },
+);
+
+/** One partition's report on find: coverage and first-pass state on a mailbox and only there, a site's age to the hour. */
+const PartitionReport: Shape<Infer<typeof PartitionReportFields>> = {
+  check(value, path, problems) {
+    const before = problems.length;
+    PartitionReportFields.check(value, path, problems);
+    if (problems.length > before || !fits(PartitionReportFields, value)) return;
+    const mailbox = value.partition.kind === 'mailbox';
+    if (mailbox !== ('coverage' in value)) problems.push(`${path}.coverage: on a mailbox, and never on a site`);
+    if (mailbox !== ('firstPass' in value)) problems.push(`${path}.firstPass: on a mailbox, and never on a site`);
+    if (!mailbox && value.lastSuccess !== null && Date.parse(value.lastSuccess) % HOUR_MS !== 0) {
+      problems.push(`${path}.lastSuccess: a site's is to the hour`);
+    }
+  },
+};
 
 export const FindResult = obj({
   contract: Version,
@@ -383,15 +435,6 @@ export type StatusRequest = Infer<typeof StatusRequest>;
 /** The signals the status job checks, in the order status reports them. */
 export const HEALTH_SIGNALS = ['sync_requests', 'partitions_fresh', 'clearing_drill', 'restore_drill', 'presence_check'] as const;
 export type HealthSignal = (typeof HEALTH_SIGNALS)[number];
-
-/**
- * Whether a partition's first pass has finished: every source on the newest
- * list m365-mcp sent has been walked from the start once. `running` until
- * then, including before any list has arrived.
- */
-export const FIRST_PASS_STATES = ['running', 'finished'] as const;
-export type FirstPass = (typeof FIRST_PASS_STATES)[number];
-const FirstPassState = oneOf(FIRST_PASS_STATES);
 
 const PartitionStatus = obj(
   {
@@ -556,9 +599,10 @@ const Work = obj({
   /** The handle stored for each folder or drive. One not listed is walked from the start. */
   cursors: arr(obj({ source: Source, cursor: CursorHandle })),
   /**
-   * Items whose confirmation is due, each by source and id, oldest
-   * confirmation first. At most LIMITS.checkItems, answered in check_results
-   * calls of at most LIMITS.batchItems under this lease.
+   * Items whose confirmation is due, each by source and id: those check_now
+   * asked about first, then the rest, each oldest confirmation first. At most
+   * LIMITS.checkItems, answered in check_results calls of at most
+   * LIMITS.batchItems under this lease.
    */
   check: arr(ItemRef, { max: LIMITS.checkItems }),
   /**
@@ -837,6 +881,42 @@ export const PolicyRevisionResult = obj({
 });
 export type PolicyRevisionResult = Infer<typeof PolicyRevisionResult>;
 
+/**
+ * Check these now: another system the firm runs changed labels or
+ * permissions, and asked m365-mcp to look at the items again (7.9, "Clearing
+ * when something else changes"). Named items in one partition, or the whole
+ * partition when `items` is null; never more than one partition, and never
+ * the firm.
+ *
+ * It only marks. Each item named that the index holds under the source named,
+ * or every item the partition holds, becomes due for checking: the next `due`
+ * that hands the partition out lists it, ahead of the items due by age, and it
+ * stays due until m365-mcp confirms it with a check made after the ask, or
+ * removes it. A partition with an item asked about is handed out before one without,
+ * once its hold has ended. Nothing is removed, hidden or turned on or off by
+ * this call: an item goes only when m365-mcp answers `removed` for it in
+ * `check_results`, under the work's lease, as for any check.
+ *
+ * Asking again is harmless: an item already due stays due once. A target
+ * that is off, stopped or being cleared holds nothing to check, and answers
+ * `marked: 0`.
+ */
+export const CheckNowRequest = obj({
+  contract: Version,
+  partition: PartitionRef,
+  /** By source and id, as the index names them. Null asks about every item the partition holds. */
+  items: nullable(arr(ItemRef, { min: 1, max: LIMITS.checkNowItems })),
+});
+export type CheckNowRequest = Infer<typeof CheckNowRequest>;
+
+export const CheckNowResult = obj({
+  contract: Version,
+  ok: lit(true),
+  /** Items now due for checking because of this call: those of the named the index holds, or every item the partition holds. */
+  marked: Count,
+});
+export type CheckNowResult = Infer<typeof CheckNowResult>;
+
 // The call tables.
 
 /**
@@ -878,6 +958,7 @@ export const INDEX_OPERATIONS = {
   presence: op('sync', PresenceRequest, PresenceResult, WORK_REFUSALS),
   pinned_list_lost: op('sync', PinnedListLostRequest, PinnedListLostResult, WORK_REFUSALS),
   policy_revision: op('sync', PolicyRevisionRequest, PolicyRevisionResult),
+  check_now: op('sync', CheckNowRequest, CheckNowResult),
 } as const;
 
 /** The calls one copy of m365-mcp makes. */
