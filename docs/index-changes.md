@@ -226,10 +226,20 @@ copy isn't sending them, or the index keeps answering try again.
 
 ## Unusual volume
 
-Each system's accepted calls are counted by the hour. The call that takes a
-system past `MCP_INDEX_CHANGES_ALERT_PER_HOUR` (60 by default) logs `ALERT
-index changes unusual volume` with the credential's id and name, once that
-hour. Every accepted and refused call is in the audit log.
+Each system's accepted calls are counted by the hour. When a system goes past
+`MCP_INDEX_CHANGES_ALERT_PER_HOUR` (60 by default), `ALERT index changes
+unusual volume` is logged with the credential's id and name, once that hour.
+Every accepted and refused call is in the audit log.
+
+The count holds up under the burst it is there to catch. Each accepted call
+writes its own row, keyed by its change id, into a partition for its system
+and hour, so concurrent calls never contend for one counter and none is lost
+to a race. Each then counts the hour's rows, and a call that sees more than
+the threshold creates the hour's alert row; that create succeeds once, and
+only the call that made it logs. The call whose row landed last always sees
+every row, so a burst over the threshold alerts however it interleaves. A
+row that can't be written after three tries logs `call volume could not be
+counted`.
 
 ## Settings
 
@@ -257,7 +267,7 @@ table as empty, and asks wait and alert.
 |---|---|---|
 | `IndexChangeSystems` | Each credential: name, limits, kind, expiry or Entra object id, the salt its secret is derived from, who issued it, when it was revoked | Answering copy |
 | `IndexChangeNonces` | Each signed request's nonce, for ten minutes | Answering copy |
-| `IndexChangeRequests` | Each call: system, request id, a digest of the body, the clear each target came to; and each system's calls per hour | Answering copy |
+| `IndexChangeRequests` | Each call: system, request id, a digest of the body, the clear each target came to; and a row per accepted call under its system and hour, with that hour's alert | Answering copy |
 | `IndexRebuildCap` | Per partition: its webhook rebuilds in the last 24 hours, the slot waiting, whether it is held | Answering copy |
 | `IndexCheckAsks` | Each `check_now` call to make: partition, item ids, state, count marked | Answering copy keeps; sync copy settles |
 
