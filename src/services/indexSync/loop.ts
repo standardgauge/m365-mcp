@@ -139,7 +139,8 @@ export class SyncLoop {
     }
     // Checked again just before the calls: reading the lists above takes time.
     if (!(await this.mayAsk())) return SWITCHED_OFF_WAIT_MS;
-    await this.sendRevision(revision);
+    // A stop or the switch can land while the revision is with the writer: look again before asking.
+    if ((await this.sendRevision(revision)) && !(await this.mayAsk())) return SWITCHED_OFF_WAIT_MS;
     const due = await this.deps.writer.due(revision, ended);
     if (!due.ok) return { backOffMs: retryAfterMs(due) ?? 0 };
     if (!due.result.work) return IDLE_WAIT_MS;
@@ -161,17 +162,21 @@ export class SyncLoop {
     return 0;
   }
 
-  /** Send the revision when it rose past the last one the index acknowledged. Due carries it whatever comes of this. */
-  private async sendRevision(revision: number): Promise<void> {
+  /**
+   * Send the revision when it rose past the last one the index acknowledged. Due carries it whatever comes of this.
+   * Says whether a call went out, so the caller knows time passed since the switch was read.
+   */
+  private async sendRevision(revision: number): Promise<boolean> {
     const acked = this.state.revisionAcked;
-    if (acked !== null && revision <= acked) return;
+    if (acked !== null && revision <= acked) return false;
     const sent = await this.deps.writer.policyRevision(revision);
     if (!sent.ok) {
       console.warn(`[indexSync] policy_revision ${'refusal' in sent ? `refused: ${sent.refusal.code}` : 'unavailable'}; due carries it`);
-      return;
+      return true;
     }
     // The answer names the highest the index has been sent: never below this one, and never lower what's remembered.
     this.state.revisionAcked = Math.max(acked ?? 0, revision, sent.result.revision);
+    return true;
   }
 
   private async worker(): Promise<void> {

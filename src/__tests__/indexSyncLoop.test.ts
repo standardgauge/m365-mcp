@@ -624,6 +624,44 @@ describe('the policy revision', () => {
     expect(r.index.calls.map((c) => c.call)).toEqual(['policy_revision', 'due', 'policy_revision', 'due', 'due']);
   });
 
+  it('held open while the loop stops, it is not followed by due', async () => {
+    const { r } = revisionRig();
+    add(r, owner(1));
+    let loop!: SyncLoop;
+    let release!: () => void;
+    const held = new Promise<void>((res) => (release = res));
+    let stopping: Promise<void> | undefined;
+    r.index.intercept = (c) => {
+      if (c !== 'policy_revision') return undefined;
+      // Answer only once the loop has been told to stop.
+      stopping = loop.stop();
+      return held.then(() => ({ contract: INDEX_PROTOCOL_VERSION, ok: true, revision: 3 }));
+    };
+    const hooks: LoopHooks = {
+      async sleep(_ms, stopped) {
+        while (!stopped()) await new Promise((res) => setImmediate(res));
+      },
+      random: () => 0.5,
+    };
+    loop = new SyncLoop({ ...r.deps, policyRevision: async () => 3 }, 1, hooks);
+    loop.start();
+    while (!stopping) await new Promise((res) => setImmediate(res));
+    release();
+    await stopping;
+    expect(r.index.calls.map((c) => c.call)).toEqual(['policy_revision']);
+  });
+
+  it('held open while the switch is turned off, it is not followed by due', async () => {
+    const { r, loop } = revisionRig();
+    add(r, owner(1));
+    r.index.intercept = (c) => {
+      if (c === 'policy_revision') r.switchState.value = 'stopped';
+      return undefined;
+    };
+    expect(await loop.once()).toBe(SWITCHED_OFF_WAIT_MS);
+    expect(r.index.calls.map((c) => c.call)).toEqual(['policy_revision']);
+  });
+
   it('is not sent while the switch says stop', async () => {
     const { r, loop } = revisionRig();
     r.switchState.value = 'stopped';
