@@ -80,7 +80,7 @@ param companionDatabaseSubnetPrefix string = '10.40.2.0/24'
 @description('The companion service\'s private endpoint subnet, inside vnetAddressPrefix. Used only when companionSubnets is true.')
 param companionPrivateEndpointSubnetPrefix string = '10.40.3.0/24'
 
-@description('Also deploy the sync-only copy: the same image as a second Container App with MCP_RUN_MODE=sync, no address, only the index grant key, and managed identities of its own, which this app never gets (docs/sync-copy.md). Off by default; with it off nothing here changes.')
+@description('Also deploy the sync-only copy: the same image as a second Container App with MCP_RUN_MODE=sync, no address, only the index grant settings, and managed identities of its own, which this app never gets (docs/sync-copy.md). Off by default; with it off nothing here changes.')
 param syncCopy bool = false
 
 // ── Secrets (passed in at deploy time — never hard-code) ──────────────────────
@@ -105,6 +105,19 @@ param mcpDataEncryptionKey string
 @secure()
 @description('64-hex-char key for index grants and the change feed\'s cursors (MCP_INDEX_GRANT_KEY). Needed only with syncCopy, which writes it to Key Vault for the sync copy alone. Must not be either key above.')
 param mcpIndexGrantKey string = ''
+
+// The separate grant registration a grant's refresh token is redeemed with,
+// and the mail window (docs/index-grants.md, Settings). Needed only with
+// syncCopy, which refuses the deployment without them.
+@description('Client id of the separate grant registration (MCP_INDEX_GRANT_CLIENT_ID). Needed only with syncCopy. Must not be azureClientId.')
+param mcpIndexGrantClientId string = ''
+@secure()
+@description('Client secret of the grant registration (MCP_INDEX_GRANT_CLIENT_SECRET). Needed only with syncCopy, which writes it to Key Vault for the sync copy alone.')
+param mcpIndexGrantClientSecret string = ''
+@description('How many days of mail a grant may read, 1 to 3650 (MCP_INDEX_MAIL_WINDOW_DAYS). Needed only with syncCopy; there is no default.')
+param mcpIndexMailWindowDays int = 0
+@description('Sync operations one grant may run in a UTC day (MCP_INDEX_GRANT_DAILY_OPERATIONS). 0 leaves the code\'s default of 10,000.')
+param mcpIndexGrantDailyOperations int = 0
 
 // ── Derived names ──────────────────────────────────────────────────────────────
 var acrName = replace('${appName}acr', '-', '')
@@ -642,6 +655,14 @@ module syncCopyApp 'sync-copy.bicep' = if (syncCopy) {
     // itself; refuse the deployment instead. sameKey compares the keys as the
     // code decodes them, so `AA…` and `aa…` count as the same key.
     indexGrantKey: (sameKey(mcpIndexGrantKey, mcpSessionHmacKey) || sameKey(mcpIndexGrantKey, mcpDataEncryptionKey)) ? fail('mcpIndexGrantKey must not be either session store key') : mcpIndexGrantKey
+    tenantId: azureTenantId
+    // The code refuses the registration people sign in through as a grant
+    // registration (grantRegistration in src/services/indexGrants/config.ts);
+    // the sync copy doesn't hold azureClientId, so refuse it here.
+    grantClientId: toLower(trim(mcpIndexGrantClientId)) == toLower(trim(azureClientId)) ? fail('mcpIndexGrantClientId must be a separate registration, not azureClientId') : mcpIndexGrantClientId
+    grantClientSecret: mcpIndexGrantClientSecret
+    mailWindowDays: mcpIndexMailWindowDays
+    dailyOperations: mcpIndexGrantDailyOperations
   }
 }
 

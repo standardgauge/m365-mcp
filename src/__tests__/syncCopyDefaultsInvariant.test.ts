@@ -113,6 +113,6 @@ describe('sync copy defaults invariant', () => {
   it('infra/sync-copy.bicep adds the defaults it is given to its env', () => {
     const src = read(join('infra', 'sync-copy.bicep'));
     expect(src).toMatch(/^param defaultDenyEnv array$/m);
-    expect(src).toMatch(/^\s*\], defaultDenyEnv\)$/m);
+    expect(src).toMatch(/^\s*\], dailyOperationsEnv, defaultDenyEnv\)$/m);
   });
 });
