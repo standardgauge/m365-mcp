@@ -1,0 +1,22 @@
+{
+  "read": [
+    "IndexChosenSites",
+    "serviceSettings",
+    "GlobalDenyList",
+    "UserDenyList",
+    "UserMailConfig",
+    "UserServiceOverrides",
+    "IndexSyncControl"
+  ],
+  "readWrite": [
+    "IndexGrants",
+    "IndexGrantStops",
+    "IndexPolicyRevision",
+    "IndexSiteTripwire",
+    "IndexChangeCursors",
+    "IndexGrantLeases",
+    "IndexGrantUsage",
+    "auditLog",
+    "IndexSyncResyncCap"
+  ]
+}

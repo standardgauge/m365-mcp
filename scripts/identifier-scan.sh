@@ -23,6 +23,8 @@
 # layout has to pass.
 #
 # Extend the pattern when a new deployment-specific word turns up in review.
+# Ticket ids start at a word boundary, so the same letters inside a hex id
+# (a role assignment GUID in a snapshot, say) are not taken for one.
 # Fixtures use example.com, fabrikam.com, northwindtraders.com and the like;
 # pick one of those rather than adding an exception here.
 set -euo pipefail
@@ -31,7 +33,7 @@ ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$ROOT"
 
 TICKET_PREFIXES='AC|AP|NEN|FCTO|LIFE|DATAFLOW|SKATTER|WOVED|GOODBAY|OPS'
-PATTERN='prodromou|goodbay|somaequity|amitycoast|\bdataflow\b|\bsoma\b|skatter|woved|apk8s|confluence|stankovski|stsoma|optionsgroup|vendex|xterra|mcclure|clements|aburris|nimble|guardsman|crosstown|medley|('"${TICKET_PREFIXES}"')-[0-9]+'
+PATTERN='prodromou|goodbay|somaequity|amitycoast|\bdataflow\b|\bsoma\b|skatter|woved|apk8s|confluence|stankovski|stsoma|optionsgroup|vendex|xterra|mcclure|clements|aburris|nimble|guardsman|crosstown|medley|\b('"${TICKET_PREFIXES}"')-[0-9]+'
 
 # git grep exits 0 on a match, 1 on none, anything else on an error (not a
 # repository, bad pattern). `set -e` would hide the difference, so take it by

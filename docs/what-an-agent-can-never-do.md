@@ -68,7 +68,12 @@ An agent connected through this server can never:
    read after they opt out, sign out everywhere, leave, or reach the end of the
    lifetime they chose. Only the person, signed in, can renew it, and using it
    never extends it. See [index grants](index-grants.md).
-11. **Reach a shared site through the index that an administrator didn't
+11. **Opt anyone into the search index, clear it, or pause it.** Where the index
+   is on, opting in, picking sites, clearing and the suspend and end-all
+   switches are in the console only, behind its browser session. No tool
+   offers them and an agent key can't reach them. See [search index
+   console](index-console.md).
+12. **Reach a shared site through the index that an administrator didn't
    pick.** Where chosen sites are on, the copy that fills the index reads only
    sites an administrator chose from the allow-list and granted with their own
    sign-in. Before every sync cycle it tries a site, a mailbox and a OneDrive

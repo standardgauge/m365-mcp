@@ -88,6 +88,20 @@ describe('identifier-scan.sh', () => {
     expect(r.out).toContain('notes.md:1:');
   });
 
+  // Built here, so this file doesn't carry a ticket id for the real scan to find.
+  const ticket = `${'A'}${'C'}-123`;
+
+  it('exits 1 on a ticket id', () => {
+    writeFileSync(join(worktree, 'notes.md'), `see ${ticket}\n`);
+    expect(scan(worktree).status).toBe(1);
+  });
+
+  it('does not take the same letters inside a hex id for a ticket id', () => {
+    // A role assignment GUID as it appears in an evaluated snapshot.
+    writeFileSync(join(worktree, 'notes.md'), `"name": "06fb6f1d-5420-52f5-b4${ticket.slice(0, 2).toLowerCase()}-84dc20c61986"\n`);
+    expect(scan(worktree).status).toBe(0);
+  });
+
   it('ignores files .gitignore already excludes', () => {
     for (const dir of ['node_modules', 'dist']) {
       mkdirSync(join(worktree, dir));

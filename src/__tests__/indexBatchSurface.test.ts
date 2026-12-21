@@ -39,7 +39,17 @@ const MODULES = ['indexBatch', 'indexChunks', 'indexMailText'];
 // check with the grant's own bounds; siteUse.ts is the sync copy's chosen-site
 // session, which runs them on one chosen site's own drives. Nothing a request
 // reaches imports either (indexGrantsNoSurface, siteIndexNoSurface).
-const ALLOWED_IMPORTERS = new Set(['services/indexBatch.ts', 'services/indexMailText.ts', 'services/meaningLiveRead.ts', 'services/indexGrants/grantUse.ts', 'services/siteIndex/siteUse.ts']);
+// The sync loop (services/indexSync) reads its setting and its outcome types;
+// indexSyncSurface.test.ts holds that nothing a request reaches imports the loop.
+const ALLOWED_IMPORTERS = new Set([
+  'services/indexBatch.ts',
+  'services/indexMailText.ts',
+  'services/meaningLiveRead.ts',
+  'services/indexGrants/grantUse.ts',
+  'services/siteIndex/siteUse.ts',
+  'services/indexSync/config.ts',
+  'services/indexSync/work.ts',
+]);
 
 function sourceFiles(dir: string): string[] {
   const out: string[] = [];

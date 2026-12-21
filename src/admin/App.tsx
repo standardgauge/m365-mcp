@@ -15,6 +15,7 @@ import AuditLog from './components/AuditLog';
 import ReadinessChecks from './components/ReadinessChecks';
 import SettingsBackup from './components/SettingsBackup';
 import SettingsIntegrity from './components/SettingsIntegrity';
+import { IndexAdmin, IndexMyMailbox } from './components/IndexConsole';
 import { readRuntimeConfig } from './runtimeConfig';
 
 // Instance display name is injected by the Azure Function serving index.html.
@@ -238,6 +239,7 @@ function AppContent() {
                 <IndexedSites allowedSites={allowedSites ?? []} />
               </CollapsibleSection>
             )}
+            {isGlobalAdmin && <IndexAdmin userId={userId} />}
             <CollapsibleSection storageKey="global-deny-list" title="Global Deny List" defaultCollapsed>
               <DenyListManager key={adminRefreshKey} scope="global" userId={userId} readOnly={!isGlobalAdmin} addedByName={accountName} bare />
             </CollapsibleSection>
@@ -255,7 +257,10 @@ function AppContent() {
             </div>
           </div>
         ) : (
-          <UserSettings userId={userId} accountName={accountName} enabledServices={enabledServices} allowedSites={allowedSites} instanceName={instanceName} />
+          <>
+            <UserSettings userId={userId} accountName={accountName} enabledServices={enabledServices} allowedSites={allowedSites} instanceName={instanceName} />
+            <IndexMyMailbox userId={userId} />
+          </>
         )}
       </main>
     </div>

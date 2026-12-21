@@ -250,10 +250,45 @@ Entra side and the server's own hold on tokens.
 6. **Stop traffic**: `az containerapp ingress disable -n m365-mcp -g
    rg-m365-mcp`, or scale to zero. Prefer these to deleting the app or the
    resource group, which destroys the evidence below.
+7. **Stop the index sync loop**, where a deployment runs one: set the
+   firm-wide switch in `IndexSyncControl` to `stopped` ([index sync
+   loop](index-sync.md#the-firm-wide-off-switch)). It stops at its next step.
+   To end every index grant as well, disable the grant registration's
+   enterprise application, as in step 1.
 
 Steps 3 and 4 delete or orphan the session rows, and step 1 shuts admins out of
 the admin UI within the hour. If the incident is not actively in progress, take
 the evidence first. If it is, contain first and take what survives.
+
+## The search index
+
+Only for a deployment with `MCP_INDEX_GRANTS_ENABLED=true`
+([search index console](index-console.md)). Each step stands alone.
+
+1. **Suspend syncing** in the admin console (Search Index, Suspend syncing).
+   The sync copy refuses every read from its next check, and every grant is
+   kept, so nobody has to opt in again. Use it first for a suspected
+   compromise of the sync copy or the index.
+2. **End all** in the same section. Every grant is ended in this server's
+   record, every chosen site is removed, and the index is asked to empty and
+   stop everything. Nothing returns until people opt in again and sites are
+   picked again. If the console shows the clear as "not cleared yet", the
+   index hasn't recorded it: nothing is searched or synced meanwhile, and it
+   is tried again every minute.
+3. **Disable the grant registration's** enterprise application in Entra. Every
+   grant's next refresh fails, whatever this server's storage still holds.
+4. **Remove the sync copy identity's site grants** at the sites, or delete the
+   identity. A token already taken from it can't be revoked and works for up
+   to 24 hours.
+5. **Rotate `MCP_INDEX_GRANT_KEY`.** Every stored grant becomes unreadable.
+
+Turning `MCP_INDEX_GRANTS_ENABLED` off stops the sync copy and ends every
+grant and chosen site on this side when the answering copy next starts
+([search index console](index-console.md#suspend-and-end-all)). The index
+isn't told, so do step 2 first when the index should also empty
+everything. After restoring this server's storage from a backup, look for the
+`ALERT clear not recorded by the index` lines from before the restore and ask
+an administrator to repeat each clear they name.
 
 ## Chosen sites
 

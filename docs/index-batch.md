@@ -1,10 +1,9 @@
 # Index batch read and check
 
-Status: built, off by default, and not yet called by anything. These are two
-internal functions for a sync loop that keeps an outside retrieval index
-current. The sync loop itself, and the grants it would read under, are separate
-changes. Until they land, turning the setting on changes nothing a caller can
-see.
+Status: built, off by default. These are two internal functions for the
+[sync loop](index-sync.md) that keeps an outside retrieval index current,
+which calls them through a person's [index grant](index-grants.md). Turning the
+setting on changes nothing a caller can see.
 
 An outside index stores vectors for pieces of a person's mail or a site's files.
 It never holds the text for long and never returns it: when it answers a
@@ -166,8 +165,9 @@ label id. No content reaches the audit log or the application log.
 
 - It doesn't decide which folders or drives are synced, or skip Junk, Deleted
   Items or Drafts. That is the sync loop's choice of source.
-- It doesn't hold a per-mailbox request budget across batches. Two in flight
-  per batch is a ceiling for one batch, not for a mailbox.
+- It doesn't hold a per-mailbox request budget across batches itself. Two in
+  flight per batch is a ceiling for one batch; through a grant, the grant's
+  lease and shared slots make it two per mailbox ([index grants](index-grants.md#what-every-read-passes)).
 - It doesn't store anything. The server still keeps no tenant content.
 
 The threat analysis is [threat model section 14](threat-model.md#14-index-batch-read-and-check).

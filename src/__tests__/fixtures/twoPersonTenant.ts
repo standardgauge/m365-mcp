@@ -17,7 +17,9 @@
  *     own readers (a confidential folder), and also for anyone it was shared
  *     with directly. Metadata and download are checked separately;
  *   - search: `/search/query` and mail search return only what the caller can
- *     open, as Graph's security trimming does.
+ *     open, as Graph's security trimming does;
+ *   - list items: a list's items come back only to the site's members, and an
+ *     item with its own readers only to them, as item-level permissions do.
  *
  * It also lets a test make a request hang until it is cancelled, run a hook
  * before any request (to remove access partway through a read), and add a
@@ -58,6 +60,15 @@ export interface SiteFile {
   sharedWith: Set<string>;
 }
 
+export interface ListItem {
+  site: string;
+  list: string;
+  id: string;
+  fields: Record<string, unknown>;
+  /** The item's own readers, replacing the site's members. Unset: the site's members. */
+  readers?: Set<string>;
+}
+
 export interface Site {
   id: string;
   members: Set<string>;
@@ -86,6 +97,7 @@ export class TwoPersonTenant {
   readonly messages = new Map<string, Message>();
   readonly sites = new Map<string, Site>();
   readonly files = new Map<string, SiteFile>();
+  readonly listItems: ListItem[] = [];
   /** Every request, in order, with the person whose token made it. */
   readonly requests: GraphRequest[] = [];
   /** Item ids (message or file) whose reads hang until they are cancelled. */
@@ -123,6 +135,16 @@ export class TwoPersonTenant {
     };
     this.files.set(file.id, file);
     return file;
+  }
+
+  addListItem(item: Omit<ListItem, 'readers'> & { readers?: string[] }): ListItem {
+    const entry: ListItem = { ...item, readers: item.readers ? new Set(item.readers) : undefined };
+    this.listItems.push(entry);
+    return entry;
+  }
+
+  canOpenListItem(person: string, item: ListItem): boolean {
+    return item.readers ? item.readers.has(person) : this.canOpenSite(person, item.site);
   }
 
   /** The access token a person's sign-in gives the server. */
@@ -242,6 +264,17 @@ export class TwoPersonTenant {
       if (!this.sites.has(m[1])) throw graphError(404, 'itemNotFound');
       if (!this.canOpenSite(person, m[1])) throw graphError(403, 'accessDenied');
       return { id: m[1] };
+    }
+    m = /^\/sites\/([^/]+)\/lists\/([^/]+)\/items$/.exec(path);
+    if (m) {
+      const site = decodeURIComponent(m[1]);
+      const list = decodeURIComponent(m[2]);
+      if (!this.sites.has(site)) throw graphError(404, 'itemNotFound');
+      if (!this.canOpenSite(person, site)) throw graphError(403, 'accessDenied');
+      const value = this.listItems
+        .filter((i) => i.site === site && i.list === list && this.canOpenListItem(person, i))
+        .map((i) => ({ id: i.id, fields: { ...i.fields } }));
+      return { value };
     }
     m = /^\/sites\/([^/]+)\/drives\/([^/]+)\/items\/([^/?]+)$/.exec(path);
     if (m) {

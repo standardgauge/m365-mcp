@@ -712,6 +712,11 @@ checks the whole item.
 
   Check: `az containerapp exec ... --command "printenv DEFAULT_MAIL_DENY_FOLDERS DEFAULT_SHAREPOINT_DENY_PATHS"`.
 
+  With the [sync copy](sync-copy.md#default-deny-entries) deployed, run the
+  same update with `-n "$APP-sync"`, and check it the same way. The change
+  feed reads through grants there, so a default the sync copy lacks is
+  readable through a grant.
+
 - [ ] **8.7 Mail draft mode.** If the decision was enforced:
       `POST /api/manage/email-output-policy` with
       `{"scope":"tenant","enforceDraft":true}` (admin UI: Email Output

@@ -31,6 +31,10 @@ export function isChangeFeedEnabled(env: NodeJS.ProcessEnv = process.env): boole
  *  - `grant-busy`: another server process is reading this grant, or this one
  *    lost its hold on the grant mid-page (grantLease.ts). Try the same cursor
  *    later.
+ *  - `graph-malformed`: Graph answered a listing with a page or row this
+ *    server can't read whole (no `value` array, a folder with no id or name).
+ *    Nothing from that listing is used, because a list short by one row reads
+ *    to the index as that row gone.
  */
 export type ChangeFeedRefusal =
   | 'disabled'
@@ -40,7 +44,8 @@ export type ChangeFeedRefusal =
   | 'source-refused'
   | 'policy-unavailable'
   | 'resync-required'
-  | 'grant-busy';
+  | 'grant-busy'
+  | 'graph-malformed';
 
 export class ChangeFeedRefused extends Error {
   constructor(readonly reason: ChangeFeedRefusal, detail: string) {

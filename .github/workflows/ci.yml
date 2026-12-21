@@ -33,6 +33,11 @@ jobs:
       - name: TypeScript type check (admin UI)
         run: npx tsc -p tsconfig.admin.json
 
+      # The index contract kit is copied in unedited and isn't part of the
+      # server's build, so it is type-checked against its own tsconfig.
+      - name: TypeScript type check (index contract kit)
+        run: npx tsc -p tsconfig.contract.json
+
       - name: ESLint
         run: npx eslint . --max-warnings 0
 
@@ -223,7 +228,9 @@ jobs:
 
       # The two-person access test for search_by_meaning has to fail against
       # a server with the live read removed, with the wrong person's sign-in,
-      # and with a refused item counted (docs/search-by-meaning-access-test.md).
+      # and with a refused item counted (docs/search-by-meaning-access-test.md),
+      # and the tag wall test against one person's tag list used for everyone
+      # (docs/search-by-meaning-tags.md).
       - name: Access test catches what it should
         run: npm run check:access-mutations
 
@@ -378,8 +385,14 @@ jobs:
         run: |
           set -euo pipefail
           SYNC=m365-mcp-sync
-          # The settings infra/sync-copy.bicep gives the sync app, and no keys.
-          docker run -d --name "$SYNC" -p 8081:8080 -e MCP_RUN_MODE=sync -e MCP_INDEX_GRANTS_ENABLED=true -e AzureWebJobsDisableHomepage=true "$IMAGE"
+          # The settings infra/sync-copy.bicep gives the sync app: the grant key,
+          # the grant registration and mail window, and no session store key.
+          # The registration values are placeholders. Its storage endpoint is
+          # left out; /health doesn't reach storage.
+          docker run -d --name "$SYNC" -p 8081:8080 -e MCP_RUN_MODE=sync -e MCP_INDEX_GRANTS_ENABLED=true -e AzureWebJobsDisableHomepage=true \
+            -e MCP_INDEX_GRANT_KEY="$(openssl rand -hex 32)" \
+            -e AZURE_TENANT_ID=00000000-0000-0000-0000-000000007e17 -e MCP_INDEX_GRANT_CLIENT_ID=00000000-0000-0000-0000-00000000960e \
+            -e MCP_INDEX_GRANT_CLIENT_SECRET=placeholder-not-a-secret -e MCP_INDEX_MAIL_WINDOW_DAYS=365 "$IMAGE"
           trap 'docker logs "$SYNC" 2>&1 | tail -n 50; docker rm -f "$SYNC" >/dev/null' EXIT
           for i in $(seq 1 60); do
             if body=$(curl -fsS --max-time 5 http://localhost:8081/health 2>/dev/null); then break; fi

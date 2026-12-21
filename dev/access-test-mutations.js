@@ -3,13 +3,19 @@
  * Access test mutations: prove the two-person access test for search_by_meaning
  * (src/__tests__/searchByMeaningAccess.test.ts) catches what it exists to catch.
  *
- * It runs that test file against the tree as it is, which must pass, and then
- * against three broken copies of the server, each of which must fail it:
+ * It runs that test file, and the tag wall test
+ * (src/__tests__/searchByMeaningTags.test.ts), against the tree as it is,
+ * which must pass, and then against broken copies of the server, each of
+ * which must fail the test it names:
  *
  *   live-read-removed     every hit is returned as found, with no live read
  *   wrong-sign-in         the Graph client of the first person to ask is kept
  *                         and used for everyone after them
  *   refused-item-counted  `count` includes the hits the live read refused
+ *   tag-list-shared       the first person's read of the tag list is kept and
+ *                         used for everyone after them (tag wall test)
+ *   tag-list-ungated      the tag list is read whatever the agent key's
+ *                         services and sites allow (tag wall test)
  *
  * Each copy is made in a temporary directory (src/, scripts/ and the config,
  * with node_modules linked), so the working tree is never changed. A broken
@@ -31,8 +37,9 @@ const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
 const TEST = 'src/__tests__/searchByMeaningAccess.test.ts';
+const TAG_TEST = 'src/__tests__/searchByMeaningTags.test.ts';
 
-/** Each mutant: a name, what it breaks, and exact text replacements, each anchor appearing once. */
+/** Each mutant: a name, what it breaks, the test that must catch it (the access test unless named), and exact text replacements, each anchor appearing once. */
 const MUTANTS = [
   {
     name: 'live-read-removed',
@@ -89,6 +96,35 @@ const MUTANTS = [
       },
     ],
   },
+  {
+    name: 'tag-list-shared',
+    what: "one person's tag list is used for everyone: the first read is kept and reused",
+    test: TAG_TEST,
+    edits: [
+      {
+        file: 'src/services/meaningSearch.ts',
+        find: 'const siteOpens = new Map',
+        replace: 'let sharedTagList: ReturnType<typeof readTagList> | undefined;\nconst siteOpens = new Map',
+      },
+      {
+        file: 'src/services/meaningSearch.ts',
+        find: "? readTagList(ctx.graph, ctx.tags.location, 'caller', AbortSignal.timeout(CALLER_READ_TIMEOUT_MS))",
+        replace: "? (sharedTagList ??= readTagList(ctx.graph, ctx.tags.location, 'caller', AbortSignal.timeout(CALLER_READ_TIMEOUT_MS)))",
+      },
+    ],
+  },
+  {
+    name: 'tag-list-ungated',
+    what: "the tag list is read whatever the agent key's services and sites allow",
+    test: TAG_TEST,
+    edits: [
+      {
+        file: 'src/services/meaningSearch.ts',
+        find: '  if (!ctx.sitesAllowed) return false;\n  if (!location) return true;\n  return allowedSites.length === 0 || allowedSites.some((s) => s.id === location.siteId);\n',
+        replace: '  return ctx.sitesAllowed || location === null || allowedSites.length >= 0;\n',
+      },
+    ],
+  },
 ];
 
 function count(haystack, needle) {
@@ -118,10 +154,10 @@ function applyEdits(dir, edits) {
   }
 }
 
-/** Run the access test in `dir`. Returns what Jest reported. */
-function runTest(dir) {
+/** Run one test file in `dir`. Returns what Jest reported. */
+function runTest(dir, test) {
   const out = path.join(dir, 'jest-result.json');
-  const res = spawnSync(process.execPath, [path.join(ROOT, 'node_modules', 'jest', 'bin', 'jest.js'), '--ci', '--json', `--outputFile=${out}`, TEST], {
+  const res = spawnSync(process.execPath, [path.join(ROOT, 'node_modules', 'jest', 'bin', 'jest.js'), '--ci', '--json', `--outputFile=${out}`, test], {
     cwd: dir,
     encoding: 'utf8',
     timeout: 300_000,
@@ -145,12 +181,14 @@ function main() {
 
   const baseDir = copyTree();
   try {
-    const base = runTest(baseDir);
-    const clean = base.exit === 0 && base.ranTests && base.failed.length === 0;
-    results.push(`${clean ? 'PASS' : 'FAIL'}  unchanged tree: ${clean ? `${base.passed} tests pass` : 'the access test does not pass as it is'}`);
-    if (!clean) {
-      ok = false;
-      process.stderr.write(base.stderr.slice(-4000));
+    for (const test of [TEST, TAG_TEST]) {
+      const base = runTest(baseDir, test);
+      const clean = base.exit === 0 && base.ranTests && base.failed.length === 0;
+      results.push(`${clean ? 'PASS' : 'FAIL'}  unchanged tree, ${path.basename(test)}: ${clean ? `${base.passed} tests pass` : 'does not pass as it is'}`);
+      if (!clean) {
+        ok = false;
+        process.stderr.write(base.stderr.slice(-4000));
+      }
     }
   } finally {
     fs.rmSync(baseDir, { recursive: true, force: true });
@@ -160,7 +198,7 @@ function main() {
     const dir = copyTree();
     try {
       applyEdits(dir, m.edits);
-      const r = runTest(dir);
+      const r = runTest(dir, m.test ?? TEST);
       const caught = r.ranTests && r.failed.length > 0;
       if (!caught) ok = false;
       const detail = caught

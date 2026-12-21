@@ -257,6 +257,13 @@ const DEFAULT_DENY_ENV_VARS: Partial<Record<DenyListType, string>> = {
 };
 
 /**
+ * Every setting the deployment's defaults come from. Both apps a deployment
+ * runs must carry the same values (infra/main.bicep, infra/sync-copy.bicep);
+ * syncCopyDefaultsInvariant.test.ts reads this list.
+ */
+export const DEFAULT_DENY_ENV_VAR_NAMES: readonly string[] = Object.values(DEFAULT_DENY_ENV_VARS);
+
+/**
  * Returns the deployment-configured default denied paths for `type`, parsed
  * from the matching env var. Empty when the var is unset or blank. Read fresh
  * on each call so config changes (and tests) take effect without a restart.

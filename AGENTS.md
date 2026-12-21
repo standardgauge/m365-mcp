@@ -9,6 +9,7 @@ the server is and how to deploy it; this file covers how changes are made.
 npm ci
 npx tsc --noEmit          # type check
 npx tsc -p tsconfig.admin.json  # type check the admin UI and its tests
+npx tsc -p tsconfig.contract.json  # type check the index contract kit in src/contract
 npx eslint . --max-warnings 0   # lint, admin UI included; warnings fail, see below
 npm test                  # Jest, the whole server suite
 npm run test:admin        # Vitest + React Testing Library, the admin UI suite

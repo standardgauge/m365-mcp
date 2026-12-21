@@ -23,6 +23,8 @@ passage in each result comes from that read, never from the backend.
 | `SEARCH_BY_MEANING_INDEX_AUDIENCE` | The index's Entra audience. The server asks its managed identity for a token for `{audience}/.default`. |
 | `SEARCH_BY_MEANING_INDEX_IDENTITY_CLIENT_ID` | Optional. A user-assigned managed identity to call the index with. Unset uses the system-assigned identity. |
 
+Tags have settings of their own, off by default: see [tags](search-by-meaning-tags.md).
+
 The tool spans two services. It is listed when either mail or SharePoint is on
 for the tenant, for the person and for the agent key, and hidden when neither
 is. Mail switched off for a person (the per-user mail switch) takes their
@@ -162,17 +164,21 @@ ids and the code, and never the question.
 
 Each call is a JSON `POST` to `{SEARCH_BY_MEANING_INDEX_URL}/{call}` with a
 bearer token from the managed identity. Every body carries `contract`, the
-protocol version, now `2.0.0`; an answer with another major version is read as
+protocol version, now `6.1.1`; an answer with another major version is read as
 unavailable. An answer is read to at most 1 MiB, counted on the bytes as they
 arrive and before any of it is parsed; a longer one is cut off there and read
 as unavailable. The server makes two calls:
 
-- `find`: `{ contract, person, question, partitions, dates? }`. A partition is
-  `{ kind: "mailbox", owner }` or `{ kind: "site", site }`. The answer is
+- `find`: `{ contract, person, question, partitions, dates?, boostTags?,
+  filterTags? }`. A partition is `{ kind: "mailbox", owner }` or
+  `{ kind: "site", site }`. `boostTags` and `filterTags` are tag numbers, sent
+  only with tags on and only for entries the caller can open
+  ([tags](search-by-meaning-tags.md)). The answer is
   `{ contract, ok: true, candidates, partitions }`, where each candidate names
   its partition, its source (`{ kind: "mail_folder", folderId }` or
-  `{ kind: "drive", driveId }`), its item id, chunk number and rank, and each
-  partition report says whether it was searched and when it last synced.
+  `{ kind: "drive", driveId }`), its item id, chunk number and rank, and, when
+  the find filtered by tags, `tagMatch`; each partition report says whether it
+  was searched and when it last synced.
 - `forget`: `{ contract, partition, items }`, each item its source, id and
   reason, `not_in_own_mailbox` or `policy_blocked`.
 
@@ -183,7 +189,7 @@ dropped before anything is read. The index never calls this server.
 ## What it doesn't do
 
 - It doesn't search anyone else's mailbox, a shared mailbox, OneDrive or Teams.
-- It doesn't use tags yet. A question can't name one and none are recognised.
+- It uses tags only when they are turned on ([tags](search-by-meaning-tags.md)).
 - It never returns text the backend supplied, and the backend never sees an
   answer.
 - It logs no question. A test fails the build if one reaches a console line or

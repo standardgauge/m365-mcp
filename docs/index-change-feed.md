@@ -40,7 +40,9 @@ A *source* is a mail folder in the grant owner's own mailbox, or a SharePoint
 drive in a site. There is no mailbox parameter. Every mail request is to
 `/me`, so the feed can't be pointed at another person's mail.
 
-Pass no cursor to walk a source from the beginning. Writes are the caller's
+Pass no cursor to walk a source from the beginning. An optional `pageSize`,
+1 to 200, asks Graph for fewer items a page than the default 50; the sync loop
+asks for 20, one index write's worth. Writes are the caller's
 to make idempotent: Graph can repeat a change, and a mail move arrives as a
 removal from one folder and an addition to another, in either order.
 
@@ -157,7 +159,11 @@ what is readable:
 
 The deployment's default deny folders, paths and blocked labels come from the
 environment, so the counter also holds a digest of them and goes up when a
-restart brings different defaults. An edit made directly in storage, around
+restart brings different defaults. The feed runs in the sync copy, so these
+are the sync copy's settings; the templates give it the answering app's own
+([sync copy: default deny entries](sync-copy.md#default-deny-entries)), so a
+grant is held to the same defaults and both copies compute the same digest.
+An edit made directly in storage, around
 the server, does not raise it. The index's own deadline for rechecking what it
 holds covers that case.
 

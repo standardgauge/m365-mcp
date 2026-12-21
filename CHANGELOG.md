@@ -16,6 +16,11 @@ forward on its image alone.
 
 ### Upgrade notes
 
+- This release speaks index contract `6.1.1`. Move the index to contract 6
+  with it or before it: an index still at major 5 refuses every call from
+  this server, and this server reads its answers as unavailable, so
+  `search_by_meaning` answers by keyword, the console can't reach the index,
+  and the sync loop backs off until both speak major 6.
 - Settings backup needs its own storage account, which a deployment does not
   create, since deploys update the image and never apply Bicep. Until it
   exists the server runs as before with backup off, and the admin console says
@@ -25,9 +30,99 @@ forward on its image alone.
   retention policy ([runbook: settings
   backup](docs/operations-runbook.md#settings-backup)). New installs from
   `infra/main.bicep` or `infra/container-app.bicep` get it by default.
+- A deployment running the sync copy gives it the same default deny settings
+  as its answering app (`DEFAULT_MAIL_DENY_FOLDERS`,
+  `DEFAULT_SHAREPOINT_DENY_PATHS`, `DEFAULT_BLOCKED_SENSITIVITY_LABELS`). The
+  templates now do this; a deployment that changed them by hand on the
+  answering app sets the same values on `<containerAppName>-sync`
+  ([docs/sync-copy.md](docs/sync-copy.md#default-deny-entries)).
+- A deployment that already runs the sync copy (`syncCopy=true`) reapplies
+  its template with the three new parameters, `mcpIndexGrantClientId`,
+  `mcpIndexGrantClientSecret` and `mcpIndexMailWindowDays`, before the sync
+  copy's next image roll. The sync copy now refuses to start without the
+  settings they write, and deploys update the image and never apply Bicep, so
+  a deployment with `SYNC_COPY_APP_NAME` set that rolls first gets a sync copy
+  revision that never becomes healthy. The template refuses to apply with
+  `syncCopy` on and any of the three missing
+  ([docs/sync-copy.md](docs/sync-copy.md#deploying-it)). A deployment without
+  the sync copy has nothing to do.
 
 ### Added
 
+- The index sync loop ([docs/index-sync.md](docs/index-sync.md)), off unless
+  `MCP_INDEX_SYNC_LOOP_ENABLED=true`, and only ever in the sync-only copy. It
+  asks an outside index's writer what is due, opens the person's index grant
+  only when it carries the opt-in number the index named, sends the whole list
+  of folders it walks after policy (a folder page Graph answers malformed
+  refuses the whole list, rather than leave a folder off it, and so does a next link that is present but null, that leads anywhere but the listing being paged, or that carries no paging position that starts exactly after the folders already read), answers the index's check pass, and sends
+  each changed folder as clean chunks with its cursor and the tag list
+  version. It calls the writer with the sync copy's own managed identity at a
+  private address only: the image refuses to start when the writer's address
+  is public, and every connection refuses a public DNS answer. A folder is
+  walked from the start at most once an hour and three times in 24 hours,
+  then held until an operator releases it. When the index says it is busy or
+  can't answer, on any call, the loop backs off before its next call, never
+  sooner than a wait the index names and never longer than 15 minutes.
+  Stopping the loop ends a work at its next step, a wait inside it included. A pinned pass over a mailbox too
+  large for one hold carries on in the next work from the cursors the index
+  stored during the pass, so each folder is walked from the start once a
+  pass. At most two Graph requests per
+  mailbox are in flight across replicas, now including the lookups that open
+  a grant, the folder list, batch read and batch check, and opening a grant
+  counts as one operation against the day's cap. A folder list whose next
+  link is unusable or repeats is refused whole, and each of its pages is
+  requested only after the loop checks its hold and stop. A grant checks its
+  stop record and its row again before every Graph request it sends, not only
+  before each operation, so a stop made on this server part way through a
+  paged folder list or a batch read ends it before its next request. A
+  session opened before the person renewed is refused without ending the
+  renewed grant. A firm-wide switch in the new `IndexSyncControl` table
+  stops it at its next step. The sync copy can only read that table, so it
+  can't clear its own stop; the full-resync counts it writes are in a
+  separate `IndexSyncResyncCap` table. The templates create both with
+  `syncCopy` on. Every step of the folder list stops by the end of the
+  index's hold, and a wait the index names is only taken if it ends before
+  the hold does. Mailbox writes carry no tag entries. Shared sites aren't read. With the
+  setting off nothing changes.
+- Tags for `search_by_meaning` ([docs/search-by-meaning-tags.md](docs/search-by-meaning-tags.md)),
+  off unless `SEARCH_BY_MEANING_TAGS_ENABLED=true`. A firm keeps a SharePoint
+  list of deal, client and subject names, each with a number
+  (`SEARCH_BY_MEANING_TAG_LIST_SITE_ID`, `SEARCH_BY_MEANING_TAG_LIST_ID`). The
+  list is read as the person asking, so only entries they can open are used.
+  A name in a question moves tagged items up, and the new `tags` argument
+  filters by name, with results marked `tagMatch`. A name the person can't
+  open is reported exactly like one on no entry. Only numbers reach the index.
+  The sync copy can read the whole list with its own identity and describe a
+  version by keyed digests (`SEARCH_BY_MEANING_TAG_DIGEST_KEY`); sending it is
+  not built yet. An agent key gets tags only when SharePoint and the list's
+  site are open to it. With the setting off the tool list and behaviour are
+  unchanged.
+- `search_by_meaning` speaks index protocol `5.0.0`, the index's current
+  major. `find` and `forget` keep the same fields; an index answering with
+  another major is read as unavailable and the answer comes from keyword
+  search.
+- The search index console ([docs/index-console.md](docs/index-console.md)),
+  off unless `MCP_INDEX_GRANTS_ENABLED=true`. A person opts their own mailbox
+  in from the console, picks how long from 14, 30, 90, 180 or 365 days or
+  always (starting on 90), opts out, and clears it. An administrator picks
+  shared sites from the allow-list for a length from the same menu, after
+  being told that everything in the site will be indexed, and can clear any
+  person, any site or the whole firm. Each clear asks whether to rebuild or
+  stop, and shows the count before, the count after and when the last backup
+  holding the data expires. A clear counts only once the index has recorded
+  it: until then the console says "not cleared yet", the target is neither
+  searched nor synced, the request is sent again every minute, and the
+  operator is alerted after five tries. An opt-in carries the newest record
+  number the index had applied when its screen was shown, is held while a
+  clear covering it waits, and is never sent again after a refusal for good.
+  The console shows age, coverage and errors for each mailbox and site, and a
+  calendar reminder goes on the person's calendar 14 days before the end for
+  90 days or more, 7 for 30 and 3 for 14. An administrator can suspend the
+  sync copy, keeping every grant, or end every grant and site at once.
+  Turning the setting off ends every grant and chosen site on this side, and
+  turning it back on brings none back. With the setting off, the routes
+  answer 404 and the tool list is unchanged; a deployment that never turned
+  it on has nothing written.
 - Chosen sites for an outside retrieval index
   ([docs/index-sites.md](docs/index-sites.md)), off unless
   `MCP_SITE_INDEX_ENABLED=true`. An administrator picks shared sites from the
@@ -115,7 +210,7 @@ forward on its image alone.
   MCP endpoint, tools, REST routes, console or sign-in, and no application
   keys needed. An unknown `MCP_RUN_MODE` stops the container at startup. The
   templates' new `syncCopy` parameter deploys it as a second Container App
-  with no ingress, no secrets and a managed identity of its own, and the
+  with no ingress and a managed identity of its own, and the
   optional `SYNC_COPY_APP_NAME` deploy variable rolls it forward with each
   deploy. A new CI check, `scripts/sync-identity-check.js`, fails if the
   answering app is given that identity or any Graph application permission,
@@ -129,6 +224,31 @@ forward on its image alone.
   With the option off, routes, tools and template output are unchanged. The
   Functions worker's entry point is now `dist/startup/main.js`, which loads
   the same function files the old glob did.
+  The sync copy also gets a second identity, `<appName>-sync-storage`, for
+  Table Storage and the grant key, so the Graph identity holds no Azure role.
+  Its roles are on single tables listed in `infra/sync-tables.json`, read
+  where the copy only reads and read-write where it writes, never on the
+  account and never on the session, MSAL cache or install nonce tables. The
+  template creates those tables, and in sync mode the server opens no other
+  table, sends no `createTable` and refuses the account-wide table client.
+  `MCP_INDEX_GRANT_KEY` reaches the sync copy as its one secret, a Key Vault
+  reference to a secret only the storage identity may read, from the
+  templates' new `mcpIndexGrantKey` parameter, which `syncCopy` requires. The
+  deployment refuses a value that isn't 64 hex characters, or that decodes to
+  either session store key, comparing keys as the code reads them (trimmed,
+  either case; `infra/key-checks.bicep`). The sync copy refuses to start
+  without a usable grant key, so it never becomes ready unable to open a
+  grant. The template check and its snapshots hold all of it.
+  The templates also give the sync copy the rest of what opening a grant
+  needs: `AZURE_TENANT_ID`, the grant registration's `MCP_INDEX_GRANT_CLIENT_ID`
+  and `MCP_INDEX_GRANT_CLIENT_SECRET`, and `MCP_INDEX_MAIL_WINDOW_DAYS`, from
+  the new `mcpIndexGrantClientId`, `mcpIndexGrantClientSecret` and
+  `mcpIndexMailWindowDays` parameters, which `syncCopy` requires, plus an
+  optional `mcpIndexGrantDailyOperations`. The client secret is a second Key
+  Vault secret only the storage identity may read. The deployment refuses a
+  missing client id or secret, a window outside 1 to 3650 days, and a grant
+  client id equal to `azureClientId`, and the sync copy refuses to start
+  without any of them.
 - Automatic settings backup with point-in-time restore
   ([docs/settings-backup.md](docs/settings-backup.md)). After every settings
   change, at startup and hourly, the server writes a full JSON snapshot of the
@@ -308,6 +428,16 @@ forward on its image alone.
 
 ### Changed
 
+- Index contract `6.1.1` (`INDEX_PROTOCOL_VERSION`), for `find`, `forget`,
+  the console's calls and the sync loop. The index's contract kit is copied
+  unedited into `src/contract/` and a test holds the copy and the version to
+  its manifest. The sync loop takes a list to check of up to 200 items and
+  answers it in `check_results` calls of at most 20, in order, under the
+  work's lease, sending nothing more of it after a refusal. A source list
+  part the index couldn't commit is sent again once, not twice, as the
+  contract says. The kit's m365-mcp conformance cases run against the sync
+  loop, and the ones this build doesn't pass yet are listed with the reason
+  ([docs/index-sync.md](docs/index-sync.md#the-contract)).
 - The change feed's cursors are encrypted under `MCP_INDEX_GRANT_KEY` instead
   of the session store's data key, so the sync copy that runs the feed needs
   no session store key. The feed has no caller yet, so no stored cursor is
@@ -324,6 +454,15 @@ forward on its image alone.
 
 ### Security
 
+- The sync copy deployed by `infra/main.bicep` carried none of the answering
+  app's default deny entries, so the change feed, which reads through index
+  grants in the sync copy, applied no defaults: a mail folder the answering app
+  denies by default (`Finance`, `HR`, `Legal`, `IR`, `Management`) was readable
+  through a grant. Each template now passes both apps one `defaultDenyEnv`
+  value, and `syncCopyDefaultsInvariant.test.ts` holds the two equal in the
+  evaluated templates. The policy revision's defaults digest is now the same in
+  both copies, so an answering-copy restart no longer draws a second raise from
+  the sync copy.
 - Search hits and the index's checks no longer take an empty answer from
   Microsoft's label lookup on its own. `extractSensitivityLabels` can answer
   with no label for hours after a file is labelled, so with a label blocked a

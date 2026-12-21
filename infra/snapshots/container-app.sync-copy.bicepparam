@@ -12,3 +12,7 @@ param storageAccountName = 'stexample'
 param oauthRedirectUri = 'https://mcp.example.com/api/auth/callback'
 param frontendUrl = 'https://mcp.example.com/'
 param syncCopy = true
+param mcpIndexGrantKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' // placeholder, not a secret
+param mcpIndexGrantClientId = '00000000-0000-0000-0000-00000000960e'
+param mcpIndexGrantClientSecret = 'placeholder-not-a-secret'
+param mcpIndexMailWindowDays = 365

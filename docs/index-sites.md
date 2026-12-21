@@ -308,7 +308,7 @@ Graph.
 | The code | `src/services/siteIndex/` |
 | The admin script | `scripts/site-identity.js`, [its page](site-identity-script.md) |
 | Tests | `src/__tests__/siteIndex.test.ts`, `siteIndexNoSurface.test.ts`, `siteIdentityScript.test.ts` |
-| Threat model | [section 19](threat-model.md#19-chosen-sites) |
+| Threat model | [section 21](threat-model.md#21-chosen-sites) |
 
 Nothing here has run against a live tenant yet. The calls to Graph and Azure
 Resource Manager are the documented ones, and the tests run them against

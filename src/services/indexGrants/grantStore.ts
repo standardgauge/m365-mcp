@@ -9,11 +9,12 @@ import {
   GrantRefused,
   grantTenant,
   isGrantLifetime,
+  indexGrantsEnabled,
   requireGrantsEnabled,
   type GrantLifetime,
 } from './config.js';
 import { consentRefreshToken, type RedeemedConsent } from './grantRegistration.js';
-import { coveringStop, pendingStops, readStops, writeStop, type StopKind } from './stopRecord.js';
+import { coveringStop, pendingStops, readStops, writeEndedWhileOff, writeStop, type StopKind } from './stopRecord.js';
 
 /**
  * The grant store: one row per opted-in person, in a table of its own, with
@@ -82,7 +83,8 @@ export type EndReason =
   | 'scope-refused'
   | 'replaced'
   | 'stopped'
-  | 'index-stopped';
+  | 'index-stopped'
+  | 'feature-off';
 
 const STOP_REASONS: ReadonlySet<EndReason> = new Set(['opted-out', 'admin', 'webhook', 'no-recent-sync']);
 
@@ -293,23 +295,34 @@ export async function renewGrant(input: {
  * to read for the person (grantUse.ts); the answering copy never touches them.
  *
  * `coversThrough` lets a stop cover opt-ins newer than the grant this server
- * holds, as one the index reports does.
+ * holds, as one the index reports does. `stopId` names the stop row, for a
+ * caller that must find it again on a later try (a clear and stop); a row
+ * already written under that id stands as written.
+ *
+ * `only` ends the grant only while the row is still that grant at that opt-in
+ * number, for a caller that judged a view it read earlier. A renewal keeps the
+ * grant id and advances the number, so without it an ending judged on the old
+ * view would delete the person's fresh grant. When the row has moved on (or is
+ * gone), nothing is written: the grant that was judged no longer exists.
  */
 export async function endGrant(
   tenantIdIn: string | undefined,
   ownerId: string,
   reason: EndReason,
-  opts: { coversThrough?: number; source?: 'server' | 'index'; now?: number } = {},
+  opts: { coversThrough?: number; source?: 'server' | 'index'; now?: number; stopId?: string; only?: { grantId: string; optInNumber: number } } = {},
 ): Promise<{ ended: boolean; stopId: string }> {
   requireGrantsEnabled();
   const tenantId = grantTenant(tenantIdIn);
   const now = opts.now ?? Date.now();
   const row = await readRow(tenantId, ownerId);
+  if (opts.only && (!row || row.grantId !== opts.only.grantId || Number(row.optInNumber) !== opts.only.optInNumber)) {
+    return { ended: false, stopId: '' };
+  }
   const kind: StopKind = STOP_REASONS.has(reason) ? 'stop' : 'ended';
   const coversThrough = Math.max(row ? Number(row.optInNumber) || 0 : 0, opts.coversThrough ?? 0);
   // Nothing to end and nothing the index needs to hear: no row to write.
   if (!row && kind === 'ended' && opts.coversThrough === undefined) return { ended: false, stopId: '' };
-  const stopId = await writeStop(tenantId, ownerId, { kind, reason, source: opts.source ?? 'server', coversThrough, grantId: row?.grantId }, now);
+  const stopId = await writeStop(tenantId, ownerId, { kind, reason, source: opts.source ?? 'server', coversThrough, grantId: row?.grantId, stopId: opts.stopId }, now);
   if (!row || Number(row.optInNumber) > coversThrough) return { ended: false, stopId };
   try {
     await (await table()).deleteEntity(tenantId, ownerId, { etag: row.etag });
@@ -406,4 +419,101 @@ export async function noteGrantSyncSucceeded(tenantId: string | undefined, owner
   } catch (err) {
     if (statusOf(err) !== 412 && statusOf(err) !== 404) throw err;
   }
+}
+
+/**
+ * Sync copy only: the people whose grant has ended, as this server holds them
+ * now. A person is on the list when the stop record has a row for them and no
+ * grant is held whose opt-in number every row leaves uncovered. The index is
+ * sent the whole list on every ask (`due`), so that a partition whose grant
+ * ended isn't counted as stale while its items expire by age.
+ *
+ * Reads both tables whole. Throws GrantRefused(`record-unavailable`) when
+ * either can't be read; the caller then doesn't ask the index for work.
+ */
+export async function endedGrantOwners(tenantIdIn?: string): Promise<string[]> {
+  requireGrantsEnabled();
+  assertSyncCopy();
+  const tenantId = grantTenant(tenantIdIn);
+  const prefix = `mail:${tenantId}:`;
+  const covered = new Map<string, number>();
+  const live = new Map<string, number>();
+  try {
+    await table();
+    for await (const e of getTableClient('IndexGrantStops').listEntities<{ coversThrough?: unknown }>()) {
+      const pk = String(e.partitionKey ?? '');
+      if (!pk.startsWith(prefix) || !String(e.rowKey ?? '').startsWith('stop_')) continue;
+      const owner = pk.slice(prefix.length);
+      const raw = typeof e.coversThrough === 'string' && /^\d{1,16}$/.test(e.coversThrough) ? Number(e.coversThrough) : Number.MAX_SAFE_INTEGER;
+      covered.set(owner, Math.max(covered.get(owner) ?? 0, raw));
+    }
+    const filter = `PartitionKey eq '${tenantId.replace(/'/g, "''")}'`;
+    for await (const e of getTableClient(TABLE).listEntities<{ optInNumber?: unknown }>({ queryOptions: { filter } })) {
+      live.set(String(e.rowKey), Number(e.optInNumber) || 0);
+    }
+  } catch (err) {
+    if (err instanceof GrantRefused) throw err;
+    throw new GrantRefused('record-unavailable', `the grants could not be listed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const ended: string[] = [];
+  for (const [owner, through] of covered) {
+    const optIn = live.get(owner);
+    if (optIn === undefined || optIn <= through) ended.push(owner);
+  }
+  return ended.sort();
+}
+
+/**
+ * Every person holding a grant in the tenant, by object id. Reads no token.
+ * Used by a whole-firm stop, which ends every grant.
+ */
+export async function listGrantOwners(tenantId: string | undefined): Promise<string[]> {
+  requireGrantsEnabled();
+  const t = grantTenant(tenantId);
+  const owners: string[] = [];
+  try {
+    for await (const e of (await table()).listEntities<{ rowKey: string }>({ queryOptions: { filter: `PartitionKey eq '${t.replace(/'/g, "''")}'`, select: ['RowKey'] } })) {
+      owners.push((e as { rowKey: string }).rowKey);
+    }
+  } catch (err) {
+    throw new GrantRefused('record-unavailable', `the grants could not be listed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return owners;
+}
+
+/**
+ * Turning the feature off ends every grant (threat review C8, and C10: no
+ * grants while it is off). The answering copy calls this when it runs with the
+ * feature off (indexConsole/retryLoop.ts). Each grant gets an `ended` row in
+ * the stop record, `feature-off`, and its row is deleted, so turning the
+ * feature back on brings none back: each person opts in again with a new
+ * consent. The index isn't told; with no grant here nothing is read for it,
+ * and the sync copy refuses to start while the feature is off.
+ *
+ * A deployment that never turned the feature on has no table: nothing is
+ * created or written. Refuses to run while the feature is on. Throws when a
+ * grant can't be ended; the caller tries again. Returns how many were ended.
+ */
+export async function endEveryGrantWhileOff(now: number = Date.now()): Promise<number> {
+  if (indexGrantsEnabled()) throw new Error('only while index grants are off');
+  const client = getTableClient(TABLE);
+  const rows: GrantEntity[] = [];
+  try {
+    for await (const e of client.listEntities<GrantEntity>()) rows.push(e as GrantEntity);
+  } catch (err) {
+    if (statusOf(err) === 404) return 0;
+    throw err;
+  }
+  for (const row of rows) {
+    const optIn = Number(row.optInNumber);
+    await writeEndedWhileOff(row.partitionKey, row.rowKey, { reason: 'feature-off', coversThrough: Number.isSafeInteger(optIn) && optIn >= 0 ? optIn : Number.MAX_SAFE_INTEGER, grantId: row.grantId }, now);
+    try {
+      await client.deleteEntity(row.partitionKey, row.rowKey, { etag: row.etag });
+    } catch (err) {
+      // 412: the row changed since it was listed. Throw, so the next try lists it again.
+      if (statusOf(err) !== 404) throw err;
+    }
+    logAccess({ tenantId: row.partitionKey, userId: row.rowKey, userEmail: row.ownerEmail, operation: 'index.grant_end', resource: row.grantId, result: 'allowed', reason: 'feature-off', source: 'http' });
+  }
+  return rows.length;
 }

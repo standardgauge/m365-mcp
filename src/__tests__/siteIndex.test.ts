@@ -47,6 +47,7 @@ import {
   TRIPWIRE_ONEDRIVE_ENV,
   TRIPWIRE_SITE_ENV,
 } from '../services/siteIndex/config.js';
+import { SYNC_READ_TABLES, SYNC_READ_WRITE_TABLES } from '../services/syncTables.js';
 import { CHOSEN_SITE_NOTICE, chooseSite, listChosenSites, removeChosenSite, resetChosenSitesForTests } from '../services/siteIndex/chosenSites.js';
 import { restrictToSite, setSiteGraphFactoryForTests } from '../services/siteIndex/siteGraph.js';
 import { resetTripwireForTests } from '../services/siteIndex/tripwire.js';
@@ -270,8 +271,24 @@ async function refusal(p: Promise<unknown>): Promise<string> {
   throw new Error('expected a refusal');
 }
 
+/**
+ * Run an administrator's console write as the answering copy, where it happens
+ * in production: the sync copy may only open its own tables (syncTables.ts),
+ * and the allow-list and the chosen list are written by the console.
+ */
+async function asAnsweringCopy<T>(fn: () => Promise<T>): Promise<T> {
+  const mode = process.env.MCP_RUN_MODE;
+  delete process.env.MCP_RUN_MODE;
+  try {
+    return await fn();
+  } finally {
+    if (mode === undefined) delete process.env.MCP_RUN_MODE;
+    else process.env.MCP_RUN_MODE = mode;
+  }
+}
+
 async function pick(siteId = CHOSEN, lifetime = '90d'): Promise<void> {
-  await chooseSite({ tenantId: TENANT, siteId, lifetime, acknowledged: true, chosenBy: 'admin@fabrikam.com', now: clockMs });
+  await asAnsweringCopy(() => chooseSite({ tenantId: TENANT, siteId, lifetime, acknowledged: true, chosenBy: 'admin@fabrikam.com', now: clockMs }));
 }
 
 function graphCalls(): Array<{ method: string; path: string }> {
@@ -296,6 +313,8 @@ function logAuditsInCalls(fail?: (operation: string) => boolean): void {
 beforeEach(async () => {
   jest.spyOn(console, 'log').mockImplementation(() => undefined);
   memoryTables.clear();
+  // In sync mode the template has created the sync copy's tables and the app never does.
+  memoryTables.createTables([...SYNC_READ_TABLES, ...SYNC_READ_WRITE_TABLES]);
   memoryTables.beforeWrite = null;
   memoryTables.beforeGet = null;
   resetChosenSitesForTests();
@@ -305,7 +324,7 @@ beforeEach(async () => {
   setSiteGraphFactoryForTests(() => fakeGraph());
   installArm();
   syncEnv();
-  await setAllowedSites(TENANT, [{ id: CHOSEN, name: 'Deals' }, { id: OTHER, name: 'Other' }]);
+  await asAnsweringCopy(() => setAllowedSites(TENANT, [{ id: CHOSEN, name: 'Deals' }, { id: OTHER, name: 'Other' }]));
   await pick();
 });
 
@@ -527,7 +546,7 @@ describe('the permission alerts', () => {
 
 describe('label support', () => {
   beforeEach(async () => {
-    await addGlobalDenyEntry(TENANT, 'label', LABEL, 'admin@fabrikam.com');
+    await asAnsweringCopy(() => addGlobalDenyEntry(TENANT, 'label', LABEL, 'admin@fabrikam.com'));
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
   });
   afterEach(() => jest.restoreAllMocks());
@@ -615,9 +634,10 @@ describe('label support', () => {
   it('with no label blocked, no proof is needed', async () => {
     memoryTables.tables.delete('GlobalDenyList');
     memoryTables.clear();
+    memoryTables.createTables([...SYNC_READ_TABLES, ...SYNC_READ_WRITE_TABLES]);
     resetChosenSitesForTests();
     resetTripwireForTests();
-    await setAllowedSites(TENANT, [{ id: CHOSEN, name: 'Deals' }]);
+    await asAnsweringCopy(() => setAllowedSites(TENANT, [{ id: CHOSEN, name: 'Deals' }]));
     await pick();
     await startSiteCycle({ tenantId: TENANT, now });
   });
@@ -646,10 +666,10 @@ describe('only the chosen site, and only reads', () => {
   it('refuses a chosen site taken off the allow-list, and one taken off the chosen list mid-cycle', async () => {
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
     const site = await cycle.openSite(CHOSEN);
-    await removeChosenSite(CHOSEN, TENANT);
+    await asAnsweringCopy(() => removeChosenSite(CHOSEN, TENANT));
     expect(await refusal(site.readChanges({ driveId: DRIVE }))).toBe('site-not-chosen');
     await pick();
-    await setAllowedSites(TENANT, []);
+    await asAnsweringCopy(() => setAllowedSites(TENANT, []));
     expect(await refusal(site.batchRead({ driveId: DRIVE }, ['f1']))).toBe('site-not-allowed');
   });
 
@@ -759,7 +779,7 @@ describe('the site identity\'s Graph client', () => {
 
 describe('picking a site', () => {
   it('needs the confirmation that everything in the site is indexed', async () => {
-    await removeChosenSite(CHOSEN, TENANT);
+    await asAnsweringCopy(() => removeChosenSite(CHOSEN, TENANT));
     for (const acknowledged of [undefined, false, 'true', 1]) {
       expect(await refusal(chooseSite({ tenantId: TENANT, siteId: CHOSEN, lifetime: '90d', acknowledged, chosenBy: 'a' }))).toBe('not-acknowledged');
     }
@@ -771,7 +791,7 @@ describe('picking a site', () => {
   it('only from the allow-list, and only with a lifetime from the menu', async () => {
     expect(await refusal(chooseSite({ tenantId: TENANT, siteId: TRIP_SITE, lifetime: '90d', acknowledged: true, chosenBy: 'a' }))).toBe('site-not-allowed');
     expect(await refusal(chooseSite({ tenantId: TENANT, siteId: OTHER, lifetime: '7d', acknowledged: true, chosenBy: 'a' }))).toBe('misconfigured');
-    const site = await chooseSite({ tenantId: TENANT, siteId: OTHER, lifetime: 'always', acknowledged: true, chosenBy: 'a', now: T0 });
+    const site = await asAnsweringCopy(() => chooseSite({ tenantId: TENANT, siteId: OTHER, lifetime: 'always', acknowledged: true, chosenBy: 'a', now: T0 }));
     expect(site).toMatchObject({ siteId: OTHER, name: 'Other', lifetime: 'always', expiresAt: null });
     expect((await listChosenSites(TENANT)).map((s) => s.siteId).sort()).toEqual([CHOSEN, OTHER].sort());
   });

@@ -1,9 +1,9 @@
 # Index grants
 
 Status: built, off by default. Turn it on with `MCP_INDEX_GRANTS_ENABLED=true`
-and the settings below. The console page people opt in from and the sync loop
-that opens grants are built separately. Until they are, nothing creates or uses
-a grant.
+and the settings below. People opt in from the [search index
+console](index-console.md), which creates, renews and ends grants. The [sync
+loop](index-sync.md) opens grants in the sync copy, when it is turned on there.
 
 An index grant lets the [sync-only copy](sync-copy.md) of this server read one
 person's mail for a retrieval index while that person isn't present. The
@@ -45,7 +45,7 @@ opt in. That is the residual the threat review records.
 | `MCP_INDEX_GRANTS_ENABLED` | `true` turns grants on. Read on every call. With it unset, every entry point refuses with `disabled` and nothing is read or written |
 | `MCP_INDEX_GRANT_KEY` | 32 random bytes as 64 hex characters (`openssl rand -hex 32`). Encrypts the grant store and the change feed's cursors. Refused if it equals `MCP_DATA_ENCRYPTION_KEY` or `MCP_SESSION_HMAC_KEY` |
 | `MCP_INDEX_GRANT_CLIENT_ID`, `MCP_INDEX_GRANT_CLIENT_SECRET` | The separate grant registration. Refused if the client id is the one people sign in through (`AZURE_CLIENT_ID`) |
-| `MCP_INDEX_GRANT_REDIRECT_URI` | Where Entra returns a person after they consent. An `https` URL registered on the grant registration |
+| `MCP_INDEX_GRANT_REDIRECT_URI` | Where Entra returns a person after they consent: `https://<host>/api/index/consent/callback`, registered on the grant registration |
 | `MCP_INDEX_MAIL_WINDOW_DAYS` | How many days of mail a grant may read, 1 to 3650. Required: there is no default, because the right length depends on how fast the deployment's sync can keep the window checked |
 | `MCP_INDEX_GRANT_DAILY_OPERATIONS` | Sync operations one grant may run in a UTC day: change feed pages, batch reads and batch checks. Default 10,000, enough for a full resync of a large mailbox in a day |
 
@@ -53,13 +53,36 @@ The answering copy, where people opt in, needs all of them except the window
 and the daily cap. The sync copy needs all of them and must hold neither
 `MCP_DATA_ENCRYPTION_KEY` nor `MCP_SESSION_HMAC_KEY`.
 
+With `syncCopy` on, the templates give the sync copy every setting above but
+the redirect URI, which only the consent flow reads, and turn grants on there
+([sync-only copy](sync-copy.md#deploying-it)):
+
+| Template parameter | Setting | How it reaches the sync copy |
+|---|---|---|
+| `mcpIndexGrantKey` | `MCP_INDEX_GRANT_KEY` | Key Vault secret `mcp-index-grant-key` |
+| `mcpIndexGrantClientSecret` | `MCP_INDEX_GRANT_CLIENT_SECRET` | Key Vault secret `mcp-index-grant-client-secret` |
+| `mcpIndexGrantClientId` | `MCP_INDEX_GRANT_CLIENT_ID` | Plain setting |
+| `azureTenantId` | `AZURE_TENANT_ID` | Plain setting |
+| `mcpIndexMailWindowDays` | `MCP_INDEX_MAIL_WINDOW_DAYS` | Plain setting |
+| `mcpIndexGrantDailyOperations` (optional, `0` for the default) | `MCP_INDEX_GRANT_DAILY_OPERATIONS` | Plain setting, only when set |
+
+Only the sync copy's storage identity may read the two secrets. The deployment
+refuses a grant key that isn't 64 hex characters or that decodes to either
+session store key, a missing client id or client secret, a grant client id
+equal to `azureClientId`, and a window outside 1 to 3650 days. The sync copy
+refuses to start with any of them missing or unusable, so it never becomes
+ready unable to open a grant. The templates don't yet give the answering copy
+the grant key or the registration; it needs them once the console page lands
+(below).
+
 ### The grant registration
 
 Register a second app in Entra for grants, beside the one people sign in
 through:
 
 1. **App registrations → New registration.** Single tenant. Add the redirect
-   URI above as a **Web** redirect.
+   URI above, `https://<host>/api/index/consent/callback`, as a **Web**
+   redirect.
 2. **API permissions.** Remove `User.Read`. Add **Microsoft Graph → Delegated
    → `Mail.Read`**, and nothing else. Add no application permission, ever.
 3. **Certificates & secrets.** Create a client secret and keep it in Key
@@ -86,7 +109,9 @@ when they renew or change it.
 - **Only the person, signed in to the console, can renew.** `renewGrant` takes
   their console session and refuses anyone else and any agent key. A renewal
   carries a newer opt-in number, because it is a new entry in the index's
-  record.
+  record. A sync session opened for the older number before the renewal is
+  refused at its next request and ends nothing: the renewed grant stays, with
+  no stop written for it, and opens with its own number.
 - **Renewing is consenting again.** The answering copy never decrypts a stored
   grant, so it can't carry the old refresh token over. The person consents to
   the grant registration again, as at opt-in, and `renewGrant` seals the new
@@ -118,16 +143,23 @@ lifetime the person chose. The console should say so at opt-in.
 | An administrator or the webhook stops it | `endGrant(…, 'admin' or 'webhook')` | `stop`, passed to the index |
 | 14 days without a successful sync | The sync copy ends it when it next tries to open it | `stop`, passed to the index |
 | The index reports the target stopped | `recordIndexStop(owner, recordNumber)`, written here at once | `ended`, covering every opt-in before that record number |
-| The opt-in numbers don't match | The sync copy ends it when the index names a different number | `ended` |
+| The opt-in numbers don't match | The sync copy ends it when the index names a newer number than the grant carries. When the grant carries the newer one, the person renewed after the number was named: the open or the session is refused as `renewed` and the grant is left alone | `ended` |
 | The person signs out everywhere | The logout route ends it before it deletes the sessions. If it can't, logout answers 503 and the person stays signed in to retry | `ended` |
 | The person leaves, or Entra revokes their sessions, resets their password or disables the account | The next refresh fails with `invalid_grant`, and the sync copy ends the grant | `ended` |
 | The chosen lifetime runs out | The sync copy ends it, before the refresh | `ended` |
 | The grant registration issues more than `Mail.Read` | The token is never used, the grant is ended, and the server logs `ALERT grant registration issued more than Mail.Read` | `ended` |
 | A newer opt-in from the same person | The older grant is ended first | `ended` |
+| `MCP_INDEX_GRANTS_ENABLED` is turned off | The answering copy ends every grant when it starts with the setting off ([turning it off](index-console.md#suspend-and-end-all)) | `ended`, `feature-off` |
 
 Ending a grant writes a row to the stop record first and then deletes the
 grant row. A failure part way leaves a stop with nothing to stop, never a
 grant without one.
+
+The sync copy ends only the grant it judged. A renewal keeps the grant id and
+advances the opt-in number, so the sync copy passes both to `endGrant`
+(`only`), which writes nothing and deletes nothing when the row has moved on
+since it was read. An ending judged on the old row, Entra refusing the token
+the renewal replaced for one, never deletes the renewed grant.
 
 ## The stop record
 
@@ -159,24 +191,38 @@ refresh token is redeemed:
 2. This is the sync copy (`MCP_RUN_MODE=sync`) and it holds neither session
    store key.
 3. Every grant setting is present and safe.
-4. The stop record covers no part of the grant.
-5. The opt-in number matches the one the index named.
-6. The lifetime hasn't run out.
-7. A sync has succeeded in the last 14 days, counted from this server's own
+4. An administrator hasn't suspended the sync copy ([suspend and end
+   all](index-console.md#suspend-and-end-all)). Suspended, the grant is refused
+   with `suspended` and kept.
+5. No clear covering the mailbox is waiting for the index ([clearing](index-console.md#clearing)).
+   Held, the grant is refused with `held` and kept.
+6. The stop record covers no part of the grant.
+7. The opt-in number matches the one the index named. A grant carrying a
+   newer number was renewed since, and is refused as `renewed`, not ended.
+8. The lifetime hasn't run out.
+9. A sync has succeeded in the last 14 days, counted from this server's own
    record.
-8. An audit row for the open is written.
+10. An audit row for the open is written.
 
 Then the token is redeemed for `Mail.Read`, the rotated refresh token is
 stored, and the ids of the mailbox's Junk Email, Deleted Items and Drafts are
-looked up.
+looked up. That lookup is an operation like the others: it is reserved
+against the day's cap first, and its three requests hold the grant's lease
+and take its two shared Graph slots, so opening a grant while an earlier
+session is still reading never puts more than two requests in flight.
+Another replica holding the grant refuses the open as `try-again`.
 
-The session it returns offers three operations, each on one folder:
-`readChanges`, `batchRead` and `batchCheck`. Before each one it reads the
-grant and the stop record again and repeats checks 4 to 7, reserves the
+The session it returns offers four operations: `listFolders`, the list of the
+owner's folders after policy that the sync loop sends the index, and three on
+one folder each, `readChanges`, `batchRead` and `batchCheck`. Before each one it reads the
+grant and the stop record again and repeats checks 4 to 9, reserves the
 operation against the day's cap, and writes an audit row naming the grant and
 the folder. Any of those failing refuses the operation before Graph is called.
 A grant ended while a session is open stops that session at its next
-operation.
+operation. So does a renewal: the session was opened for the old opt-in
+number, so it is refused as `renewed` at its next operation or Graph request,
+and the renewed grant stays. The next work, naming the new number, reads
+through it.
 
 Each operation then runs with the grant's own bounds, not with anything the
 index sent:
@@ -188,8 +234,12 @@ index sent:
 - the batch read and check report it `removed` before reading its label or
   body;
 - every request goes through a Graph client that refuses any method but GET,
-  and any path outside the owner's own mail folders and messages, before it is
-  sent.
+  and any path outside the owner's own folder list, mail folders, their child
+  folders and messages, before it is sent;
+- the opening lookups, the folder list, the batch read and the batch check hold the grant's lease
+  and share its two Graph slots with the change feed, so at most two requests
+  are in flight per mailbox across replicas
+  ([index change feed](index-change-feed.md#rate)).
 
 ### Fails closed
 
@@ -200,10 +250,10 @@ index sent:
 | Write the audit row | `audit-unavailable`, nothing read. Audit writes for people's own calls fail open; a grant's don't |
 | Write the day's count | `record-unavailable` |
 | Reach Entra | `try-again`, the grant is kept |
-| Look up the excluded folders | `try-again` |
+| Look up the excluded folders, or hold the grant to do it | `try-again` |
 
-Each person's count of today's operations is available to their console page
-(`grantOperationsToday`).
+Each person sees their count of today's operations on their console page
+(`grantOperationsToday`, read-only, in `usageCount.ts`).
 
 ## What the sync copy holds
 
@@ -244,24 +294,19 @@ switch on, so deploying that app is what turns grants on there.
 | Table | Holds | Written by |
 |---|---|---|
 | `IndexGrants` | One row per opted-in person: grant id, lifetime, anchor, opt-in number, last sync, and the refresh token encrypted under the grant key with those fields bound in | Answering copy (create, renew, end); sync copy (rotated token, last sync, end) |
-| `IndexGrantStops` | Append-only stop and ended rows, and confirmations | Both copies |
+| `IndexGrantStops` | Append-only stop and ended rows, confirmations, the suspend switch's rows, and clear holds and their releases | Both copies (the switch: answering copy) |
 | `IndexGrantUsage` | Operations per person per UTC day | Sync copy |
 
 No table is created until grants are on and something is done with one.
 
 ## What isn't here
 
-- **The console page and the opt-in flow** that call `grantConsentUrl`,
-  `redeemGrantConsent`, `createGrant`, `renewGrant` and `endGrant`, and the
-  reminders before a grant runs out.
-- **The sync loop** that asks the index what is due and calls
-  `openGrantForSync`, and that confirms pending stops with the index.
-- **Turning the feature off ends nothing by itself.** With grants off every
-  grant is refused, but the rows stay. The switch that ends every grant, and
-  the gentler one that suspends the sync copy, are part of the index's
-  controls, built separately.
-- **The sync copy's access to the grant store** in the templates, and the
-  grant key delivered to it from Key Vault. Today's template gives the sync
-  copy no storage and no secret.
+- **Confirming pending stops with the index.** The [sync loop](index-sync.md)
+  only reads; passing a stop on is the answering copy's call.
+- **The grant settings on the answering copy** in the templates. The grant
+  key and the grant registration's client secret are written to Key Vault by
+  the sync module, readable by the sync copy's storage identity alone; the
+  answering copy needs both, the client id and the redirect URI for the
+  console's opt-in.
 - **Sync reads without matching index writes.** The alert that compares the
   two needs the index's half.

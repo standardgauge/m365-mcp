@@ -49,6 +49,11 @@ export function loadFunctions(env: NodeJS.ProcessEnv = process.env, dir: string 
   for (const name of modules) {
     require(join(dir, name));
   }
-  if (mode === 'sync') console.log(`[startup] sync copy: registered ${modules.join(', ')} only`);
+  if (mode === 'sync') {
+    console.log(`[startup] sync copy: registered ${modules.join(', ')} only`);
+    // The sync loop is no route: it runs in the background of the sync copy alone, when turned on.
+    // Loaded here and only here, so the copy that answers people never loads the loop's code.
+    (require('../services/indexSync/start.js') as typeof import('../services/indexSync/start.js')).startIndexSyncLoop(env);
+  }
   return modules;
 }

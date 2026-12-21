@@ -943,15 +943,28 @@ describe('the index wire format', () => {
   });
 
   it.each([
-    ['another major version', { contract: '3.0.0', ok: true, candidates: [], partitions: [] }],
+    ['the obsolete major version 2', { contract: '2.0.0', ok: true, candidates: [], partitions: [] }],
+    ['the obsolete major version 3', { contract: '3.0.0', ok: true, candidates: [], partitions: [] }],
+    ['the obsolete major version 4', { contract: '4.0.0', ok: true, candidates: [], partitions: [] }],
+    ['the obsolete major version 5', { contract: '5.0.0', ok: true, candidates: [], partitions: [] }],
+    ['a newer major version', { contract: '7.0.0', ok: true, candidates: [], partitions: [] }],
     ['no version', { ok: true, candidates: [], partitions: [] }],
-    ['a candidate missing its source', { contract: '2.0.0', ok: true, candidates: [{ partition: MAILBOX, itemId: 'm1', chunk: 0, rank: 1 }], partitions: [] }],
-    ['a site partition holding a mail folder', { contract: '2.0.0', ok: true, candidates: [{ partition: siteP(SITE_A), source: { kind: 'mail_folder', folderId: 'x' }, itemId: 'm1', chunk: 0, rank: 1 }], partitions: [] }],
-    ['too many candidates', { contract: '2.0.0', ok: true, candidates: Array.from({ length: 51 }, (_, i) => mailHit(`m${i}`, i + 1)), partitions: [] }],
-    ['an unknown refusal', { contract: '2.0.0', ok: false, refusal: { code: 'something_new', kind: 'refused' } }],
+    ['a candidate missing its source', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [{ partition: MAILBOX, itemId: 'm1', chunk: 0, rank: 1 }], partitions: [] }],
+    ['a site partition holding a mail folder', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [{ partition: siteP(SITE_A), source: { kind: 'mail_folder', folderId: 'x' }, itemId: 'm1', chunk: 0, rank: 1 }], partitions: [] }],
+    ['too many candidates', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: Array.from({ length: 51 }, (_, i) => mailHit(`m${i}`, i + 1)), partitions: [] }],
+    ['an unknown refusal', { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'something_new', kind: 'refused' } }],
     ['not an object', 'ok'],
   ])('reads %s as unavailable', (_name, answer) => {
     expect(readFindAnswer(answer, [MAILBOX, siteP(SITE_A)])).toEqual({ ok: false, fallback: 'unavailable' });
+  });
+
+  it('speaks the index protocol\'s current major, 6, and reads any minor of it', () => {
+    expect(INDEX_PROTOCOL_VERSION).toBe('6.1.1');
+    const hit = mailHit('m1', 1);
+    for (const contract of ['6.0.0', '6.3.1']) {
+      const read = readFindAnswer({ contract, ok: true, candidates: [hit], partitions: [] }, [MAILBOX]);
+      expect(read).toEqual(expect.objectContaining({ ok: true, candidates: [expect.objectContaining({ itemId: 'm1' })] }));
+    }
   });
 
   it.each([
@@ -962,7 +975,7 @@ describe('the index wire format', () => {
     ['unavailable', { ok: false, fallback: 'unavailable' }],
     ['too_many_partitions', { ok: false, refusal: 'too_many_sites' }],
   ])('maps the index refusal %s', (code, outcome) => {
-    expect(readFindAnswer({ contract: '2.1.0', ok: false, refusal: { code, kind: 'try_again' } }, [MAILBOX])).toEqual(outcome);
+    expect(readFindAnswer({ contract: '6.1.0', ok: false, refusal: { code, kind: 'try_again' } }, [MAILBOX])).toEqual(outcome);
   });
 });
 

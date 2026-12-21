@@ -17,6 +17,9 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   lets the sync-only copy read their mail for a retrieval index, through a
   separate `Mail.Read`-only registration; the lifetime, every way it ends, the
   stop record, and what every read passes
+- [Search index console](index-console.md) — off by default: opting a mailbox
+  in and out, picking shared sites, clearing a person, a site or the firm, and
+  what counts as cleared; the suspend and end-all switches
 - [Chosen sites](index-sites.md) — off by default: shared sites an
   administrator picks, read by the sync-only copy with its own managed
   identity and `Sites.Selected`; label support and its proof, the tripwire,
@@ -57,6 +60,10 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
 - [Retrieval hooks](retrieval-hooks.md) — proposal: why there is no
   retrieval index in this server, an optional tool on Microsoft's Retrieval
   API, and the change feed and live re-read an outside index would use
+- [Index sync loop](index-sync.md) — off by default, in the sync-only copy
+  only: asks an outside index what is due and sends it opted-in mail through
+  index grants, at a private address only; the full-resync cap, two requests
+  per mailbox, and the firm-wide off switch
 - [Index change feed](index-change-feed.md) — the internal, off-by-default
   feed of changes in one mail folder or drive for the server's own index
   sync: opaque cursors bound to grant and source, a policy revision, and
@@ -73,6 +80,10 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   two people with different access, on every change against a fake Graph and
   before go-live against a real site; what counts as a leak, and the mutants
   CI proves it catches
+- [Search by meaning: tags](search-by-meaning-tags.md) — off by default: a
+  SharePoint list of deal, client and subject names, read as the person asking
+  so a name behind a wall is never matched or revealed; names in a question
+  boost, names the agent gives filter, and only numbers reach the index
 - [Sync-only copy](sync-copy.md) — running the image a second time with no
   tools, routes, address or sign-in, as a separate app with its own managed
   identity that the answering app never carries, and the checks that hold it
