@@ -128,7 +128,7 @@ lifetime the person chose. The console should say so at opt-in.
 | An administrator or the webhook stops it | `endGrant(…, 'admin' or 'webhook')` | `stop`, passed to the index |
 | 14 days without a successful sync | The sync copy ends it when it next tries to open it | `stop`, passed to the index |
 | The index reports the target stopped | `recordIndexStop(owner, recordNumber)`, written here at once | `ended`, covering every opt-in before that record number |
-| The opt-in numbers don't match | The sync copy ends it when the index names a different number | `ended` |
+| The opt-in numbers don't match | The sync copy ends it when the index names a newer number than the grant carries. When the grant carries the newer one, the person renewed after the number was named: the open or the session is refused as `renewed` and the grant is left alone | `ended` |
 | The person signs out everywhere | The logout route ends it before it deletes the sessions. If it can't, logout answers 503 and the person stays signed in to retry | `ended` |
 | The person leaves, or Entra revokes their sessions, resets their password or disables the account | The next refresh fails with `invalid_grant`, and the sync copy ends the grant | `ended` |
 | The chosen lifetime runs out | The sync copy ends it, before the refresh | `ended` |
@@ -138,6 +138,12 @@ lifetime the person chose. The console should say so at opt-in.
 Ending a grant writes a row to the stop record first and then deletes the
 grant row. A failure part way leaves a stop with nothing to stop, never a
 grant without one.
+
+The sync copy ends only the grant it judged. A renewal keeps the grant id and
+advances the opt-in number, so the sync copy passes both to `endGrant`
+(`only`), which writes nothing and deletes nothing when the row has moved on
+since it was read. An ending judged on the old row, Entra refusing the token
+the renewal replaced for one, never deletes the renewed grant.
 
 ## The stop record
 
@@ -170,7 +176,8 @@ refresh token is redeemed:
    store key.
 3. Every grant setting is present and safe.
 4. The stop record covers no part of the grant.
-5. The opt-in number matches the one the index named.
+5. The opt-in number matches the one the index named. A grant carrying a
+   newer number was renewed since, and is refused as `renewed`, not ended.
 6. The lifetime hasn't run out.
 7. A sync has succeeded in the last 14 days, counted from this server's own
    record.
@@ -191,7 +198,10 @@ grant and the stop record again and repeats checks 4 to 7, reserves the
 operation against the day's cap, and writes an audit row naming the grant and
 the folder. Any of those failing refuses the operation before Graph is called.
 A grant ended while a session is open stops that session at its next
-operation.
+operation. So does a renewal: the session was opened for the old opt-in
+number, so it is refused as `renewed` at its next operation or Graph request,
+and the renewed grant stays. The next work, naming the new number, reads
+through it.
 
 Each operation then runs with the grant's own bounds, not with anything the
 index sent:

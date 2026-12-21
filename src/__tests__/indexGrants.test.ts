@@ -108,6 +108,8 @@ interface Entra {
   idClaims: { oid: string; tid: string };
   status?: number;
   error?: string;
+  /** Runs once when a refresh token is redeemed, before Entra answers. */
+  onRefresh?: () => Promise<void>;
 }
 
 let entra: Entra;
@@ -123,6 +125,9 @@ function installEntra(): void {
       const idToken = `x.${Buffer.from(JSON.stringify(entra.idClaims)).toString('base64url')}.y`;
       return { status: 200, json: { access_token: 'at', refresh_token: rt, id_token: idToken, scope: entra.scope } };
     }
+    const hook = entra.onRefresh;
+    entra.onRefresh = undefined;
+    if (hook) await hook();
     const rt = body.get('refresh_token') ?? '';
     if (!entra.live.has(rt)) return { status: 400, json: { error: 'invalid_grant' } };
     entra.live.delete(rt);
@@ -708,6 +713,92 @@ describe('a grant is refused after every way it can end', () => {
   });
 });
 
+// ── Renewal under an open session ──
+
+describe('a renewal never ends the renewed grant', () => {
+  /** The person renews from the console: same grant id, the next opt-in number. */
+  async function renew(lifetime: GrantLifetime = '365d') {
+    asAnsweringCopy();
+    const view = await renewGrant({ by: { userId: OWNER }, ownerId: OWNER, consent: await consent(), lifetime, optInNumber: optIn + 1, now: clockMs });
+    asSyncCopy();
+    return view;
+  }
+
+  async function stillHeld(grantId: string, optInNumber: number) {
+    asAnsweringCopy();
+    const view = await describeGrant(undefined, OWNER);
+    asSyncCopy();
+    expect(view).toEqual(expect.objectContaining({ grantId, optInNumber }));
+    expect(await readStops(TENANT, OWNER)).toEqual([]);
+  }
+
+  it('between operations: the old session is refused, the renewed grant stays and opens with its number', async () => {
+    const first = await optInGrant();
+    const session = await open();
+    await session.batchCheck(INBOX, ['m-new']);
+    const renewed = await renew();
+    expect(renewed.grantId).toBe(first.grantId);
+    calls = [];
+    expect(await refusal(session.batchCheck(INBOX, ['m-new']))).toBe('renewed');
+    // The session stays refused, and every refusal leaves the renewed grant alone.
+    expect(await refusal(session.readChanges(INBOX))).toBe('renewed');
+    expect(await refusal(session.listFolders(10))).toBe('renewed');
+    expect(calls).toHaveLength(0);
+    await stillHeld(first.grantId, optIn + 1);
+    const next = await open({ optInNumber: optIn + 1 });
+    expect(next.optInNumber).toBe(optIn + 1);
+    await expect(next.batchCheck(INBOX, ['m-new'])).resolves.toBeDefined();
+  });
+
+  it('between requests: no page after the renewal, and the renewed grant stays', async () => {
+    const first = await optInGrant();
+    const session = await open();
+    calls = [];
+    afterGraph = async (path) => {
+      if (path !== '/me/mailFolders') return;
+      afterGraph = null;
+      await renew();
+    };
+    expect(await refusal(session.listFolders(10))).toBe('renewed');
+    expect(calls.map((c) => c.path)).toEqual(['/me/mailFolders']);
+    await stillHeld(first.grantId, optIn + 1);
+  });
+
+  it('a work the index cut before the renewal is refused at open without ending the grant', async () => {
+    const first = await optInGrant();
+    const named = optIn;
+    await renew();
+    expect(await refusal(open({ optInNumber: named }))).toBe('renewed');
+    expect(refreshes()).toBe(0);
+    await stillHeld(first.grantId, named + 1);
+  });
+
+  it('a renewal landing after the open\'s checks: Entra refusing the old token doesn\'t delete the new grant', async () => {
+    const first = await optInGrant();
+    entra.onRefresh = async () => {
+      await renew();
+      asSyncCopy();
+    };
+    // The old token is refused once the renewal has replaced it.
+    const oldToken = [...entra.live][0];
+    entra.live.delete(oldToken);
+    expect(await refusal(open())).toBe('refresh-refused');
+    await stillHeld(first.grantId, optIn + 1);
+  });
+
+  it('endGrant with `only` ends nothing once the row has moved on', async () => {
+    const first = await optInGrant();
+    await renew();
+    asAnsweringCopy();
+    expect(await endGrant(undefined, OWNER, 'expired', { only: { grantId: first.grantId, optInNumber: first.optInNumber } })).toEqual({ ended: false, stopId: '' });
+    asSyncCopy();
+    await stillHeld(first.grantId, optIn + 1);
+    asAnsweringCopy();
+    expect((await endGrant(undefined, OWNER, 'expired', { only: { grantId: first.grantId, optInNumber: optIn + 1 } })).ended).toBe(true);
+    expect(await describeGrant(undefined, OWNER)).toBeNull();
+  });
+});
+
 // ── Fails closed ──
 
 describe('every read fails closed', () => {
@@ -939,7 +1030,7 @@ describe('renewing', () => {
     optIn += 1;
     asSyncCopy();
     calls = [];
-    expect(await refusal(session.listFolders(10))).toBe('opt-in-mismatch');
+    expect(await refusal(session.listFolders(10))).toBe('renewed');
     expect(calls).toHaveLength(0);
     // The renewed grant is still there, with no stop written for it, and opens with its own number.
     expect(await describeGrant(undefined, OWNER)).toEqual(expect.objectContaining({ optInNumber: optIn }));
@@ -947,7 +1038,7 @@ describe('renewing', () => {
     await expect(open()).resolves.toBeDefined();
     // The old session stays refused.
     calls = [];
-    expect(await refusal(session.batchCheck(INBOX, ['m-new']))).toBe('opt-in-mismatch');
+    expect(await refusal(session.batchCheck(INBOX, ['m-new']))).toBe('renewed');
     expect(calls).toHaveLength(0);
   });
 
