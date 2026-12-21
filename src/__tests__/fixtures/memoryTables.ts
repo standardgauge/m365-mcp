@@ -26,9 +26,9 @@ class MemoryTables {
    */
   afterWrite: ((table: string, op: string, entity: { partitionKey: string; rowKey: string }) => void) | null = null;
   /** Awaited before every single-row read; use it to stall a caller between taking the lease and writing. */
-  beforeGet: ((table: string) => void | Promise<void>) | null = null;
+  beforeGet: ((table: string, entity: { partitionKey: string; rowKey: string }) => void | Promise<void>) | null = null;
   /** Awaited before every list of a table; use it to land a write in the middle of a multi-table read. */
-  beforeList: ((table: string) => void | Promise<void>) | null = null;
+  beforeList: ((table: string, filter: string | undefined) => void | Promise<void>) | null = null;
   /** Awaited before every delete; use it to hold one of several parallel deletes in flight. */
   beforeDelete: ((table: string, entity: { partitionKey: string; rowKey: string }) => void | Promise<void>) | null = null;
   private clock = 0;
@@ -93,7 +93,7 @@ class FakeTableClient {
   }
 
   async getEntity(pk: string, rk: string): Promise<Entity> {
-    await memoryTables.beforeGet?.(this.name);
+    await memoryTables.beforeGet?.(this.name, { partitionKey: pk, rowKey: rk });
     const e = memoryTables.table(this.name).get(key(pk, rk));
     if (!e) throw notFound();
     return structuredClone(e);
@@ -142,7 +142,7 @@ class FakeTableClient {
     const name = this.name;
     return {
       [Symbol.asyncIterator]: async function* () {
-        await memoryTables.beforeList?.(name);
+        await memoryTables.beforeList?.(name, opts.queryOptions?.filter);
         const rows = [...memoryTables.table(name).values()];
         for (const e of rows) if (matches(e, opts.queryOptions?.filter)) yield structuredClone(e);
       },
