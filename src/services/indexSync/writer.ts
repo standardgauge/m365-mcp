@@ -179,6 +179,26 @@ export type Refusal = {
 /** What a call came back with: a result, a refusal, or nothing usable. */
 export type Outcome<T> = { ok: true; result: T } | { ok: false; refusal: Refusal } | { ok: false; unavailable: true };
 
+/**
+ * Longest the loop waits on the index's word. A refusal may ask for up to a
+ * day; the loop waits at most this long, more than one hold, so a busy index
+ * sheds a whole round of work but one odd answer can't park a worker for a day.
+ */
+export const RETRY_AFTER_MAX_MS = 15 * 60_000;
+
+/** The wait a refusal asks for before the next call, bounded, or null when it names none. */
+export function retryAfterMs(outcome: Outcome<unknown>): number | null {
+  if (outcome.ok || !('refusal' in outcome) || outcome.refusal.retryAfterSeconds === undefined) return null;
+  return Math.min(outcome.refusal.retryAfterSeconds * 1000, RETRY_AFTER_MAX_MS);
+}
+
+/** The index is busy or couldn't answer: ask again later, not at once. */
+export function isTryLater(outcome: Outcome<unknown>): boolean {
+  if (outcome.ok) return false;
+  if ('unavailable' in outcome) return true;
+  return outcome.refusal.code === 'throttled' || outcome.refusal.code === 'unavailable';
+}
+
 const OBJECT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TIME_PREFIX = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/;
 const TIME_FRACTION = /^\.\d{1,3}$/;

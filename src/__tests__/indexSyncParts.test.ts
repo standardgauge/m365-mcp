@@ -34,7 +34,7 @@ import { writeStop } from '../services/indexGrants/stopRecord.js';
 import { claimFullWalk, readSwitch, resetControlForTests, RESYNC_CAP_TABLE, RESYNC_HELD_MARKER, SWITCH_TABLE, writeSwitch } from '../services/indexSync/control.js';
 import { getTableClient } from '../services/storageClient.js';
 import { SYNC_READ_TABLES, SYNC_READ_WRITE_TABLES, SyncTableReadOnly } from '../services/syncTables.js';
-import { parseWork, WriterClient } from '../services/indexSync/writer.js';
+import { isTryLater, parseWork, RETRY_AFTER_MAX_MS, retryAfterMs, WriterClient } from '../services/indexSync/writer.js';
 
 const TENANT = 'tenant-a';
 const OWNER = '11111111-1111-1111-1111-111111111111';
@@ -319,6 +319,30 @@ describe('answers from the index', () => {
     });
     jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     expect(await failing.due(1, [])).toEqual({ ok: false, unavailable: true });
+  });
+
+  it('a wait the index names is read, and bounded', async () => {
+    const refusal = (extra: Record<string, unknown>) => new WriterClient(async () => ({ contract: '4.0.0', ok: false, refusal: { code: 'throttled', kind: 'try_again', ...extra } })).due(1, []);
+    expect(retryAfterMs(await refusal({ retryAfterSeconds: 30 }))).toBe(30_000);
+    expect(retryAfterMs(await refusal({ retryAfterSeconds: 0 }))).toBe(0);
+    // A day is a legal answer; the loop waits at most the bound.
+    expect(retryAfterMs(await refusal({ retryAfterSeconds: 86_400 }))).toBe(RETRY_AFTER_MAX_MS);
+    // Over a day, negative or not a whole number: not a wait at all, and still busy.
+    for (const bad of [86_401, -1, 1.5, '30']) {
+      const got = await refusal({ retryAfterSeconds: bad });
+      expect(retryAfterMs(got)).toBeNull();
+      expect(isTryLater(got)).toBe(true);
+    }
+    expect(retryAfterMs(await refusal({}))).toBeNull();
+  });
+
+  it('busy, unavailable and no answer mean try later; a refusal that ends the work doesn\'t', async () => {
+    const answer = (code: string) => new WriterClient(async () => ({ contract: '4.0.0', ok: false, refusal: { code, kind: code === 'lease_lost' ? 'refused' : 'try_again' } })).due(1, []);
+    expect(isTryLater(await answer('throttled'))).toBe(true);
+    expect(isTryLater(await answer('unavailable'))).toBe(true);
+    expect(isTryLater(await answer('lease_lost'))).toBe(false);
+    expect(isTryLater({ ok: false, unavailable: true })).toBe(true);
+    expect(isTryLater({ ok: true, result: {} })).toBe(false);
   });
 
   it('a stale refusal carries the index\'s newest version', async () => {

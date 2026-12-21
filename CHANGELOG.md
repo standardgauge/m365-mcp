@@ -38,7 +38,9 @@ forward on its image alone.
   private address only: the image refuses to start when the writer's address
   is public, and every connection refuses a public DNS answer. A folder is
   walked from the start at most once an hour and three times in 24 hours,
-  then held until an operator releases it. A pinned pass over a mailbox too
+  then held until an operator releases it. When the index says it is busy or
+  can't answer, on any call, the loop backs off before its next call, never
+  sooner than a wait the index names and never longer than 15 minutes. A pinned pass over a mailbox too
   large for one hold carries on in the next work from the cursors the index
   stored during the pass, so each folder is walked from the start once a
   pass. At most two Graph requests per
