@@ -291,6 +291,7 @@ function rig(): Rig {
       clock.now += ms;
       return true;
     },
+    stopped: () => false,
   };
   return { clock, index, boxes, deps, switchState, enabled, walks, walkVerdict, tags, stopsRecorded, succeeded, sleeps };
 }
@@ -927,6 +928,81 @@ describe('the index\'s word on when to come back', () => {
     expect(results).toEqual([{ outcome: 'halted', why: 'stopping' }]);
     expect(r.index.calls.map((c) => c.call)).toEqual(['due', 'sources']);
     expect(box.reads).toEqual(['folders']);
+  });
+
+  it('stopping the loop while a work reads the mailbox ends the work at its next step, with nothing more sent', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { a: ['m1'] });
+    const results: WorkResult[] = [];
+    let loop!: SyncLoop;
+    let stopping!: Promise<void>;
+    // Stop the loop while the folder list is being read, with no wait anywhere in the work.
+    box.onRead = (op) => {
+      if (op === 'folders' && !stopping) stopping = loop.stop();
+    };
+    const hooks: LoopHooks = {
+      async sleep(_ms, stopped) {
+        while (!stopped()) await new Promise((res) => setImmediate(res));
+      },
+      random: () => 0.5,
+      onWork: (res) => results.push(res),
+    };
+    loop = new SyncLoop(r.deps, 1, hooks);
+    loop.start();
+    while (!stopping) await new Promise((res) => setImmediate(res));
+    await stopping;
+    expect(results).toEqual([{ outcome: 'halted', why: 'stopping' }]);
+    // The source list isn't sent and nothing is written; nothing more is read from the mailbox.
+    expect(r.index.calls.map((c) => c.call)).toEqual(['due']);
+    expect(box.reads).toEqual(['folders']);
+    expect(r.succeeded).toEqual([]);
+  });
+
+  it('stopping the loop while a switch read is pending ends the work before its next call, at every step', async () => {
+    // Stop during the n-th switch read, for every n a work makes; after the stop nothing more is read or sent.
+    let stoppedAt = 0;
+    for (let n = 1; ; n++) {
+      const r = rig();
+      const o = owner(1);
+      const box = add(r, o, { a: ['m1', 'm2'], b: ['m3'] });
+      const results: WorkResult[] = [];
+      let loop!: SyncLoop;
+      let stopping: Promise<void> | undefined;
+      let seen: { calls: string[]; reads: string[] } | undefined;
+      let reads = 0;
+      const readSwitch = r.deps.readSwitch;
+      r.deps.readSwitch = async () => {
+        reads++;
+        if (reads === n) {
+          seen = { calls: r.index.calls.map((c) => c.call), reads: [...box.reads] };
+          stopping = loop.stop();
+        }
+        return readSwitch();
+      };
+      const hooks: LoopHooks = {
+        async sleep(_ms, stopped) {
+          while (!stopped()) await new Promise((res) => setImmediate(res));
+        },
+        random: () => 0.5,
+        onWork: (res) => {
+          results.push(res);
+          if (!stopping) stopping = loop.stop();
+        },
+      };
+      loop = new SyncLoop(r.deps, 1, hooks);
+      loop.start();
+      while (!stopping) await new Promise((res) => setImmediate(res));
+      await stopping;
+      if (!seen) break; // the work made fewer than n switch reads: every step is covered
+      stoppedAt = n;
+      expect(r.index.calls.map((c) => c.call)).toEqual(seen.calls);
+      expect(box.reads).toEqual(seen.reads);
+      expect(r.succeeded).toEqual([]);
+      expect(results.every((res) => res.outcome === 'halted' && res.why === 'stopping')).toBe(true);
+    }
+    // The work reaches the writer's source list and the mailbox, so the race was exercised past the first step.
+    expect(stoppedAt).toBeGreaterThan(4);
   });
 
   it('a wait past the source list\'s deadline isn\'t waited in the work: the loop backs off instead', async () => {

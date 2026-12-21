@@ -29,8 +29,9 @@
  *     carries on from them in the next work, and only a folder with none is
  *     walked from the start.
  *
- * Before every step that reads or sends, the loop checks the firm-wide
- * switch, the loop setting and the hold: it stops when any says so. The hold
+ * Before every step that reads or sends, the loop checks that it is still
+ * running, the firm-wide switch, the loop setting and the hold: it stops
+ * when any says so. The hold
  * is the index's, so the loop stops a minute before it ends, and two copies
  * never work one partition at once. A refusal that means the work is over
  * (`epoch_changed`, `lease_lost`, `target_stopped`) ends it at once.
@@ -96,6 +97,8 @@ export interface SyncDeps {
   now(): number;
   /** Waits `ms`. Resolves false when the loop stopped before the wait was over. */
   sleep(ms: number): Promise<boolean>;
+  /** True once the loop is stopping, read on every step, so a stop ends the work at its next step. */
+  stopped(): boolean;
 }
 
 export type WorkResult =
@@ -157,10 +160,14 @@ class WorkRun {
     this.sourcesDeadline = this.receivedAt + (WRITER_LIMITS.sourceListSeconds - WRITER_LIMITS.sourcePartSeconds) * 1000 - SOURCES_MARGIN_MS;
   }
 
-  /** Before every read and every call: the switch, the setting and the hold. */
+  /** Before every read and every call: the loop stopping, the switch, the setting and the hold. */
   private async step(by: number = this.deadline): Promise<void> {
+    if (this.deps.stopped()) throw new Halt({ outcome: 'halted', why: 'stopping' });
     if (!this.deps.enabled()) throw new Halt({ outcome: 'halted', why: 'disabled' });
-    if ((await this.deps.readSwitch()) !== 'running') throw new Halt({ outcome: 'halted', why: 'switch' });
+    const state = await this.deps.readSwitch();
+    // A stop that lands while the switch read is pending still ends the work before the next call.
+    if (this.deps.stopped()) throw new Halt({ outcome: 'halted', why: 'stopping' });
+    if (state !== 'running') throw new Halt({ outcome: 'halted', why: 'switch' });
     if (this.deps.now() >= by) throw new Halt({ outcome: 'halted', why: 'hold' });
   }
 

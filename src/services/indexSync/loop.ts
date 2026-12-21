@@ -11,7 +11,9 @@
  *
  * The firm-wide switch and the loop setting are read before every ask and
  * every step of a work. While either says stop, workers read nothing and
- * call nothing; they look again every few seconds.
+ * call nothing; they look again every few seconds. Stopping the loop ends a
+ * work at its next step too, so nothing more is read or sent once stop() is
+ * called.
  */
 
 import { getPolicyRevision } from '../changeFeed/policyRevision.js';
@@ -92,9 +94,16 @@ export class SyncLoop {
     }
   }
 
+  /** The setting and the switch allow an ask, and the loop wasn't stopped while the switch was read. */
+  private async mayAsk(): Promise<boolean> {
+    if (this.stopped || !this.deps.enabled()) return false;
+    const state = await this.deps.readSwitch();
+    return !this.stopped && state === 'running';
+  }
+
   /** One ask and, if work came back, the work. Returns how long to wait before the next ask. */
   async once(): Promise<NextAsk> {
-    if (!this.deps.enabled() || (await this.deps.readSwitch()) !== 'running') return SWITCHED_OFF_WAIT_MS;
+    if (!(await this.mayAsk())) return SWITCHED_OFF_WAIT_MS;
     const ended = await this.endedGrants();
     if (!ended) return UNAVAILABLE_WAIT_MS;
     let revision: number;
@@ -104,7 +113,7 @@ export class SyncLoop {
       return UNAVAILABLE_WAIT_MS;
     }
     // Checked again just before the call: reading the lists above takes time.
-    if (!this.deps.enabled() || (await this.deps.readSwitch()) !== 'running') return SWITCHED_OFF_WAIT_MS;
+    if (!(await this.mayAsk())) return SWITCHED_OFF_WAIT_MS;
     const due = await this.deps.writer.due(revision, ended);
     if (!due.ok) return { backOffMs: retryAfterMs(due) ?? 0 };
     if (!due.result.work) return IDLE_WAIT_MS;
@@ -112,6 +121,7 @@ export class SyncLoop {
     // A wait inside a work ends early when the loop stops, and says so, so the work ends rather than going on.
     const deps: SyncDeps = {
       ...this.deps,
+      stopped: () => this.stopped,
       sleep: async (ms) => {
         await this.hooks.sleep(ms, () => this.stopped);
         return !this.stopped;
@@ -168,7 +178,8 @@ export function productionDeps(settings: SyncLoopSettings): SyncDeps {
     readTags: () => readSyncTagList(),
     enabled: () => syncLoopEnabled(),
     now: () => Date.now(),
-    // The loop replaces this with one that ends early when it stops.
+    // The loop replaces these two with ones that follow its own stop.
     sleep: (ms) => new Promise((r) => setTimeout(() => r(true), ms)),
+    stopped: () => false,
   };
 }
