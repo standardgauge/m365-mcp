@@ -162,6 +162,11 @@ so workers turned away together don't come back on the same second, and is
 never longer than 15 minutes, more than one hold. The protocol allows a wait
 of up to a day; one odd answer can't park a worker that long.
 
+Stopping the loop (a shutdown or a restart) ends a work at its next step,
+whether or not it is waiting: nothing more is read or sent in that work.
+Cursors only move with a write the index accepted, so the next holder picks
+the partition up where it was.
+
 ## The firm-wide off switch
 
 One row in table `IndexSyncControl` stops the loop for the whole firm. Every

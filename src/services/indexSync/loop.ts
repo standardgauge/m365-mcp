@@ -11,7 +11,9 @@
  *
  * The firm-wide switch and the loop setting are read before every ask and
  * every step of a work. While either says stop, workers read nothing and
- * call nothing; they look again every few seconds.
+ * call nothing; they look again every few seconds. Stopping the loop ends a
+ * work at its next step too, so nothing more is read or sent once stop() is
+ * called.
  */
 
 import { getPolicyRevision } from '../changeFeed/policyRevision.js';
@@ -112,6 +114,7 @@ export class SyncLoop {
     // A wait inside a work ends early when the loop stops, and says so, so the work ends rather than going on.
     const deps: SyncDeps = {
       ...this.deps,
+      stopped: () => this.stopped,
       sleep: async (ms) => {
         await this.hooks.sleep(ms, () => this.stopped);
         return !this.stopped;
@@ -168,7 +171,8 @@ export function productionDeps(settings: SyncLoopSettings): SyncDeps {
     readTags: () => readSyncTagList(),
     enabled: () => syncLoopEnabled(),
     now: () => Date.now(),
-    // The loop replaces this with one that ends early when it stops.
+    // The loop replaces these two with ones that follow its own stop.
     sleep: (ms) => new Promise((r) => setTimeout(() => r(true), ms)),
+    stopped: () => false,
   };
 }
