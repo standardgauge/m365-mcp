@@ -294,17 +294,26 @@ export async function renewGrant(input: {
  *
  * `coversThrough` lets a stop cover opt-ins newer than the grant this server
  * holds, as one the index reports does.
+ *
+ * `only` ends the grant only while the row is still that grant at that opt-in
+ * number, for a caller that judged a view it read earlier. A renewal keeps the
+ * grant id and advances the number, so without it an ending judged on the old
+ * view would delete the person's fresh grant. When the row has moved on (or is
+ * gone), nothing is written: the grant that was judged no longer exists.
  */
 export async function endGrant(
   tenantIdIn: string | undefined,
   ownerId: string,
   reason: EndReason,
-  opts: { coversThrough?: number; source?: 'server' | 'index'; now?: number } = {},
+  opts: { coversThrough?: number; source?: 'server' | 'index'; now?: number; only?: { grantId: string; optInNumber: number } } = {},
 ): Promise<{ ended: boolean; stopId: string }> {
   requireGrantsEnabled();
   const tenantId = grantTenant(tenantIdIn);
   const now = opts.now ?? Date.now();
   const row = await readRow(tenantId, ownerId);
+  if (opts.only && (!row || row.grantId !== opts.only.grantId || Number(row.optInNumber) !== opts.only.optInNumber)) {
+    return { ended: false, stopId: '' };
+  }
   const kind: StopKind = STOP_REASONS.has(reason) ? 'stop' : 'ended';
   const coversThrough = Math.max(row ? Number(row.optInNumber) || 0 : 0, opts.coversThrough ?? 0);
   // Nothing to end and nothing the index needs to hear: no row to write.

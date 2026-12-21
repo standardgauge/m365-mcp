@@ -11,7 +11,10 @@
  * of the grant; the opt-in number matches the one the index named; the
  * lifetime hasn't run out; a sync has succeeded in the last 14 days. Only then
  * is the refresh token redeemed, and only for `Mail.Read`. A grant that fails
- * one of the checks is ended, not just refused.
+ * one of the checks is ended, not just refused, with one exception: a grant
+ * renewed since the number was named carries a newer one, and is refused as
+ * `renewed` without being ended. An ending deletes only the row that was
+ * judged, never one a renewal wrote since.
  *
  * The session it returns offers the folder list and three operations, each
  * on one folder of the owner's mailbox: the change feed, the batch read and
@@ -212,7 +215,8 @@ export interface GrantSession {
 
 async function end(view: GrantView, reason: EndReason, refusal: GrantRefused, now: number): Promise<never> {
   try {
-    await endGrant(view.tenantId, view.ownerId, reason, { now });
+    // Only the row judged: a renewal that landed since is the person's fresh grant, not this one.
+    await endGrant(view.tenantId, view.ownerId, reason, { now, only: { grantId: view.grantId, optInNumber: view.optInNumber } });
   } catch (err) {
     console.error(`[indexGrants] Could not end a grant (${reason}):`, err instanceof Error ? err.message : err);
   }
@@ -240,6 +244,12 @@ async function judge(view: GrantView, expectedOptIn: number, now: number): Promi
   const stops = await readStops(view.tenantId, view.ownerId);
   if (coveringStop(stops, view.optInNumber)) {
     await end(view, 'stopped', new GrantRefused('stopped', 'the grant has been stopped'), now);
+  }
+  if (view.optInNumber > expectedOptIn) {
+    // A renewal keeps the grant id and advances the number. The session (or the
+    // index's work) was cut for the older one, so it is refused; the newer grant
+    // is the person's fresh choice and is not ended.
+    throw new GrantRefused('renewed', `the grant was renewed to opt-in ${view.optInNumber} since opt-in ${expectedOptIn} was named`);
   }
   if (view.optInNumber !== expectedOptIn) {
     await end(view, 'opt-in-mismatch', new GrantRefused('opt-in-mismatch', `the index named opt-in ${expectedOptIn}, the grant carries ${view.optInNumber}`), now);
