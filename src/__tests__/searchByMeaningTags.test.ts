@@ -313,7 +313,7 @@ describe.each(sides)('the wall, asked by $me', ({ me, own, other, mine }) => {
     const reply = await ask(me, 'pricing update', { tags: [own.name.toLowerCase()] });
     expect(reply.find?.filterTags).toEqual([own.number]);
     // The find carries the current protocol major and only the fields that version's find takes.
-    expect(reply.find?.contract).toBe('5.0.0');
+    expect(reply.find?.contract).toBe(INDEX_PROTOCOL_VERSION);
     expect(Object.keys(reply.find ?? {}).sort()).toEqual(['contract', 'filterTags', 'partitions', 'person', 'question']);
     expect(reply.answer.tags?.filteredBy).toEqual([own.name]);
     expect(reply.answer.results[0]).toEqual(expect.objectContaining({ messageId: mine, tagMatch: true }));

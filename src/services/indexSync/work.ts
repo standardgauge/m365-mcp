@@ -72,8 +72,8 @@ import {
 export const HOLD_MARGIN_MS = 60_000;
 /** The source list is sent this long ahead of its own deadline at the latest. */
 export const SOURCES_MARGIN_MS = 5_000;
-/** Times a part of the source list is sent again when the index can't commit it. */
-const SOURCE_PART_RETRIES = 2;
+/** Times a part of the source list is sent again when the index can't commit it: once, as the contract says. */
+const SOURCE_PART_RETRIES = 1;
 /**
  * Most folders the presence check looks in for its pick, in the order of the
  * source list, which is breadth first, so the top-level folders where most

@@ -16,6 +16,11 @@ forward on its image alone.
 
 ### Upgrade notes
 
+- This release speaks index contract `6.1.1`. Move the index to contract 6
+  with it or before it: an index still at major 5 refuses every call from
+  this server, and this server reads its answers as unavailable, so
+  `search_by_meaning` answers by keyword, the console can't reach the index,
+  and the sync loop backs off until both speak major 6.
 - Settings backup needs its own storage account, which a deployment does not
   create, since deploys update the image and never apply Bicep. Until it
   exists the server runs as before with backup off, and the admin console says
@@ -406,6 +411,16 @@ forward on its image alone.
 
 ### Changed
 
+- Index contract `6.1.1` (`INDEX_PROTOCOL_VERSION`), for `find`, `forget`,
+  the console's calls and the sync loop. The index's contract kit is copied
+  unedited into `src/contract/` and a test holds the copy and the version to
+  its manifest. The sync loop takes a list to check of up to 200 items and
+  answers it in `check_results` calls of at most 20, in order, under the
+  work's lease, sending nothing more of it after a refusal. A source list
+  part the index couldn't commit is sent again once, not twice, as the
+  contract says. The kit's m365-mcp conformance cases run against the sync
+  loop, and the ones this build doesn't pass yet are listed with the reason
+  ([docs/index-sync.md](docs/index-sync.md#the-contract)).
 - The change feed's cursors are encrypted under `MCP_INDEX_GRANT_KEY` instead
   of the session store's data key, so the sync copy that runs the feed needs
   no session store key. The feed has no caller yet, so no stored cursor is

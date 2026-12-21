@@ -61,12 +61,16 @@ its newest for the partition, or whose hold has ended. In order, the loop:
    mailbox with more than 50,000 folders sends only the marker that says so.
 4. **Runs the check pass.** For each item the index asked about, the batch
    check answers allowed, removed or try again, as the grant's owner. An item
-   in a folder no longer on the list is removed. The list is worked in groups
-   of at most 20, in the order the index gave it, and each group's answers go
-   back in one call before the next group is read, so a hold that runs out
-   part way still leaves the earlier groups confirmed. A due answer may name
-   up to 1,000 items to check; one naming more doesn't fit and counts as the
-   index being unavailable.
+   in a folder no longer on the list is removed. A due answer may name up to
+   200 items to check. The list is worked in groups of at most 20, in the
+   order the index gave it, and each group's answers go back in one
+   `check_results` call, carrying the work's partition, epoch, opt-in number
+   and lease, before the next group is read, so a hold that runs out part way
+   still leaves the earlier groups confirmed. Each item is answered once. Any
+   refusal, or no answer, ends the work there and nothing more of the list is
+   sent: the items left unanswered stay due and the index names them again on
+   a later handing out. A due answer naming more than 200 doesn't fit and
+   counts as the index being unavailable.
 5. **Follows each folder** from the cursor the index holds for it, folders the
    index already follows first. A folder with no cursor, or whose cursor is
    dead, is walked from the start, which counts against the cap below. Each
@@ -216,8 +220,8 @@ every call, `due`, `sources`, `write`, `check_results` and `presence` alike:
   all, or a wait named on any refusal ends the work, and the worker backs off
   the same way before it asks for the next one. It never follows a busy
   answer by asking for more work at once.
-- **A part of the source list** the index couldn't commit goes again up to
-  twice: at once when it was unavailable with no wait named, after the wait
+- **A part of the source list** the index couldn't commit goes again once,
+  and a second refusal ends the work: at once when it was unavailable with no wait named, after the wait
   when one was named and still leaves time to finish the list, and not at all
   when it was throttled with no wait named or the wait runs past the list's
   deadline or the hold's. Then the work ends and the worker backs off. Stopping the loop
@@ -372,10 +376,50 @@ second, each on that table alone; an existing install gets them by applying
 its template again with `syncCopy=true`. Without the switch table the switch
 reads as stopped, so the loop does nothing.
 
+## The contract
+
+Every message between the loop and the index is fixed by the index's
+contract, version `6.1.1`. The index publishes it as a kit: the messages and
+their ceilings, the refusal codes, and the conformance cases each side has to
+pass. The kit is copied in whole into [`src/contract/`](../src/contract/) and
+never edited here; its manifest holds a hash of every file, and
+`src/__tests__/indexContract.test.ts` fails if the copy differs from it or
+from `INDEX_PROTOCOL_VERSION`. To move to a newer contract, copy the folder
+in again, set `INDEX_PROTOCOL_VERSION` to its version, and do what the
+contract's notes for that version ask of m365-mcp.
+
+The same test runs the kit's m365-mcp conformance cases against this loop:
+`SyncLoop`, `processWork` and the writer client as they are, with only what
+sits behind a grant (the folder list, change feed, batch read and batch
+check, and the presence listing) answered by a double over the kit's
+synthetic fixture. 22 of the 37 cases pass, among them a list of 45 to check
+answered in three calls and the weekly presence check. The other 15 are listed in the test with the reason each fails, and run as
+expected failures, so one that starts passing has to come off the list:
+
+- Ten go on to a shared site, which this build doesn't read. In two of them
+  the mailbox half passes first.
+- The loop makes no `policy_revision` call. The revision goes on `due` and on
+  every call after it.
+- A mailbox write carries no tag entries (see Tags). That fails the case on
+  the entries a holder can open, the case on reading the list again after a
+  stale refusal, which also resends the list read at the start of the work,
+  and the pinned walk case, since no list is kept for a pinned version and
+  `pinned_list_lost` is never sent.
+- The opt-in screen is the answering copy's console, whose own tests cover
+  it. It isn't wired to this harness.
+
+What 6.0.0 changed for this loop is the list to check: up to 200 a handing
+out, where 5.0.0 allowed 20, so that 200 confirmations a hold keep a
+20,000-item mailbox inside the recheck age. 6.1.0 lets pinned work list
+cursors, which the loop already followed. 6.1.1 changes the index's side
+only.
+
 ## What it doesn't do
 
 - **Shared sites.** A site's work is dropped. Reading sites needs the sync
   copy's own Graph identity and its tripwire, built separately.
+- **The `policy_revision` call.** A raised revision reaches the index on the
+  next `due` and on every call under the work, not as a call of its own.
 - **Confirming pending stops with the index.** Passing a stop on is the
   answering copy's call, not the sync copy's.
 
