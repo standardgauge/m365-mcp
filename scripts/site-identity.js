@@ -250,13 +250,30 @@ function parseExchange(text, appIds, now) {
   if (!Number.isFinite(generated) || now - generated > EXCHANGE_MAX_AGE_MS || generated - now > EXCHANGE_MAX_AGE_MS) {
     findings.push('exchange: the inventory is missing its time or more than a day old; run the PowerShell step again');
   }
-  const checked = new Set((Array.isArray(json?.checkedAppIds) ? json.checkedAppIds : []).map((s) => String(s).toLowerCase()));
+  // A collection that is missing or isn't a list of records means the
+  // inventory didn't look, not that it found nothing: it fails the audit.
+  const isRecord = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  const list = (name, ok) => {
+    const value = json?.[name];
+    if (!Array.isArray(value)) {
+      findings.push(`exchange: the inventory has no ${name} list; run the PowerShell step again`);
+      return [];
+    }
+    const bad = value.filter((v) => !ok(v)).length;
+    if (bad) findings.push(`exchange: ${bad} malformed entr${bad === 1 ? 'y' : 'ies'} in ${name}; run the PowerShell step again`);
+    return value.filter(ok);
+  };
+  const str = (v) => typeof v === 'string' && v !== '';
+  const checkedAppIds = list('checkedAppIds', str);
+  const servicePrincipals = list('servicePrincipals', (v) => isRecord(v) && (str(v.AppId) || str(v.appId)));
+  const roleAssignments = list('roleAssignments', (v) => isRecord(v) && (str(v.Role) || str(v.role)));
+  const checked = new Set(checkedAppIds.map((s) => s.toLowerCase()));
   for (const id of appIds) if (!checked.has(id)) findings.push(`exchange: the inventory doesn't cover ${id}`);
-  for (const sp of Array.isArray(json?.servicePrincipals) ? json.servicePrincipals : []) {
-    findings.push(`exchange: service principal registered for ${sp?.AppId ?? sp?.appId ?? 'an audited app'}; none is expected`);
+  for (const sp of servicePrincipals) {
+    findings.push(`exchange: service principal registered for ${str(sp.AppId) ? sp.AppId : sp.appId}; none is expected`);
   }
-  for (const ra of Array.isArray(json?.roleAssignments) ? json.roleAssignments : []) {
-    findings.push(`exchange: management role assignment ${ra?.Role ?? ra?.role ?? '?'} (${ra?.Name ?? ra?.name ?? '?'}); none is expected`);
+  for (const ra of roleAssignments) {
+    findings.push(`exchange: management role assignment ${str(ra.Role) ? ra.Role : ra.role} (${str(ra.Name) ? ra.Name : str(ra.name) ? ra.name : '?'}); none is expected`);
   }
   return findings;
 }
