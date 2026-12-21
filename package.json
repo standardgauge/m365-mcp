@@ -87,7 +87,8 @@
     "testPathIgnorePatterns": [
       "/node_modules/",
       "/dist/"
-    ]
+    ],
+    "workerIdleMemoryLimit": "512MB"
   },
   "engines": {
     "node": ">=22"
