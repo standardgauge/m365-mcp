@@ -29,7 +29,8 @@
  *       Compare everything the identity holds with what was chosen. Exits 1 on
  *       any difference, and on anything it couldn't check.
  *
- * `--chosen` is the console's chosen list: the JSON the Indexed Sites route
+ * `--chosen` is the console's chosen list: the JSON the search index console's
+ * administrator view (GET /api/manage/index/admin)
  * returns, with each pick's expiresAt. An expired pick counts as not chosen:
  * grant refuses it and audit reports its grant as an extra site. `--exchange` is
  * the JSON the PowerShell step in the doc writes from Exchange Online.
@@ -148,7 +149,7 @@ function parseChosen(text) {
   try {
     json = JSON.parse(text);
   } catch {
-    throw new ScriptError('the chosen list must be the JSON the console\'s Indexed Sites route returns');
+    throw new ScriptError('the chosen list must be the JSON the search index console\'s administrator view returns');
   }
   const list = Array.isArray(json) ? json : json?.sites;
   if (!Array.isArray(list)) throw new ScriptError('the chosen list has no sites array');

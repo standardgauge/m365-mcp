@@ -8,8 +8,15 @@ picked site, granted one site at a time. `Sites.Selected` opens nothing until a
 site is granted to it.
 
 It is off by default. With `MCP_SITE_INDEX_ENABLED` unset, nothing here runs:
-the console shows no Indexed Sites section, its route answers 404, the routes
-and the tool list are the same, and the templates deploy the same resources.
+the sync copy reads no site, the routes and the tool list are the same, and the
+templates deploy the same resources.
+
+Sites are picked in the [search index console](index-console.md), the one place
+the chosen list is kept. The console writes a site's row in `IndexChosenSites`
+once the index has recorded it, and deletes it when the site is cleared, on its
+own or with the whole firm. The sync copy only reads those rows, through the
+console's own reader, so a site the console shows is the site read, and a site
+it clears is not read again from the next operation.
 
 This is the one application permission in a deployment, so the rest of this
 page is mostly about keeping it narrow and noticing if it isn't.
@@ -197,12 +204,13 @@ node scripts/site-identity.js assign-role --identity <identity client id>
 
 ### 6. Pick the sites, then grant them
 
-Set `MCP_SITE_INDEX_ENABLED=true` on the answering app, and an Indexed Sites
-section appears in the console for Global Administrators. Pick a site from the
+Pick each site in the [search index console](index-console.md), which needs
+`MCP_INDEX_GRANTS_ENABLED=true` on the answering app: a site from the
 allow-list and how long the reading lasts (14, 30, 90, 180 or 365 days, or
 always). The console shows what picking a site means and won't send the pick
-until you confirm it. Picking grants nothing. Grant each picked site with the
-script, then run the audit:
+until you confirm it. Picking grants nothing. Save the console's administrator
+view (`GET /api/manage/index/admin`) as `chosen.json`, grant each picked site
+with the script, then run the audit:
 
 ```bash
 node scripts/site-identity.js grant --identity <identity client id> --site <site id> --chosen chosen.json
@@ -308,7 +316,7 @@ Graph.
 
 | What | Where |
 |---|---|
-| The chosen list | `IndexChosenSites` table, written from the console route `api/manage/indexed-sites` |
+| The chosen list | `IndexChosenSites` table, written and cleared by the [search index console](index-console.md) only; the sync copy reads it |
 | The tripwire record | `IndexSiteTripwire` table |
 | The code | `src/services/siteIndex/` |
 | The admin script | `scripts/site-identity.js`, [its page](site-identity-script.md) |
