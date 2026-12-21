@@ -545,6 +545,70 @@ describe('the rebuild cap', () => {
     expect((await look(s, b.body.changeId as string)).body.state).toBe('under_way');
   });
 
+  it.each([
+    ['the call that opened the slot keeps the clear first', 0],
+    ['the call that joined the slot keeps the clear first', 1],
+  ])('when two calls joined to one slot race to keep its clear, and %s, both are answered joined with one clear held and one slot counted', async (_case, firstToKeep) => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    const t0 = Date.parse('2026-12-01T08:00:00Z');
+    jest.setSystemTime(t0);
+    const a = await issue(ALL);
+    const b = await issue(ALL);
+    expect((await post(a, { requestId: 'reorg-0050', action: 'rebuild', targets: [MAILBOX] })).status).toBe(200);
+    jest.setSystemTime(t0 + 10 * 60_000);
+
+    // Both calls read the slot's clear and find none before either keeps it; then
+    // they go on in the order the case names, so one keep meets the other's row.
+    const arrived: Array<() => void> = [];
+    let gated = 0;
+    memoryTables.beforeGet = (table) => {
+      if (table !== 'IndexRequests' || gated >= 2) return;
+      gated++;
+      return new Promise<void>((resolve) => {
+        arrived.push(resolve);
+        if (arrived.length === 2) {
+          const order = firstToKeep === 0 ? arrived : [...arrived].reverse();
+          for (const go of order) go();
+        }
+      });
+    };
+    const releases: string[] = [];
+    memoryTables.beforeWrite = (table, op, entity) => {
+      if (table === 'IndexGrantStops' && op === 'create' && entity.rowKey.startsWith('release_')) releases.push(entity.rowKey);
+    };
+    const [opened, joined] = await Promise.all([
+      post(a, { requestId: 'reorg-0051', action: 'rebuild', targets: [MAILBOX] }),
+      post(b, { requestId: 'reorg-0052', action: 'rebuild', targets: [MAILBOX] }),
+    ]);
+    memoryTables.beforeGet = null;
+    memoryTables.beforeWrite = null;
+
+    const slot = new Date(t0 + REBUILD_SPACING_MS).toISOString();
+    expect(gated).toBe(2);
+    expect([opened.status, opened.body.state, joined.status, joined.body.state]).toEqual([202, 'joined', 202, 'joined']);
+    for (const res of [opened, joined]) expect(res.body.clears).toEqual([expect.objectContaining({ state: 'joined', slotAt: slot })]);
+
+    // One clear waiting, its target held, and nobody let go of the hold.
+    const waiting = memoryTables.rows('IndexRequests').filter((r) => r.state === 'waiting');
+    expect(waiting).toHaveLength(1);
+    const held = (await readControl(TENANT)).holds;
+    expect(held.map((h) => [h.requestId, h.target])).toEqual([[waiting[0].requestId, MAILBOX]]);
+    expect(releases).toEqual([]);
+    expect(await isHeld(TENANT, MAILBOX)).toBe(true);
+
+    // One slot counted for both, still pending under that clear.
+    const [cap] = memoryTables.rows('IndexRebuildCap');
+    expect(JSON.parse(String(cap.slots))).toEqual([t0, t0 + REBUILD_SPACING_MS]);
+    expect(cap.pendingRequestId).toBe(waiting[0].requestId);
+
+    // At the slot the one clear goes for both calls.
+    jest.setSystemTime(t0 + REBUILD_SPACING_MS + 1000);
+    await retryWaiting(TENANT);
+    expect(index.sent('rebuild')).toHaveLength(2);
+    expect((await look(a, opened.body.changeId as string)).body.state).toBe('under_way');
+    expect((await look(b, joined.body.changeId as string)).body.state).toBe('under_way');
+  });
+
   it('counts only webhook rebuilds: an administrator\'s rebuilds never cap a partition', async () => {
     const s = await issue(ALL);
     for (let i = 0; i < 4; i++) await adminClear(adminSession(), MAILBOX, 'rebuild');
