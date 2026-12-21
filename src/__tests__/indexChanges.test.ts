@@ -23,7 +23,8 @@
  *  - unusual volume alerts, once, and a concurrent burst over the threshold
  *    is counted in full and alerts once;
  *  - every status lookup, accepted or refused, is in the audit log, and a
- *    refused call names its system once the credential is proved;
+ *    refused call, unavailable included, names its system once the
+ *    credential is proved, even when authentication itself refuses it;
  *  - with the feature off, both routes answer 404 and nothing is written;
  *    and the sync copy, which reads the setting itself, neither reads nor
  *    settles an ask already waiting and sends the index nothing.
@@ -176,9 +177,9 @@ async function post(s: Signer, payload: unknown, opts: { at?: number; nonce?: st
   return invoke('indexChanges', request('POST', '/api/index/changes', signedHeaders(s, 'POST', '/api/index/changes', body, opts), body));
 }
 
-async function look(s: Signer, changeId: string): Promise<Call> {
+async function look(s: Signer, changeId: string, opts: { at?: number; nonce?: string } = {}): Promise<Call> {
   const path = `/api/index/changes/${changeId}`;
-  return invoke('indexChangesStatus', request('GET', path, signedHeaders(s, 'GET', path, ''), ''));
+  return invoke('indexChangesStatus', request('GET', path, signedHeaders(s, 'GET', path, '', opts), ''));
 }
 
 async function issue(limits: unknown, days = 30, now?: number): Promise<Signer & { system: SystemCredential }> {
@@ -373,6 +374,45 @@ describe('the audit log', () => {
     expect((await post(s, { requestId: 'reorg-0017', action: 'rebuild', targets: [MAILBOX] })).status).toBe(403);
     await settle();
     expect(rows('index.change')).toEqual([[s.id, 'denied', 'index changes', 'action_not_allowed, system offboarding']]);
+  });
+
+  it('names the system on a refusal that comes after its signature is proved: expired, stale, replayed or unrecorded', async () => {
+    const expired = await issue(ALL, 30, Date.now() - 31 * DAY);
+    const s = await issue(ALL);
+    expect([(await look(expired, 'chg-1')).body.error, (await post(expired, { requestId: 'leaver-0018', action: 'stop', targets: [MAILBOX] })).body.error])
+      .toEqual(['secret_expired', 'secret_expired']);
+    expect((await look(s, 'chg-2', { at: Date.now() - 6 * 60_000 })).status).toBe(401);
+    const nonce = randomBytes(16).toString('base64url');
+    expect((await look(s, 'chg-3', { nonce })).status).toBe(404);
+    expect([(await look(s, 'chg-3', { nonce })).body.error]).toEqual(['replayed']);
+    memoryTables.beforeWrite = (table, op) => {
+      if (table === 'IndexChangeNonces' && op === 'create') throw Object.assign(new Error('down'), { statusCode: 503 });
+    };
+    expect([(await look(s, 'chg-4')).status, (await post(s, { requestId: 'leaver-0019', action: 'stop', targets: [MAILBOX] })).status]).toEqual([503, 503]);
+    memoryTables.beforeWrite = null;
+    await settle();
+    expect(rows('index.change_status')).toEqual(expect.arrayContaining([
+      [expired.id, 'denied', 'change chg-1', 'secret_expired, system offboarding'],
+      [s.id, 'denied', 'change chg-2', 'unauthenticated, system offboarding'],
+      [s.id, 'denied', 'change chg-3', 'replayed, system offboarding'],
+      [s.id, 'denied', 'change chg-4', 'unavailable, system offboarding'],
+    ]));
+    expect(rows('index.change')).toEqual(expect.arrayContaining([
+      [expired.id, 'denied', 'index changes', 'secret_expired, system offboarding'],
+      [s.id, 'denied', 'index changes', 'unavailable, system offboarding'],
+    ]));
+    expect(rows('index.change_status').filter((r) => r[0] === 'system')).toEqual([]);
+  });
+
+  it('records a call refused as unavailable after it was authenticated', async () => {
+    const s = await issue(ALL);
+    memoryTables.beforeWrite = (table, op) => {
+      if (table === 'IndexRequests' && op === 'create') throw Object.assign(new Error('down'), { statusCode: 503 });
+    };
+    expect((await post(s, { requestId: 'reorg-0020', action: 'rebuild', targets: [MAILBOX] })).status).toBe(503);
+    memoryTables.beforeWrite = null;
+    await settle();
+    expect(rows('index.change')).toEqual([[s.id, 'denied', 'index changes', 'unavailable, system offboarding']]);
   });
 });
 

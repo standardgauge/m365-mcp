@@ -1,4 +1,5 @@
 import { indexGrantsEnabled } from '../indexGrants/config.js';
+import type { SystemCredential } from './systems.js';
 
 /**
  * The webhook other systems call when they change something the index holds
@@ -74,8 +75,15 @@ export type ChangeRefusal =
   | 'unavailable';
 
 export class ChangeRefused extends Error {
-  constructor(readonly code: ChangeRefusal, detail: string) {
+  /**
+   * The credential the request proved before it was refused, when it proved
+   * one: the audit row names it (docs/index-changes.md, "Unusual volume").
+   */
+  readonly system: SystemCredential | null;
+
+  constructor(readonly code: ChangeRefusal, detail: string, system: SystemCredential | null = null) {
     super(detail);
+    this.system = system;
     this.name = 'ChangeRefused';
   }
 }

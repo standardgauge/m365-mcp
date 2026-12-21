@@ -122,15 +122,20 @@ export async function authenticateSystem(
   if (!loaded || loaded.system.auth.kind !== 'secret' || !loaded.secret || loaded.system.revokedAt !== null) throw UNAUTHENTICATED('no such credential');
   const expected = signRequest(loaded.secret, req.method, req.path, timestamp, nonce, req.body);
   if (!sameMac(expected, signature)) throw UNAUTHENTICATED('the signature does not match');
+  // The secret is proved from here on: every refusal below carries the
+  // credential, so its audit row names the system rather than `system`.
+  const proved = loaded.system;
   // Only a request that proves the secret learns that it has expired.
-  if (now >= Date.parse(loaded.system.auth.expiresAt)) throw new ChangeRefused('secret_expired', 'the signing secret has expired; ask an administrator for a new credential');
-  if (Math.abs(now - Number(timestamp) * 1000) > SIGNATURE_WINDOW_MS) throw UNAUTHENTICATED('the timestamp is more than five minutes from the server\'s clock');
+  if (now >= Date.parse(loaded.system.auth.expiresAt)) throw new ChangeRefused('secret_expired', 'the signing secret has expired; ask an administrator for a new credential', proved);
+  if (Math.abs(now - Number(timestamp) * 1000) > SIGNATURE_WINDOW_MS) {
+    throw new ChangeRefused('unauthenticated', 'the timestamp is more than five minutes from the server\'s clock', proved);
+  }
 
   try {
     await (await nonceTable()).createEntity({ partitionKey: systemHeader, rowKey: nonce, at: new Date(now).toISOString() });
   } catch (err) {
-    if (statusOf(err) === 409) throw new ChangeRefused('replayed', 'this signed request was already taken; sign the retry again with a new nonce');
-    throw new ChangeRefused('unavailable', 'the request could not be recorded');
+    if (statusOf(err) === 409) throw new ChangeRefused('replayed', 'this signed request was already taken; sign the retry again with a new nonce', proved);
+    throw new ChangeRefused('unavailable', 'the request could not be recorded', proved);
   }
   return { system: loaded.system, via: 'signature' };
 }

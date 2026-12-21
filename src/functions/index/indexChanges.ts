@@ -73,11 +73,15 @@ function pathOf(request: HttpRequest): string {
 }
 
 /**
- * Records a refused call. Once the request has proved a credential, the row
- * names that system; before then there is no identity to name, and it reads
- * `system`.
+ * Records a refused call, `unavailable` included. Once the request has proved
+ * a credential, the row names that system, whether the refusal came after
+ * authentication or from inside it (an expired secret, a stale timestamp, a
+ * replayed nonce, a nonce that couldn't be kept); before then there is no
+ * identity to name, and it reads `system`. Audit writes fail open, so a store
+ * that is down still answers the caller.
  */
-function auditRefusal(err: ChangeRefused, operation: string, system: SystemCredential | null, resource = 'index changes'): void {
+function auditRefusal(err: ChangeRefused, operation: string, authenticated: SystemCredential | null, resource = 'index changes'): void {
+  const system = authenticated ?? err.system;
   try {
     logAccess({
       tenantId: process.env.AZURE_TENANT_ID ?? '',
@@ -110,10 +114,11 @@ async function post(request: HttpRequest, context: InvocationContext): Promise<H
     return answer(await takeChange(system, parseChangeCall(parsed)));
   } catch (err) {
     if (err instanceof ChangeRefused) {
-      if (err.code !== 'unavailable') auditRefusal(err, 'index.change', system);
+      auditRefusal(err, 'index.change', system);
       return refused(err);
     }
     context.error('index changes error:', err instanceof Error ? err.message : String(err));
+    auditRefusal(new ChangeRefused('unavailable', 'unexpected error'), 'index.change', system);
     return { status: 503, jsonBody: { error: 'unavailable', message: 'the call could not be taken; try again' }, headers: NO_STORE };
   }
 }
@@ -137,11 +142,13 @@ async function get(request: HttpRequest, context: InvocationContext): Promise<Ht
     });
     return { status: 200, jsonBody: view, headers: NO_STORE };
   } catch (err) {
+    const resource = `change ${changeId}`.slice(0, 200);
     if (err instanceof ChangeRefused) {
-      if (err.code !== 'unavailable') auditRefusal(err, 'index.change_status', system, `change ${changeId}`.slice(0, 200));
+      auditRefusal(err, 'index.change_status', system, resource);
       return refused(err);
     }
     context.error('index changes error:', err instanceof Error ? err.message : String(err));
+    auditRefusal(new ChangeRefused('unavailable', 'unexpected error'), 'index.change_status', system, resource);
     return { status: 503, jsonBody: { error: 'unavailable', message: 'the call could not be read; try again' }, headers: NO_STORE };
   }
 }

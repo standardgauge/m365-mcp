@@ -233,8 +233,11 @@ row that can't be written after three tries logs `call volume could not be
 counted`.
 
 Every lookup of a call, answered or refused, is in the audit log too
-(`index.change_status`). A row names the system once its credential is
-proved; a request that proves none reads `system`.
+(`index.change_status`), `unavailable` included. A row names the system once
+its credential is proved, including a refusal that comes after the proof: an
+expired secret, a timestamp outside five minutes, a replayed nonce or a nonce
+that couldn't be kept. A request that proves none reads `system`. Audit writes
+fail open, so a refusal is still answered when the audit store is down too.
 
 ## Settings
 
