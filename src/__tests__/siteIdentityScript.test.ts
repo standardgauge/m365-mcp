@@ -231,6 +231,49 @@ describe('audit', () => {
     expect((await run({ exchangeText: exchange({ checkedAppIds: [IDENTITY] }) })).findings).toEqual([`exchange: the inventory doesn't cover ${GRANT_REG}`]);
   });
 
+  it('fails a fresh inventory that only names the apps: missing collections are not empty ones', async () => {
+    const text = JSON.stringify({ generatedAt: new Date(NOW - 60_000).toISOString(), checkedAppIds: [IDENTITY, GRANT_REG] });
+    const result = await run({ exchangeText: text });
+    expect(result.findings).toEqual([
+      'exchange: the inventory has no servicePrincipals list; run the PowerShell step again',
+      'exchange: the inventory has no roleAssignments list; run the PowerShell step again',
+    ]);
+  });
+
+  it('fails an inventory whose collections are not lists', async () => {
+    for (const value of [null, {}, 'none', 0]) {
+      expect((await run({ exchangeText: exchange({ servicePrincipals: value }) })).findings)
+        .toEqual(['exchange: the inventory has no servicePrincipals list; run the PowerShell step again']);
+      expect((await run({ exchangeText: exchange({ roleAssignments: value }) })).findings)
+        .toEqual(['exchange: the inventory has no roleAssignments list; run the PowerShell step again']);
+    }
+    expect((await run({ exchangeText: exchange({ checkedAppIds: IDENTITY }) })).findings).toEqual([
+      'exchange: the inventory has no checkedAppIds list; run the PowerShell step again',
+      `exchange: the inventory doesn't cover ${IDENTITY}`,
+      `exchange: the inventory doesn't cover ${GRANT_REG}`,
+    ]);
+  });
+
+  it('fails an inventory with malformed entries, and still reports the well-formed ones', async () => {
+    const findings = (await run({ exchangeText: exchange({
+      servicePrincipals: [null, 'x', [], { ObjectId: 'x' }, { AppId: IDENTITY }],
+      roleAssignments: [{}, { Name: 'n' }, 7],
+      checkedAppIds: [IDENTITY, GRANT_REG, 42],
+    }) })).findings;
+    expect(findings).toEqual([
+      'exchange: 1 malformed entry in checkedAppIds; run the PowerShell step again',
+      'exchange: 4 malformed entries in servicePrincipals; run the PowerShell step again',
+      'exchange: 3 malformed entries in roleAssignments; run the PowerShell step again',
+      `exchange: service principal registered for ${IDENTITY}; none is expected`,
+    ]);
+  });
+
+  it('fails an inventory that is JSON but not an object', async () => {
+    for (const text of ['null', '[]']) {
+      expect((await run({ exchangeText: text })).findings).toContain('exchange: the inventory has no servicePrincipals list; run the PowerShell step again');
+    }
+  });
+
   it('reports a grant registration with more than delegated Mail.Read', async () => {
     world.delegated.set(GRANT_REG_SP, [{ resourceId: GRAPH_SP, scope: 'openid offline_access Mail.Read Mail.Send' }]);
     world.appRoles.set(GRANT_REG_SP, [{ id: 'g1', resourceId: GRAPH_SP, appRoleId: MAIL_READ_ALL, resourceDisplayName: 'Microsoft Graph' }]);
@@ -351,6 +394,23 @@ describe('the command line', () => {
     expect(out).toContain(`FAIL extra site ${SITE_C}: granted but not chosen`);
     expect(out.join('\n')).not.toContain(TOKEN);
     expect(world.requests.every((r) => r.url.startsWith('https://graph.microsoft.com/v1.0/') && r.auth === `Bearer ${TOKEN}`)).toBe(true);
+  });
+
+  it('exits 1 on an Exchange inventory that only names the apps', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'site-identity-'));
+    writeFileSync(join(dir, 'chosen.json'), JSON.stringify({ sites: [{ siteId: SITE_A, expiresAt: null }, { siteId: SITE_B, expiresAt: null }] }));
+    writeFileSync(join(dir, 'exchange.json'), JSON.stringify({ generatedAt: new Date().toISOString(), checkedAppIds: [IDENTITY] }));
+    const out: string[] = [];
+    const code = await script.main(
+      ['audit', '--identity', IDENTITY, '--chosen', join(dir, 'chosen.json'), '--exchange', join(dir, 'exchange.json')],
+      { M365_ADMIN_GRAPH_TOKEN: TOKEN },
+      fakeFetch,
+      (l) => out.push(l),
+    );
+    expect(code).toBe(1);
+    expect(out).not.toContain('audit passed');
+    expect(out).toContain('FAIL exchange: the inventory has no servicePrincipals list; run the PowerShell step again');
+    expect(out).toContain('FAIL exchange: the inventory has no roleAssignments list; run the PowerShell step again');
   });
 
   it('refuses to run without the token in the environment', async () => {

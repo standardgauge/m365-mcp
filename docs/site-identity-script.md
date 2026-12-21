@@ -119,7 +119,12 @@ $ras = @(foreach ($sp in $sps) { Get-ManagementRoleAssignment -RoleAssignee $sp.
 ```
 
 The audit refuses a file more than a day old, or one whose `checkedAppIds`
-doesn't name every app it audits.
+doesn't name every app it audits. It also refuses a file that is missing
+`servicePrincipals` or `roleAssignments`, or has either one as anything but a
+list of records (an `AppId` on each service principal, a `Role` on each
+assignment): a missing list means the inventory didn't look, not that Exchange
+holds nothing. Keep the `@(...)` wrappers in the step above, so an empty result
+is written as `[]` rather than `null`.
 
 ## When to run it
 
