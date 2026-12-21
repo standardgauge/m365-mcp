@@ -13,10 +13,14 @@ templates deploy the same resources.
 
 Sites are picked in the [search index console](index-console.md), the one place
 the chosen list is kept. The console writes a site's row in `IndexChosenSites`
-once the index has recorded it, and deletes it when the site is cleared, on its
-own or with the whole firm. The sync copy only reads those rows, through the
-console's own reader, so a site the console shows is the site read, and a site
-it clears is not read again from the next operation.
+once the index has recorded it, and deletes it when the site is cleared and
+stopped, on its own or with the whole firm. The sync copy only reads those rows,
+through the console's own reader, so a site the console shows is the site read,
+and a site it stops is not read again from the next operation.
+
+A clear and rebuild does not take the site off the chosen list: the row stays,
+and the site doesn't need picking again. Only a clear and stop deletes the row
+(`stopHere` in `src/services/indexConsole/requests.ts`).
 
 This is the one application permission in a deployment, so the rest of this
 page is mostly about keeping it narrow and noticing if it isn't.
