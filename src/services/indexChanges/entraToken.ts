@@ -37,16 +37,21 @@ async function fetchKeys(tenantId: string): Promise<JsonWebKey[]> {
 
 let keyFetch: KeySetFetch = fetchKeys;
 let cache: { tenantId: string; at: number; keys: Map<string, KeyObject> } | null = null;
+/**
+ * The key-set fetch under way, if any. Every caller that finds the cache
+ * stale while it runs waits for it rather than starting its own, so a burst
+ * of bearer tokens on a cold cache costs Entra one request, not one each.
+ */
+let inFlight: { tenantId: string; keys: Promise<Map<string, KeyObject>> } | null = null;
 
 /** Test hook: answer the key set with `fn`. No argument puts back the real fetch. */
 export function setKeySetFetchForTests(fn?: KeySetFetch): void {
   keyFetch = fn ?? fetchKeys;
   cache = null;
+  inFlight = null;
 }
 
-async function keysFor(tenantId: string, now: number, refetch: boolean): Promise<Map<string, KeyObject>> {
-  const fresh = cache && cache.tenantId === tenantId && now - cache.at < (refetch ? KEYS_REFETCH_MS : KEYS_TTL_MS);
-  if (fresh && cache) return cache.keys;
+async function fetchKeyMap(tenantId: string, now: number): Promise<Map<string, KeyObject>> {
   const keys = new Map<string, KeyObject>();
   for (const jwk of await keyFetch(tenantId)) {
     const kid = (jwk as { kid?: unknown }).kid;
@@ -59,6 +64,20 @@ async function keysFor(tenantId: string, now: number, refetch: boolean): Promise
   }
   cache = { tenantId, at: now, keys };
   return keys;
+}
+
+async function keysFor(tenantId: string, now: number, refetch: boolean): Promise<Map<string, KeyObject>> {
+  const fresh = cache && cache.tenantId === tenantId && now - cache.at < (refetch ? KEYS_REFETCH_MS : KEYS_TTL_MS);
+  if (fresh && cache) return cache.keys;
+  if (inFlight?.tenantId === tenantId) return inFlight.keys;
+  const flight = { tenantId, keys: fetchKeyMap(tenantId, now) };
+  inFlight = flight;
+  try {
+    return await flight.keys;
+  } finally {
+    // A failed fetch is not kept: the next caller after it settles tries again.
+    if (inFlight === flight) inFlight = null;
+  }
 }
 
 function decodePart(part: string): Record<string, unknown> | null {
