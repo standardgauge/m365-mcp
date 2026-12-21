@@ -66,8 +66,8 @@ import {
 export const HOLD_MARGIN_MS = 60_000;
 /** The source list is sent this long ahead of its own deadline at the latest. */
 export const SOURCES_MARGIN_MS = 5_000;
-/** Times a part of the source list is sent again when the index can't commit it. */
-const SOURCE_PART_RETRIES = 2;
+/** Times a part of the source list is sent again when the index can't commit it: once, as the contract says. */
+const SOURCE_PART_RETRIES = 1;
 
 /** The part of a grant the loop uses. The real one is indexGrants/grantUse.ts's GrantSession. */
 export interface MailboxSession {

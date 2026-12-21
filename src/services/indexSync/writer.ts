@@ -26,10 +26,12 @@ export const WRITER_LIMITS = {
   batchItems: 20,
   /**
    * Most items one due's list to check may name. The loop checks and answers
-   * them in groups of batchItems, so a list longer than one group isn't the
-   * index misbehaving. The bound keeps a due answer's work inside one hold.
+   * them in check results of at most batchItems each, in the order given, all
+   * under the one lease, so a list longer than one batch isn't the index
+   * misbehaving. A longer list doesn't fit the protocol, and the answer is
+   * read as the index being unavailable.
    */
-  dueCheckItems: 1000,
+  checkItems: 200,
   /** How long due holds a partition. */
   holdSeconds: 600,
   /** The source list must be whole within this long of due handing out the work. */
@@ -274,7 +276,7 @@ export function parseWork(v: unknown): Work | null {
   if (!isObject(v)) return null;
   const partition = parsePartition(v.partition);
   if (!partition || !isInt(v.epoch, 1) || !isInt(v.optInRecord, 1)) return null;
-  if (!Array.isArray(v.cursors) || !Array.isArray(v.check) || v.check.length > WRITER_LIMITS.dueCheckItems) return null;
+  if (!Array.isArray(v.cursors) || !Array.isArray(v.check) || v.check.length > WRITER_LIMITS.checkItems) return null;
   if (typeof v.presenceCheck !== 'boolean' || !isText(v.lease, 128) || !isTime(v.heldUntil)) return null;
   const cursors: Work['cursors'] = [];
   const seen = new Set<string>();

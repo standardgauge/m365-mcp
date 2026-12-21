@@ -243,6 +243,6 @@ grants](index-grants.md#the-stop-record)).
 ## The index's calls
 
 The console uses five of the index's calls, over the same transport, identity
-and protocol version (`5.0.0`) as `find`: `status`, `opt_in`, `stop`, `clear`
+and protocol version (`6.1.1`) as `find`: `status`, `opt_in`, `stop`, `clear`
 and `clear_status`. Every answer is checked field by field, and one that
 doesn't fit is treated as the index being unavailable.

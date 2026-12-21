@@ -62,9 +62,16 @@ export class SyncLoop {
   private stopped = false;
   private running: Promise<void>[] = [];
   private ended: { at: number; list: PartitionRef[] } | null = null;
-  private readonly tagState: TagState = newTagState();
-
-  constructor(private readonly deps: SyncDeps, private readonly workers: number, private readonly hooks: LoopHooks = realHooks) {}
+  /**
+   * `tagState` is what the loop remembers of the tag list across works, in
+   * memory only. A test that builds a loop per step hands the same one to each.
+   */
+  constructor(
+    private readonly deps: SyncDeps,
+    private readonly workers: number,
+    private readonly hooks: LoopHooks = realHooks,
+    private readonly tagState: TagState = newTagState(),
+  ) {}
 
   start(): void {
     if (this.running.length > 0) return;

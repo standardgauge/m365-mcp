@@ -572,16 +572,16 @@ describe('answers from the index', () => {
     expect(parseWork(base)).toMatchObject({ epoch: 2, optInRecord: 7, lease: 'lease-1' });
   });
 
-  it('a list to check longer than one check result is read whole, up to 1,000', () => {
+  it('a list to check longer than one check result is read whole, up to 200', () => {
     const items = (n: number) => Array.from({ length: n }, (_, i) => ({ source: { kind: 'mail_folder', folderId: i % 2 ? 'inbox' : 'archive' }, itemId: `m${i}` }));
     expect(parseWork({ ...base, check: items(21) })?.check).toHaveLength(21);
-    expect(parseWork({ ...base, check: items(1000) })?.check).toHaveLength(1000);
+    expect(parseWork({ ...base, check: items(200) })?.check).toHaveLength(200);
   });
 
   it.each([
     ['a drive under a mailbox', { cursors: [{ source: { kind: 'drive', driveId: 'd' }, cursor: 'c' }] }],
     ['two cursors for one folder', { cursors: [base.cursors[0], base.cursors[0]] }],
-    ['more than 1,000 items to check', { check: Array.from({ length: 1001 }, (_, i) => ({ source: { kind: 'mail_folder', folderId: 'inbox' }, itemId: `m${i}` })) }],
+    ['more than 200 items to check', { check: Array.from({ length: 201 }, (_, i) => ({ source: { kind: 'mail_folder', folderId: 'inbox' }, itemId: `m${i}` })) }],
     ['an owner that isn\'t an object id', { partition: { kind: 'mailbox', owner: 'someone@contoso.com' } }],
     ['no lease', { lease: '' }],
     ['a time without a zone', { heldUntil: '2026-12-21T09:10:00' }],
