@@ -163,14 +163,14 @@ describe('the folder list', () => {
         chain.select = () => chain;
         chain.top = () => chain;
         chain.get = async () => {
-          const [base, skip] = path.split('?skip=');
+          const [base, skip] = path.split('?$skip=');
           const key = base.replace('https://graph.microsoft.com/v1.0', '');
           const all = tree[key];
           if (!all) throw Object.assign(new Error('not found'), { statusCode: 404 });
           const start = Number(skip ?? 0);
           // Graph returns every selected field; a folder with no children says 0.
           const page: Record<string, unknown> = { value: all.slice(start, start + pageSize).map((f) => ({ childFolderCount: 0, ...f })) };
-          if (start + pageSize < all.length) page['@odata.nextLink'] = `https://graph.microsoft.com/v1.0${key}?skip=${start + pageSize}`;
+          if (start + pageSize < all.length) page['@odata.nextLink'] = `https://graph.microsoft.com/v1.0${key}?$skip=${start + pageSize}`;
           return page;
         };
         return chain;
@@ -241,11 +241,11 @@ describe('the folder list', () => {
 
   it('is refused when a later page or a child folder listing is malformed', async () => {
     const later = pageGraph((path) => (path === '/me/mailFolders'
-      ? { value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 0 }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders?skip=1' }
+      ? { value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 0 }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=1' }
       : { value: [{ id: 'archive', displayName: 'Archive' }] }));
     await expect(listWith(later)).rejects.toMatchObject({ reason: 'graph-malformed' });
     const laterNull = pageGraph((path) => (path === '/me/mailFolders'
-      ? { value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 0 }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders?skip=1' }
+      ? { value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 0 }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=1' }
       : { value: [{ id: 'archive', displayName: 'Archive', childFolderCount: 0 }], '@odata.nextLink': null }));
     await expect(listWith(laterNull)).rejects.toMatchObject({ reason: 'graph-malformed' });
     const child = graphOf({
@@ -262,11 +262,11 @@ describe('the folder list', () => {
       paths.push(path);
       if (paths.length > 10) throw new Error('still reading');
       return path === '/me/mailFolders'
-        ? { value: [{ id: 'f0', displayName: 'F0', childFolderCount: 0 }], '@odata.nextLink': `${first}?skip=1` }
+        ? { value: [{ id: 'f0', displayName: 'F0', childFolderCount: 0 }], '@odata.nextLink': `${first}?$skip=1` }
         : { value: [{ id: 'f1', displayName: 'F1', childFolderCount: 0 }], '@odata.nextLink': first };
     });
     await expect(listWith(graph)).rejects.toMatchObject({ reason: 'graph-malformed' });
-    expect(paths).toEqual(['/me/mailFolders', `${first}?skip=1`]);
+    expect(paths).toEqual(['/me/mailFolders', `${first}?$skip=1`]);
   });
 
   it('still skips a child folder deleted while the list was read', async () => {
@@ -348,7 +348,7 @@ describe('a folder page Graph answered with but this server can\'t read whole', 
     };
     return { graph, paths };
   }
-  const NEXT = 'https://graph.microsoft.com/v1.0/me/mailFolders?skip=1';
+  const NEXT = 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=1';
 
   it.each<[string, unknown]>([
     ['a number', 42],
@@ -368,8 +368,9 @@ describe('a folder page Graph answered with but this server can\'t read whole', 
   });
 
   it('refuses links that go round in a loop', async () => {
-    const other = 'https://graph.microsoft.com/v1.0/me/mailFolders?skip=2';
-    const { graph, paths } = recording((path) => ({ value: [], '@odata.nextLink': path === NEXT ? other : NEXT }));
+    const other = 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=2';
+    const two = { value: [good, { ...good, id: 'archive' }] };
+    const { graph, paths } = recording((path) => ({ ...two, '@odata.nextLink': path === NEXT ? other : NEXT }));
     await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
     expect(paths).toEqual(['/me/mailFolders', NEXT, other]);
   });
@@ -388,7 +389,7 @@ describe('a folder page Graph answered with but this server can\'t read whole', 
   it('refuses a child listing that links into another child\'s listing', async () => {
     const { graph, paths } = recording((path) => {
       if (path === '/me/mailFolders') return { value: [{ id: 'a', displayName: 'A', childFolderCount: 1 }, { id: 'b', displayName: 'B', childFolderCount: 1 }] };
-      if (path === '/me/mailFolders/a/childFolders') return { value: [{ id: 'a1', displayName: 'A1', childFolderCount: 0 }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/b/childFolders?skip=1' };
+      if (path === '/me/mailFolders/a/childFolders') return { value: [{ id: 'a1', displayName: 'A1', childFolderCount: 0 }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/b/childFolders?$skip=1' };
       return { value: [{ id: 'b1', displayName: 'B1', childFolderCount: 0 }] };
     });
     await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
@@ -396,9 +397,9 @@ describe('a folder page Graph answered with but this server can\'t read whole', 
   });
 
   it.each([
-    ['another person\'s folders', 'https://graph.microsoft.com/v1.0/users/someone-else/mailFolders?skip=1'],
-    ['a folder rather than a listing', 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox?skip=1'],
-    ['a folder\'s messages', 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?skip=1'],
+    ['another person\'s folders', 'https://graph.microsoft.com/v1.0/users/someone-else/mailFolders?$skip=1'],
+    ['a folder rather than a listing', 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox?$skip=1'],
+    ['a folder\'s messages', 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$skip=1'],
   ])('refuses a top-level page that links to %s', async (_what, link) => {
     const { graph, paths } = recording(() => ({ value: [good], '@odata.nextLink': link }));
     await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
@@ -417,14 +418,62 @@ describe('a folder page Graph answered with but this server can\'t read whole', 
     expect(await listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).toEqual({ overLimit: false, folderIds: ['a', 'b', 'a1', 'a2'] });
   });
 
+  // Collection identity alone doesn't make a next page: a link to the same listing with no
+  // paging position, or one that goes back or jumps ahead, would reread or skip folders.
+  it.each([
+    ['the same listing by the owner\'s id, with no paging position', `https://graph.microsoft.com/v1.0/users/${OWNER}/mailFolders`],
+    ['the same listing with only a page size', 'https://graph.microsoft.com/v1.0/me/mailFolders?$top=100'],
+    ['an empty skip token', 'https://graph.microsoft.com/v1.0/me/mailFolders?$skiptoken='],
+    ['two paging positions', 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=1&$skiptoken=x'],
+    ['a skip that is not a whole number', 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=1.5'],
+    ['a skip of nothing', 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=0'],
+    ['a skip past the folders read so far', 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=2'],
+    ['a paging position Graph does not use', 'https://graph.microsoft.com/v1.0/me/mailFolders?skip=1'],
+  ])('refuses a top-level page that links to %s', async (_what, link) => {
+    const { graph, paths } = recording(() => ({ value: [good], '@odata.nextLink': link }));
+    await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
+    expect(paths).toEqual(['/me/mailFolders']);
+  });
+
+  it('refuses an alias that replays the first page and then ends, rather than send the list short', async () => {
+    const alias = `https://graph.microsoft.com/v1.0/users/${OWNER}/mailFolders`;
+    const { graph, paths } = recording((path) => (path === '/me/mailFolders'
+      ? { value: [{ ...good, id: 'a' }], '@odata.nextLink': alias }
+      : { value: [{ ...good, id: 'a' }] }));
+    await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
+    expect(paths).toEqual(['/me/mailFolders']);
+  });
+
+  it('refuses a skip that goes back, and a skip token it already followed', async () => {
+    const back = recording((path) => {
+      if (path === '/me/mailFolders') return { value: [good, { ...good, id: 'b' }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=2' };
+      return { value: [{ ...good, id: 'c' }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders?$skip=1' };
+    });
+    await expect(listMailSources(back.graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
+    expect(back.paths).toHaveLength(2);
+    const token = 'https://graph.microsoft.com/v1.0/me/mailFolders?$skiptoken=abc';
+    const again = recording((path) => ({ value: [{ ...good, id: path }], '@odata.nextLink': path === '/me/mailFolders' ? token : `${token}&$top=100` }));
+    await expect(listMailSources(again.graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).rejects.toMatchObject({ reason: 'graph-malformed' });
+    expect(again.paths).toEqual(['/me/mailFolders', token]);
+  });
+
+  it('follows skip tokens and skips that move forward', async () => {
+    const { graph } = recording((path) => {
+      if (path === '/me/mailFolders') return { value: [{ ...good, id: 'a' }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders?$skiptoken=p2' };
+      if (path.endsWith('p2')) return { value: [{ ...good, id: 'b' }], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders?$top=100&$skip=2' };
+      return { value: [{ ...good, id: 'c' }] };
+    });
+    expect(await listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 50_000 })).toEqual({ overLimit: false, folderIds: ['a', 'b', 'c'] });
+  });
+
   it('refuses a walk past its page bound, even when every link is new', async () => {
-    const { graph, paths } = recording((_path, n) => ({ value: [], '@odata.nextLink': `https://graph.microsoft.com/v1.0/me/mailFolders?skip=${n}` }));
+    const { graph, paths } = recording((_path, n) => ({ value: [], '@odata.nextLink': `https://graph.microsoft.com/v1.0/me/mailFolders?$skiptoken=t${n}` }));
     await expect(listMailSources(graph as never, { tenantId: TENANT, ownerId: OWNER, bounds, limit: 1 })).rejects.toMatchObject({ reason: 'graph-malformed' });
     expect(paths).toHaveLength(4);
   });
 
   it('runs the caller\'s check before every page, and requests no page after the check refuses', async () => {
-    const { graph, paths } = recording((_path, n) => ({ value: [{ ...good, id: `f${n}` }], '@odata.nextLink': `https://graph.microsoft.com/v1.0/me/mailFolders?skip=${n}` }));
+    const { graph, paths } = recording((_path, n) => ({ value: [{ ...good, id: `f${n}` }], '@odata.nextLink': `https://graph.microsoft.com/v1.0/me/mailFolders?$skip=${n}` }));
     let checks = 0;
     const stop = new Error('hold over');
     const beforePage = async () => {
