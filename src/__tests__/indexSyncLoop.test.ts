@@ -41,7 +41,7 @@ import { GrantRefused } from '../services/indexGrants/config.js';
 import type { CheckOutcome, ReadOutcome } from '../services/indexBatch.js';
 import type { SwitchState, WalkScope, WalkVerdict } from '../services/indexSync/control.js';
 import { newLoopState, SyncLoop, SWITCHED_OFF_WAIT_MS, UNAVAILABLE_WAIT_MS, type LoopHooks } from '../services/indexSync/loop.js';
-import { describeRead, newTagState, type SyncTagRead } from '../services/indexSync/tags.js';
+import { describeRead, entriesFor, keepVersion, KEPT_VERSIONS, newTagState, type SyncTagRead } from '../services/indexSync/tags.js';
 import { PRESENCE_FOLDERS, processWork, type MailboxSession, type SyncDeps, type WorkResult } from '../services/indexSync/work.js';
 import { RETRY_AFTER_MAX_MS, WriterClient, type PartitionRef, type TagVersion, type Work } from '../services/indexSync/writer.js';
 import { INDEX_PROTOCOL_VERSION } from '../services/meaningBackend.js';
@@ -182,6 +182,7 @@ class FakeIndex {
       const items = body.items as Array<{ outcome: string }>;
       return this.answer({ confirmed: items.filter((i) => i.outcome === 'allowed').length, removed: items.filter((i) => i.outcome === 'removed').length });
     }
+    if (call === 'pinned_list_lost') return this.answer({});
     if (call === 'presence') {
       const items = body.items as Array<{ source: unknown; itemId: string }>;
       p.presenceDue = false;
@@ -797,9 +798,10 @@ describe('the tag list', () => {
     await processWork(await dueWork(r), r.deps, state);
     const writes = r.index.callsFor(o, 'write').map((w) => w.body);
     expect(writes[0].listUpdate).toMatchObject({ replaces: null });
-    expect(writes[0].tags).toEqual({ version: null, entries: [] });
+    // A mailbox write carries the whole list for name matching.
+    expect(writes[0].tags).toEqual({ version: null, entries });
     expect(writes[1].listUpdate).toBeUndefined();
-    expect(writes[1].tags).toEqual({ version: { number: 1, digest: expect.any(String) }, entries: [] });
+    expect(writes[1].tags).toEqual({ version: { number: 1, digest: expect.any(String) }, entries });
     expect(state.lastAccepted).toEqual(r.index.newest);
   });
 
@@ -857,18 +859,97 @@ describe('the tag list', () => {
     expect(state.lastAccepted).toEqual({ number: 7, digest: 'older-list-digest-aaaa' });
   });
 
-  it('a pinned walk carries exactly the pinned version and no update', async () => {
+  it('a stale refusal reads the list again, and the replacement and the page carry the list as it reads now', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o);
+    r.index.newest = { number: 7, digest: 'older-list-digest-aaaa' };
+    const renamed = [{ ...entries[0], name: 'Project Larch 2027' }];
+    r.tags.value = describeRead(entries, KEY);
+    let reads = 0;
+    const read = r.deps.readTags;
+    r.deps.readTags = async () => {
+      reads += 1;
+      return read();
+    };
+    // The list changes after the first write was sent and before its refusal comes back.
+    r.index.intercept = (c) => {
+      if (c === 'write' && reads === 1) r.tags.value = describeRead(renamed, KEY);
+      return undefined;
+    };
+    const state = newTagState();
+    expect((await processWork(await dueWork(r), r.deps, state)).outcome).toBe('done');
+    expect(reads).toBe(2);
+    const writes = r.index.callsFor(o, 'write').map((w) => w.body);
+    const [refused, again] = writes as Array<{ listUpdate: { digest: string; replaces: TagVersion | null }; tags: unknown; cursor: string }>;
+    expect(again.listUpdate.replaces).toEqual({ number: 7, digest: 'older-list-digest-aaaa' });
+    expect(again.listUpdate.digest).not.toBe(refused.listUpdate.digest);
+    expect(again.tags).toEqual({ version: null, entries: renamed });
+    expect(again.cursor).toBe(refused.cursor);
+  });
+
+  it('a stale refusal whose second read can\'t be read whole ends the work', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o);
+    r.index.newest = { number: 7, digest: 'older-list-digest-aaaa' };
+    r.tags.value = describeRead(entries, KEY);
+    r.index.intercept = (c) => {
+      if (c === 'write') r.tags.value = { kind: 'unavailable', reason: 'read_failed' };
+      return undefined;
+    };
+    expect(await processWork(await dueWork(r), r.deps, newTagState())).toEqual({ outcome: 'dropped', why: 'tags:unavailable' });
+    expect(r.index.callsFor(o, 'write')).toHaveLength(1);
+  });
+
+  it('a pinned walk tags with the list kept for its version, and sends a changed list as an update at the pinned version', async () => {
+    const r = rig();
+    const o = owner(1);
+    add(r, o, { a: ['m1'], b: ['m2'] });
+    r.tags.value = describeRead(entries, KEY);
+    const state = newTagState();
+    await processWork(await dueWork(r), r.deps, state);
+    const pinned = r.index.newest!;
+    expect(state.kept.get(pinned.number)).toEqual({ digest: pinned.digest, entries });
+    const renamed = [{ ...entries[0], name: 'Project Larch 2027' }];
+    r.tags.value = describeRead(renamed, KEY);
+    r.index.partitions.get(o)!.pinned = pinned;
+    r.clock.now += 700_000;
+    r.index.calls.length = 0;
+    expect((await processWork(await dueWork(r), r.deps, state)).outcome).toBe('done');
+    const writes = r.index.callsFor(o, 'write').map((w) => w.body);
+    expect(writes.length).toBeGreaterThan(1);
+    expect(writes.every((w) => JSON.stringify(w.tags) === JSON.stringify({ version: pinned, entries }))).toBe(true);
+    expect(writes[0].listUpdate).toMatchObject({ replaces: pinned });
+    expect(writes.slice(1).every((w) => w.listUpdate === undefined)).toBe(true);
+    // The new version is kept too, for a walk pinned to it.
+    expect(state.lastAccepted).toMatchObject({ number: pinned.number + 1 });
+    expect(state.kept.get(pinned.number + 1)?.entries).toEqual(renamed);
+  });
+
+  it('a pinned walk whose list is gone, and reads as another version now, says so and writes nothing', async () => {
     const r = rig();
     const o = owner(1);
     const pinned = { number: 4, digest: 'pinned-version-digest' };
     add(r, o, undefined, { pinned });
     r.index.newest = { number: 6, digest: 'newer-version-digest-x' };
     r.tags.value = describeRead(entries, KEY);
-    await processWork(await dueWork(r), r.deps, newTagState());
-    const writes = r.index.callsFor(o, 'write').map((w) => w.body);
-    expect(writes).toHaveLength(1);
-    expect(writes[0].tags).toEqual({ version: pinned, entries: [] });
-    expect(writes[0].listUpdate).toBeUndefined();
+    expect(await processWork(await dueWork(r), r.deps, newTagState())).toEqual({ outcome: 'dropped', why: 'pinned_list_lost' });
+    expect(r.index.callsFor(o, 'write')).toEqual([]);
+    const lost = r.index.callsFor(o, 'pinned_list_lost');
+    expect(lost).toHaveLength(1);
+    expect(lost[0].body.pinned).toEqual(pinned);
+  });
+
+  it('a mailbox write carries the whole list, a site write none', () => {
+    expect(entriesFor({ kind: 'mailbox', owner: owner(1) }, entries)).toEqual(entries);
+    expect(entriesFor({ kind: 'site', site: 'contoso.sharepoint.com,1,2' }, entries)).toEqual([]);
+  });
+
+  it('keeps the entries of the last few versions only', () => {
+    const state = newTagState();
+    for (let n = 1; n <= KEPT_VERSIONS + 2; n++) keepVersion(state, { number: n, digest: `digest-${n}-aaaaaaaaaa` }, []);
+    expect([...state.kept.keys()]).toEqual(Array.from({ length: KEPT_VERSIONS }, (_, i) => i + 3));
   });
 
   it('a list that can\'t be read whole writes nothing, and the check pass still runs', async () => {
@@ -974,7 +1055,14 @@ describe('a hold that ends before the source list\'s own deadline', () => {
 
 describe('a pinned pass', () => {
   const entries = [{ number: 1, name: 'Project Larch', otherNames: [], type: 'deal', description: '' }];
-  const pinned = { number: 4, digest: 'pinned-version-digest' };
+  const listed = describeRead(entries, KEY);
+  // Pinned to the list as it reads, which the index accepted from this process before the pass.
+  const pinned = { number: 4, digest: listed.kind === 'list' ? listed.digest : '' };
+  function pinnedState(): ReturnType<typeof newTagState> {
+    const state = newTagState();
+    state.lastAccepted = pinned;
+    return state;
+  }
   /** Each change feed page takes three minutes, so a hold has room for three. */
   const PAGE_MS = 180_000;
 
@@ -1018,7 +1106,7 @@ describe('a pinned pass', () => {
     const results: WorkResult[] = [];
     while (!ended() && results.length < max) {
       const work = await dueWork(r);
-      results.push(await processWork(work, r.deps, newTagState()));
+      results.push(await processWork(work, r.deps, pinnedState()));
       r.clock.now = Date.parse(work.heldUntil) + 1;
     }
     return { leases: results.length, results };
@@ -1067,8 +1155,9 @@ describe('a pinned pass', () => {
     const r = rig();
     const o = owner(1);
     const box = paged(r, o, { inbox: 5 });
+    r.tags.value = listed;
     const first = await dueWork(r);
-    await processWork(first, r.deps, newTagState());
+    await processWork(first, r.deps, pinnedState());
     expect(r.walks).toHaveLength(1);
 
     // An index that doesn't hand back the pass's cursors would restart the walk on every lease.
@@ -1077,7 +1166,7 @@ describe('a pinned pass', () => {
     r.walkVerdict.value = 'wait';
     box.reads.length = 0;
     const writesBefore = r.index.callsFor(o, 'write').length;
-    await processWork(await dueWork(r), r.deps, newTagState());
+    await processWork(await dueWork(r), r.deps, pinnedState());
     expect(r.walks).toHaveLength(2);
     expect(box.reads.filter((x) => x.startsWith('changes:'))).toEqual([]);
     expect(r.index.callsFor(o, 'write')).toHaveLength(writesBefore);

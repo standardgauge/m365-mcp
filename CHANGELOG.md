@@ -508,6 +508,16 @@ forward on its image alone.
 
 ### Changed
 
+- The sync loop's mailbox writes carry the whole tag list for name matching,
+  where they carried no entries, so mail is tagged by name. The index stores
+  only entry numbers, and a question can filter only by entries the asker can
+  open; its database does record that a person's mail mentions a name whose
+  entry they can't open ([docs/index-sync.md](docs/index-sync.md#tags)). After
+  a stale refusal the loop reads the list again rather than resending the one
+  read at the start of the work. A walk pinned to a version tags with the list
+  kept for that version, and tells the index with `pinned_list_lost` when it no
+  longer holds it and the list reads as another version.
+
 - Index contract `6.1.1` (`INDEX_PROTOCOL_VERSION`), for `find`, `forget`,
   the console's calls and the sync loop. The index's contract kit is copied
   unedited into `src/contract/` and a test holds the copy and the version to
