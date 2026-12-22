@@ -68,7 +68,7 @@ param vnetAddressPrefix string = '10.40.0.0/16'
 @description('Infrastructure subnet for the environment, inside vnetAddressPrefix. A Consumption-only environment needs a /23 or larger.')
 param infrastructureSubnetPrefix string = '10.40.0.0/23'
 
-@description('Add three subnets for a companion service run beside this server in the same virtual network: one for its own Container Apps environment, one delegated to Azure Database for PostgreSQL flexible server and one for private endpoints, with security rules on the first. Off by default. Needs zoneRedundant, because the virtual network exists only then. The companion service\'s own templates take the subnet ids the <appName>-companion-subnets deployment outputs (docs/zone-redundancy.md, Subnets for a companion service).')
+@description('Add four subnets for a companion service run beside this server in the same virtual network: one for its own Container Apps environment, one delegated to Azure Database for PostgreSQL flexible server, one for private endpoints and one for a backup-age check\'s environment, with security rules on the first and the fourth. Off by default. Needs zoneRedundant, because the virtual network exists only then. The companion service\'s own templates take the subnet ids the <appName>-companion-subnets deployment outputs (docs/zone-redundancy.md, Subnets for a companion service).')
 param companionSubnets bool = false
 
 @description('The companion service\'s Container Apps environment subnet, inside vnetAddressPrefix. Used only when companionSubnets is true. Delegated to Microsoft.App/environments for a workload profiles environment, which needs a /27 or larger.')
@@ -79,6 +79,9 @@ param companionDatabaseSubnetPrefix string = '10.40.2.0/24'
 
 @description('The companion service\'s private endpoint subnet, inside vnetAddressPrefix. Used only when companionSubnets is true.')
 param companionPrivateEndpointSubnetPrefix string = '10.40.3.0/24'
+
+@description('The companion service\'s backup-age check environment subnet, inside vnetAddressPrefix. Used only when companionSubnets is true. Delegated to Microsoft.App/environments for a workload profiles environment, which needs a /27 or larger.')
+param companionBackupCheckSubnetPrefix string = '10.40.6.0/27'
 
 @description('Also deploy the sync-only copy: the same image as a second Container App with MCP_RUN_MODE=sync, no address, only the index grant settings, and managed identities of its own, which this app never gets (docs/sync-copy.md). Off by default; with it off nothing here changes.')
 param syncCopy bool = false
@@ -139,7 +142,9 @@ var companionSubnetsActive = companionSubnets ? (zoneRedundant ? true : fail('co
 var companionEnvironmentSubnetName = 'companion-apps'
 var companionDatabaseSubnetName = 'companion-database'
 var companionPrivateEndpointSubnetName = 'companion-private-endpoints'
+var companionBackupCheckSubnetName = 'companion-backup-check'
 var companionNsgName = '${appName}-companion-nsg'
+var companionBackupCheckNsgName = '${appName}-companion-backup-check-nsg'
 
 // Startup, readiness and liveness probes against GET /health on the container
 // port. Kept in probes.json rather than inline because the deploy workflow
@@ -378,6 +383,10 @@ module companionNetwork 'companion-subnets.bicep' = if (companionSubnetsActive) 
     databaseSubnetPrefix: companionDatabaseSubnetPrefix
     privateEndpointSubnetName: companionPrivateEndpointSubnetName
     privateEndpointSubnetPrefix: companionPrivateEndpointSubnetPrefix
+    backupCheckNsgName: companionBackupCheckNsgName
+    registryEndpointGroupName: '${appName}-companion-registry-endpoint'
+    backupCheckSubnetName: companionBackupCheckSubnetName
+    backupCheckSubnetPrefix: companionBackupCheckSubnetPrefix
   }
 }
 
@@ -423,13 +432,32 @@ var companionSubnetList = companionSubnetsActive ? [
       addressPrefix: companionPrivateEndpointSubnetPrefix
     }
   }
+  {
+    // The backup-age check's own environment, also workload profiles, behind
+    // a security group of its own (companion-subnets.bicep).
+    name: companionBackupCheckSubnetName
+    properties: {
+      addressPrefix: companionBackupCheckSubnetPrefix
+      networkSecurityGroup: {
+        id: resourceId('Microsoft.Network/networkSecurityGroups', companionBackupCheckNsgName)
+      }
+      delegations: [
+        {
+          name: 'container-apps-environments'
+          properties: {
+            serviceName: 'Microsoft.App/environments'
+          }
+        }
+      ]
+    }
+  }
 ] : []
 
 // ── Virtual network (zone-redundant option only) ──────────────────────────────
 // Created only when zoneRedundant is true: Azure allows a zone-redundant
 // environment only inside a virtual network. The environment takes one /23
 // (Consumption-only environments need that much). With companionSubnets the
-// network also carries a companion service's three subnets, declared above
+// network also carries a companion service's four subnets, declared above
 // (docs/zone-redundancy.md, Network layout). Declare any subnet here, not
 // beside the template: a re-run of this template sends the network's whole
 // subnet list and would try to remove one it does not know about.

@@ -35,7 +35,7 @@ for the figure and for what two replicas do to the per-address rate limits.
 | `infrastructureSubnetPrefix` | `10.40.0.0/23` | The environment's subnet, inside `vnetAddressPrefix`. |
 | `environmentName` | `<appName>-env` | Name of the environment. Changed only for the move. |
 | `containerAppName` | `<appName>` | Name of the Container App, its image repository in the registry, and its container. Changed only for the move. |
-| `companionSubnets` | `false` | Adds three subnets for a companion service, with security rules ([below](#subnets-for-a-companion-service)). Needs `zoneRedundant`. |
+| `companionSubnets` | `false` | Adds four subnets for a companion service, with security rules ([below](#subnets-for-a-companion-service)). Needs `zoneRedundant`. |
 
 With `zoneRedundant` true, `minReplicas` of 1 becomes 2; 2 and 3 are kept as
 given. Pass `minReplicas=3` to keep one replica per zone in a three-zone region.
@@ -83,6 +83,7 @@ Expected: `zoneRedundant` true, a subnet ID ending in
 | `10.40.2.0/24` | `companion-database`, with `companionSubnets` only; free otherwise |
 | `10.40.3.0/24` | `companion-private-endpoints`, with `companionSubnets` only; free otherwise |
 | `10.40.4.0/23` | `companion-apps`, with `companionSubnets` only; free otherwise |
+| `10.40.6.0/27` | `companion-backup-check`, with `companionSubnets` only; free otherwise |
 | the rest of the `/16` | Free |
 
 Without `companionSubnets` the templates create the first row only. They build
@@ -105,10 +106,16 @@ belongs to these templates, for the reason above, so they declare the
 companion's subnets and its security rules too, and the companion's own
 templates take the subnet ids and create no subnet or security rule.
 
+The fourth subnet is for one job of the companion's, a backup-age check that
+lists its database server's backups through Azure Resource Manager. It runs in
+an internal environment of its own, so the companion's main environment never
+gets a rule to the management API, whose service tag reaches every Azure
+subscription and not only yours.
+
 It is off by default. With it off, the templates deploy and output exactly what
 they did before it existed (`infra/snapshots/`, [below](#how-it-is-tested)).
 
-The security group and the subnet ids are in `infra/companion-subnets.bicep`, a
+The security groups and the subnet ids are in `infra/companion-subnets.bicep`, a
 module both templates deploy, as the deployment `<appName>-companion-subnets`,
 only with the option on. The subnets themselves stay in the templates' `vnet`
 resource, for the reason above. Bicep cannot declare an output only when an
@@ -117,14 +124,17 @@ template's; the template's own outputs are the same with the option on or off.
 
 | Parameter | Default | What it does |
 |---|---|---|
-| `companionSubnets` | `false` | Adds the three subnets and the security group. Needs `zoneRedundant=true`, because the network exists only then; asking for it without fails the deployment with a message saying so. |
+| `companionSubnets` | `false` | Adds the four subnets, the two security groups and the registry endpoint's application security group. Needs `zoneRedundant=true`, because the network exists only then; asking for it without fails the deployment with a message saying so. |
 | `companionEnvironmentSubnetPrefix` | `10.40.4.0/23` | The companion's Container Apps environment. Delegated to `Microsoft.App/environments`: a workload profiles environment ([why](#why-a-workload-profiles-environment)). It needs a `/27` or larger; the `/23` leaves room to scale. |
 | `companionDatabaseSubnetPrefix` | `10.40.2.0/24` | Delegated to `Microsoft.DBforPostgreSQL/flexibleServers`, for a PostgreSQL flexible server with private access. |
 | `companionPrivateEndpointSubnetPrefix` | `10.40.3.0/24` | The companion's private endpoints: its storage, its registry, its models. |
+| `companionBackupCheckSubnetPrefix` | `10.40.6.0/27` | The backup-age check's Container Apps environment. Delegated to `Microsoft.App/environments`, a workload profiles environment like the companion's; a `/27` is the smallest Azure takes and enough for one job. |
 
 The module deployment outputs `environmentSubnetId`, `databaseSubnetId`,
-`privateEndpointSubnetId` and `networkSecurityGroupId`. The companion's own
-deployment reads them:
+`privateEndpointSubnetId`, `networkSecurityGroupId`, `backupCheckSubnetId`,
+`backupCheckNetworkSecurityGroupId` and
+`registryEndpointApplicationSecurityGroupId`. The companion's own deployment
+reads them:
 
 ```bash
 az deployment group show -g "$RG" -n m365-mcp-companion-subnets \
@@ -171,6 +181,45 @@ reach Microsoft Graph, and the companion must not.
 | Out | 180 | Allow port 53 to `168.63.129.16`, Azure DNS. |
 | Out | 4096 | Deny everything else: no other internet, no Microsoft Graph, nothing else in the network. |
 
+### The backup-age check's rules
+
+A second network security group, `<appName>-companion-backup-check-nsg`, on
+the `companion-backup-check` subnet. The job has no ingress, and the only place
+in the network it reaches is the companion registry's private endpoint, to pull
+its image.
+
+That endpoint's addresses are allocated when the companion's template creates
+it, after these templates have run, so the rule can't name them as a range.
+It names an application security group instead,
+`<appName>-companion-registry-endpoint`, which the module creates and outputs
+as `registryEndpointApplicationSecurityGroupId`. The companion's template puts
+its registry's private endpoint in that group, and the rule then matches that
+endpoint's addresses and nothing else in the private endpoint subnet. Until
+the endpoint joins, the check can't pull its image and never starts.
+
+| Direction | Priority | Rule |
+|---|---|---|
+| In | 110 | Allow anything from the subnet itself. The platform's traffic between its own nodes. |
+| In | 120 | Allow TCP 30000-32767 from `AzureLoadBalancer`. The platform's health probes. |
+| In | 4096 | Deny everything else, this server and the companion's environment included. |
+| Out | 100 | Deny anything to this server's subnet. |
+| Out | 101 | Deny anything to the companion's environment subnet. |
+| Out | 102 | Deny anything to the companion's database subnet. These three come first, so no later rule can open a route to them. |
+| Out | 110 | Allow anything within the subnet itself. |
+| Out | 120 | Allow TCP 443 to the registry endpoint's application security group. |
+| Out | 130 | Allow TCP 443 to `AzureResourceManager`, to list the database server's backups. No other subnet gets this tag. |
+| Out | 140 | Allow TCP 443 to `AzureActiveDirectory`: managed identity tokens. |
+| Out | 150 | Allow TCP 443 to `MicrosoftContainerRegistry`, where the platform's own images come from. |
+| Out | 160 | Allow TCP 443 to `AzureFrontDoor.FirstParty`, which that registry depends on. |
+| Out | 170 | Allow TCP 443 to `AzureMonitor`, for the environment's logs. |
+| Out | 180 | Allow port 53 to `168.63.129.16`, Azure DNS. |
+| Out | 4096 | Deny everything else: the companion's other private endpoints, the rest of the network and the rest of the internet. |
+
+The companion's environment can't reach this subnet either: its own group lets
+in only this server's subnet and lets out nothing here.
+
+### Elsewhere in the network
+
 This server's own subnet gets no security group, and nothing about this
 server's environment or app changes. The database and private endpoint
 subnets carry no security group either: what reaches them is held by the
@@ -191,6 +240,11 @@ The templates are checked offline; none of this has run in Azure yet.
   signing keys, and nothing else on the internet.
 - That the deployment fails, with the message, when `companionSubnets` is set
   without `zoneRedundant`.
+- That the backup-age check's environment pulls its image through the
+  registry's private endpoint once that endpoint is in the application security
+  group, reaches Azure Resource Manager, and reaches nothing else. A security
+  rule naming an application security group whose member is a private endpoint
+  is supported, but this one hasn't been watched working.
 - That re-running the templates with the option on, after the companion has put
   its database and endpoints in the subnets, changes nothing.
 
@@ -200,15 +254,16 @@ The templates are checked offline; none of this has run in Azure yet.
 for every option at its default, for `zoneRedundant` alone and for
 `companionSubnets`. CI fails when a template no longer evaluates to its
 snapshot, and `src/__tests__/companionSubnetsInvariant.test.ts` reads them:
-the rules with the option on, every flow above allowed or denied as the table
-says (`AzureCloud`, Event Hubs and NTP among the denied), the environment
-subnet's delegation, and, with it off, no security group, no extra subnet and
+the rules with the option on, every flow above allowed or denied as the two
+tables say (`AzureCloud`, Event Hubs and NTP among the denied, and the
+backup-age check's route to any private endpoint but the registry's), both
+environment subnets' delegation, and, with it off, no security group, no extra subnet and
 the same output keys as with every option at its default. It also checks that
 taking the option's additions back out of the "on" snapshot leaves the "off"
 one exactly, outputs included. `infra/snapshots/companion-subnets` evaluates the
 module on its own, because a template's snapshot does not carry a module's
 outputs, and the test checks its security group is the one the templates
-deploy and its outputs are the subnet ids.
+deploy and its outputs are the subnet and group ids.
 
 ## Moving an existing install
 
