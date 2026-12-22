@@ -37,7 +37,9 @@ import { newLoopState, SyncLoop, type LoopHooks, type LoopState } from '../servi
 import { sendCheckAsks, type CheckAskQueue } from '../services/indexSync/checkNow.js';
 import { planCheckAsks, type AskSettlement, type CheckTarget } from '../services/indexChanges/checkAsks.js';
 import { describeRead } from '../services/indexSync/tags.js';
-import type { MailboxSession, SyncDeps } from '../services/indexSync/work.js';
+import type { MailboxSession, SiteWorkSession, SyncDeps } from '../services/indexSync/work.js';
+import type { ChangeWindow } from '../services/changeFeed/recentMail.js';
+import { SiteRefused } from '../services/siteIndex/config.js';
 import { WRITER_LIMITS, WriterClient, type ItemRef, type SyncCall } from '../services/indexSync/writer.js';
 import { INDEX_PROTOCOL_VERSION } from '../services/meaningBackend.js';
 
@@ -109,9 +111,12 @@ function grantKey(ref: PartitionRef): string {
   return ref.kind === 'mailbox' ? `mailbox:${ref.owner}` : `site:${ref.site}`;
 }
 
-/** Mail only: this build's loop reads no site, so a site's items are kept only for the harness to touch. */
+/**
+ * Mailboxes and sites alike: each partition, by its grant key, holds its
+ * sources (a mailbox's folders, a site's drives), each holding its items.
+ */
 class Tenant {
-  /** By owner, then folder, then item id. */
+  /** By grant key, then folder or drive, then item id. */
   private readonly mail = new Map<string, Map<string, Map<string, Item>>>();
   /** Each folder's log of changed item ids, and whether the feed reported them. */
   private readonly logs = new Map<string, Array<{ itemId: string; hidden: boolean }>>();
@@ -128,17 +133,21 @@ class Tenant {
   private handleCount = 0;
 
   constructor(fixture: Fixture) {
-    for (const box of fixture.mailboxes) {
+    const partitions = [
+      ...fixture.mailboxes.map((box) => ({ key: grantKey({ kind: 'mailbox', owner: box.owner }), sources: box.folders.map((f) => ({ id: f.folderId, items: f.items })) })),
+      ...fixture.sites.map((site) => ({ key: grantKey({ kind: 'site', site: site.site }), sources: site.drives.map((d) => ({ id: d.driveId, items: d.items })) })),
+    ];
+    for (const part of partitions) {
       const folders = new Map<string, Map<string, Item>>();
-      for (const f of box.folders) {
+      for (const f of part.sources) {
         const items = new Map<string, Item>();
         for (const it of f.items) {
-          items.set(it.itemId, { itemId: it.itemId, folderId: f.folderId, itemDate: it.itemDate, names: { ...it.names }, labels: new Set(it.labels), chunks: [...it.chunks], version: 1, changedAt: Date.parse(it.itemDate), deleted: false, transient: false, textless: null });
+          items.set(it.itemId, { itemId: it.itemId, folderId: f.id, itemDate: it.itemDate, names: { ...it.names }, labels: new Set(it.labels), chunks: [...it.chunks], version: 1, changedAt: Date.parse(it.itemDate), deleted: false, transient: false, textless: null });
         }
-        folders.set(f.folderId, items);
-        this.logs.set(`${box.owner}|${f.folderId}`, []);
+        folders.set(f.id, items);
+        this.logs.set(`${part.key}|${f.id}`, []);
       }
-      this.mail.set(box.owner, folders);
+      this.mail.set(part.key, folders);
     }
     this.tags = fixture.tags === null ? null : new Map(fixture.tags.map((t) => [t.number, t]));
   }
@@ -153,20 +162,19 @@ class Tenant {
     return true;
   }
 
-  /** The item a harness call names, or undefined for a site's, which the loop never reads. */
-  find(at: ItemAt): Item | undefined {
-    if (at.grant.kind !== 'mailbox' || at.source.kind !== 'mail_folder') return undefined;
-    const item = this.item(at.grant.owner, at.source.folderId, at.itemId);
+  /** The item a harness call names. */
+  find(at: ItemAt): Item {
+    const source = at.source.kind === 'mail_folder' ? at.source.folderId : at.source.driveId;
+    const item = this.item(grantKey(at.grant), source, at.itemId);
     if (!item) throw new Error('no such item in the fixture');
     return item;
   }
 
   touch(at: ItemAt, change: (item: Item) => void): void {
     const item = this.find(at);
-    if (!item || at.grant.kind !== 'mailbox') return;
     change(item);
     item.changedAt = this.now;
-    this.logs.get(`${at.grant.owner}|${item.folderId}`)?.push({ itemId: item.itemId, hidden: this.silent });
+    this.logs.get(`${grantKey(at.grant)}|${item.folderId}`)?.push({ itemId: item.itemId, hidden: this.silent });
   }
 
   block(label: string): void {
@@ -174,14 +182,14 @@ class Tenant {
     this.revision += 1;
   }
 
-  addFolders(owner: string, count: number): void {
-    const folders = this.mail.get(owner);
+  addSources(key: string, count: number): void {
+    const folders = this.mail.get(key);
     if (!folders) return;
     const existing = folders.size;
     for (let i = 0; i < count; i++) {
-      const folderId = `folder-added-${existing + i}`;
+      const folderId = `source-added-${existing + i}`;
       folders.set(folderId, new Map());
-      this.logs.set(`${owner}|${folderId}`, []);
+      this.logs.set(`${key}|${folderId}`, []);
     }
   }
 
@@ -190,27 +198,51 @@ class Tenant {
   }
 
   session(owner: string, optIn: number): MailboxSession {
-    const folders = (): Map<string, Map<string, Item>> => this.mail.get(owner) ?? new Map();
+    const r = this.reader(grantKey({ kind: 'mailbox', owner }));
     return {
       grantId: `grant-${owner}`,
       ownerId: owner,
       optInNumber: optIn,
       listFolders: async (limit, beforePage) => {
         await beforePage?.();
-        const ids = [...folders().keys()];
+        const ids = r.ids();
         return ids.length > limit ? { overLimit: true } : { overLimit: false, folderIds: ids };
       },
-      readChanges: async (folder, cursor, pageSize = LIMITS.batchItems): Promise<ChangePage> => {
-        const log = this.logs.get(`${owner}|${folder.folderId}`) ?? [];
+      readChanges: (folder, cursor, pageSize) => r.readChanges(folder.folderId, cursor, pageSize),
+      batchRead: async (folder, ids) => r.batchRead(folder.folderId, ids),
+      batchCheck: async (folder, ids) => r.batchCheck(folder.folderId, ids),
+      recentItems: async (folder, window, top) => r.recentItems(folder.folderId, window, top),
+    };
+  }
+
+  /** A chosen site as the site identity reads it: its drives, the feed, the batch read and check. */
+  siteSession(site: string, optIn: number): SiteWorkSession {
+    const r = this.reader(grantKey({ kind: 'site', site }));
+    return {
+      siteId: site,
+      optInNumber: optIn,
+      driveIds: r.ids(),
+      readChanges: (drive, cursor, pageSize) => r.readChanges(drive.driveId, cursor, pageSize),
+      batchRead: async (drive, ids) => r.batchRead(drive.driveId, ids),
+      batchCheck: async (drive, ids) => r.batchCheck(drive.driveId, ids),
+    };
+  }
+
+  private reader(owner: string) {
+    const folders = (): Map<string, Map<string, Item>> => this.mail.get(owner) ?? new Map();
+    return {
+      ids: () => [...folders().keys()],
+      readChanges: async (folderId: string, cursor: string | undefined, pageSize: number = LIMITS.batchItems): Promise<ChangePage> => {
+        const log = this.logs.get(`${owner}|${folderId}`) ?? [];
         let pending: FeedChange[];
         let position: number;
         if (cursor === undefined) {
           // From the start: every item there now, as Graph's delta lists it. Policy is the batch read's.
-          pending = [...(folders().get(folder.folderId)?.values() ?? [])].filter((i) => !i.deleted).map((i) => ({ id: i.itemId, change: 'upsert' }));
+          pending = [...(folders().get(folderId)?.values() ?? [])].filter((i) => !i.deleted).map((i) => ({ id: i.itemId, change: 'upsert' }));
           position = log.length;
         } else {
           const h = this.handles.get(cursor);
-          if (!h || h.owner !== owner || h.folderId !== folder.folderId) throw new ChangeFeedRefused('cursor-invalid', 'not a handle for this grant and folder');
+          if (!h || h.owner !== owner || h.folderId !== folderId) throw new ChangeFeedRefused('cursor-invalid', 'not a handle for this grant and folder');
           if (h.expired || (h.successorUsedAt !== null && this.now - h.successorUsedAt > GRACE_MS)) throw new ChangeFeedRefused('cursor-expired', 'expired');
           const before = h.predecessor ? this.handles.get(h.predecessor) : undefined;
           if (before && before.successorUsedAt === null) before.successorUsedAt = this.now;
@@ -219,18 +251,18 @@ class Tenant {
             position = h.position;
           } else {
             const touched = new Set(log.slice(h.position).filter((e) => !e.hidden).map((e) => e.itemId));
-            pending = [...touched].map((id) => ({ id, change: this.item(owner, folder.folderId, id)?.deleted ? 'removed' : 'upsert' }));
+            pending = [...touched].map((id) => ({ id, change: this.item(owner, folderId, id)?.deleted ? 'removed' : 'upsert' }));
             position = log.length;
           }
         }
         const rest = pending.slice(pageSize);
-        const handle = `cf-${createHash('sha256').update(`${owner}|${folder.folderId}|${++this.handleCount}`).digest('hex').slice(0, 24)}`;
-        this.handles.set(handle, { owner, folderId: folder.folderId, position, pending: rest, predecessor: cursor ?? null, successorUsedAt: null, expired: false });
+        const handle = `cf-${createHash('sha256').update(`${owner}|${folderId}|${++this.handleCount}`).digest('hex').slice(0, 24)}`;
+        this.handles.set(handle, { owner, folderId: folderId, position, pending: rest, predecessor: cursor ?? null, successorUsedAt: null, expired: false });
         return { changes: pending.slice(0, pageSize), cursor: handle, complete: rest.length === 0, policyRevision: this.revision };
       },
-      batchRead: async (folder, ids) =>
+      batchRead: (folderId: string, ids: readonly string[]) =>
         ids.map((itemId): ReadOutcome => {
-          const item = this.item(owner, folder.folderId, itemId);
+          const item = this.item(owner, folderId, itemId);
           if (!this.allowed(item)) return { itemId, outcome: 'removed' };
           if (item.transient) return { itemId, outcome: 'try_again', reason: 'throttled' };
           const base = { itemId, outcome: 'changed' as const, contentVersion: `v${item.version}`, itemDate: item.itemDate, names: { ...item.names } };
@@ -238,13 +270,13 @@ class Tenant {
           if (item.textless !== null) return { ...base, chunks: [] };
           return { ...base, chunks: item.chunks.map((text, number) => ({ number, text })) };
         }),
-      batchCheck: async (folder, ids) =>
+      batchCheck: (folderId: string, ids: readonly string[]) =>
         ids.map((itemId): CheckOutcome => {
-          const item = this.item(owner, folder.folderId, itemId);
+          const item = this.item(owner, folderId, itemId);
           if (!this.allowed(item)) return { itemId, outcome: 'removed' };
           return item.transient ? { itemId, outcome: 'try_again', reason: 'throttled' } : { itemId, outcome: 'allowed' };
         }),
-      recentItems: async (folder, window, top) => {
+      recentItems: (folderId: string, window: ChangeWindow, top: number) => {
         // The scripted index holds every work until HELD_UNTIL, so the loop's clock starts each step at
         // the same time and can't follow the tenant's. The window is the loop's, moved by however far
         // the harness has moved the tenant's clock, as Graph would read it on one clock.
@@ -252,7 +284,7 @@ class Tenant {
         const after = Date.parse(window.changedAfter) + shift;
         const before = Date.parse(window.changedBefore) + shift;
         // Ids only, newest change first, as the listing asks Graph. Policy is the batch read's.
-        return [...(folders().get(folder.folderId)?.values() ?? [])]
+        return [...(folders().get(folderId)?.values() ?? [])]
           .filter((i) => !i.deleted && i.changedAt >= after && i.changedAt <= before)
           .sort((a, b) => b.changedAt - a.changedAt)
           .slice(0, top)
@@ -304,6 +336,14 @@ async function makeSide(fixture: Fixture): Promise<McpSide> {
       if (g.optIn !== optInNumber) throw new GrantRefused('opt-in-mismatch', 'another number');
       return tenant.session(ownerId, g.optIn);
     },
+    // What sites.ts checks before the cycle opens a site: chosen, within its lifetime, under the same number.
+    openSite: async (siteId, optInNumber) => {
+      const g = tenant.grants.get(grantKey({ kind: 'site', site: siteId }));
+      if (!g || g.ended) throw new SiteRefused('site-not-chosen', 'not chosen');
+      if (g.optIn !== optInNumber) throw new SiteRefused('opt-in-mismatch', 'another number');
+      return tenant.siteSession(siteId, g.optIn);
+    },
+    endedSites: async () => [...tenant.grants.entries()].filter(([k, g]) => g.ended && k.startsWith('site:')).map(([k]) => k.slice('site:'.length)),
     noteSucceeded: async () => undefined,
     recordIndexStop: async (ownerId) => {
       const g = tenant.grants.get(grantKey({ kind: 'mailbox', owner: ownerId }));
@@ -361,8 +401,7 @@ async function makeSide(fixture: Fixture): Promise<McpSide> {
       }),
     blockLabel: async (label) => tenant.block(label),
     failItemTransiently: async (at) => {
-      const item = tenant.find(at);
-      if (item) item.transient = true;
+      tenant.find(at).transient = true;
     },
     silenceFeed: async (on) => {
       tenant.silent = on;
@@ -385,9 +424,7 @@ async function makeSide(fixture: Fixture): Promise<McpSide> {
         i.textless = reason;
         i.version += 1;
       }),
-    addSources: async (ref, count) => {
-      if (ref.kind === 'mailbox') tenant.addFolders(ref.owner, count);
-    },
+    addSources: async (ref, count) => tenant.addSources(grantKey(ref), count),
     restart: async () => {
       loopState = newLoopState();
     },
@@ -420,26 +457,13 @@ async function makeSide(fixture: Fixture): Promise<McpSide> {
  * The m365-mcp cases this build doesn't pass, each with why. They run as
  * expected failures, so one that starts passing fails until it comes off.
  */
-const SITES = 'this build reads no site: a site\'s work is dropped (docs/index-sync.md, "Not built")';
-const NO_ENTRIES = 'a mailbox write carries no tag entries until it is decided how to learn which entries a person can open';
+const NO_ENTRIES = 'a mailbox write carries no tag entries until it is decided how to learn which entries a person can open, and a site write carries none either';
 const NOT_YET: ReadonlyMap<string, string> = new Map<string, string>([
-  ['sends a raised revision first and on everything after, walks past what the rule blocks, and checks it as removed', SITES],
-  // The mailbox half passes; the case goes on to a site.
-  ['answers one result per item it was handed, in order, and never confirms an id under a folder or drive it is not in', SITES],
-  ['writes each file under the drive it is in, when two drives of one site hold the same id, and never under the other', SITES],
-  ['never follows a handle it did not issue for that grant and that folder or drive: another source\'s, another grant\'s, or a URL', SITES],
-  ['sends with each write the tag list its grant\'s holder can open, and a rename keeps the number', `${NO_ENTRIES}; and ${SITES}`],
+  ['never follows a handle it did not issue for that grant and that folder or drive: another source\'s, another grant\'s, or a URL', 'the change feed refuses a handle it did not issue as invalid, and the loop then walks that source from the start, which writes it'],
+  ['sends with each write the tag list its grant\'s holder can open, and a rename keeps the number', NO_ENTRIES],
   ['after a stale refusal reads the list again and sends it as replacing the newest version the index named, before any other write', `the replacement describes the list read at the start of the work, not a new read; and ${NO_ENTRIES}`],
-  ['sends the text of the library columns named for tags with files, and none with mail', SITES],
-  ['sends an item it can read about but get no text from with its reason, and one policy refuses as removed, never with a reason', SITES],
-  // The mailbox half passes; the case goes on to a site's ended grant.
-  ['names every partition whose grant has ended each time it asks what is due', SITES],
+  ['sends the text of the library columns named for tags with files, and none with mail', 'the batch read reads no library column, so a file\'s write carries none'],
   ['walks pinned work from the start where no cursor is listed and carries on from one that is, with the list kept for its version, and says the list is lost when it can\'t read that version back', `no list is kept for a pinned version, so pinned_list_lost is never sent; and ${NO_ENTRIES}`],
-  ['sends one empty last part for a partition with nothing to walk, and writes nothing', SITES],
-  ['sends a list of 5,001 sources as two parts, in order, before any write', SITES],
-  ['sends a list of exactly 50,000 sources as 10 parts, and for 50,001 sends only the over-limit marker, writes nothing and keeps the grant', SITES],
-  // The check_now half passes; the case goes on to check a site's work.
-  ['marks a whole mailbox or site with one check_now naming no items, nothing for one without a live grant, and checks what due hands out as for any check', SITES],
   ['reads the newest record number from status when it shows the opt-in screen and sends that number when the person agrees, however the record has grown since; after a refusal for good it sends nothing until the screen is shown again, which reads the number again', 'the opt-in screen is the answering copy\'s console, not the sync loop, and is not wired to this harness'],
 ]);
 

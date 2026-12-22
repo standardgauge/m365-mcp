@@ -5,23 +5,27 @@
  * The index decides what is due and this server decides what may be read. In
  * order:
  *
- *  1. Only a mailbox is read. A site's work is dropped: this build has no
- *     reader for sites.
- *  2. The person's grant is opened with the opt-in number the index named.
- *     Opening checks this server's own stop record and the number before the
- *     refresh token is redeemed, and again before every operation, so a
- *     target stopped on this server, or one whose numbers disagree, is never
- *     read (indexGrants/grantUse.ts). Without a live grant carrying the same
- *     number, nothing is sent. A stop the index makes on its own is heard only
- *     as `target_stopped` on the next call, so it can cost the read already
- *     in flight, never one after the refusal (docs/index-sync.md, "What a
- *     stop guarantees").
- *  3. The whole list of folders the grant walks, after policy, goes to the
- *     index before anything else, within its time limit.
+ *  1. A mailbox is read through the person's grant, a chosen site through
+ *     the sync copy's own site identity, inside a sync cycle whose tripwire
+ *     and alert checks passed (siteIndex/siteUse.ts, through sites.ts).
+ *  2. The grant, or the chosen site, is opened with the opt-in number the
+ *     index named. A grant checks this server's own stop record and the
+ *     number before the refresh token is redeemed, and again before every
+ *     operation, so a target stopped on this server, or one whose numbers
+ *     disagree, is never read (indexGrants/grantUse.ts). A chosen site is
+ *     read only while it is chosen, within its lifetime, on the allow-list
+ *     and granted, under the number the console recorded when it was added,
+ *     checked again before every operation. Without a live grant or chosen
+ *     site carrying the same number, nothing is sent. A stop the index makes
+ *     on its own is heard only as `target_stopped` on the next call, so it
+ *     can cost the read already in flight, never one after the refusal
+ *     (docs/index-sync.md, "What a stop guarantees").
+ *  3. The whole list of folders, or of the site's drives, after policy, goes
+ *     to the index before anything else, within its time limit.
  *  4. The check pass: every item the index asked about is checked as the
- *     grant's owner, in groups of at most 20 in the order the index gave
- *     them, and each group's answers go back in one call.
- *  5. Each folder is followed from its cursor, or walked from the start when
+ *     grant's owner, or as the site identity, in groups of at most 20 in the
+ *     order the index gave them, and each group's answers go back in one call.
+ *  5. Each folder or drive is followed from its cursor, or walked from the start when
  *     the index gave none (counted against the full-resync cap), and each
  *     page goes to the index as clean chunks, with the tag list. Pinned work
  *     is no different: the index lists the cursors stored during the walk
@@ -32,7 +36,8 @@
  *     items that changed between an hour and 30 days ago, that policy allows
  *     and that have text go to the index as `presence`, which answers which
  *     of them it stores. A pick the loop couldn't make whole isn't sent: the
- *     check stays due and the next work makes it.
+ *     check stays due and the next work makes it. A site has no listing of
+ *     recent files yet, so a site's check stays due.
  *
  * Before every step that reads or sends, the loop checks that it is still
  * running, the firm-wide switch, the loop setting and the hold: it stops
@@ -48,6 +53,7 @@ import type { ChangeWindow } from '../changeFeed/recentMail.js';
 import type { MailSourceList } from '../changeFeed/mailSources.js';
 import { GrantRefused } from '../indexGrants/config.js';
 import type { CheckOutcome, ReadOutcome } from '../indexBatch.js';
+import { SiteRefused } from '../siteIndex/config.js';
 import type { SwitchState, WalkScope, WalkVerdict } from './control.js';
 import { mailboxEntries, type SyncTagRead, type TagState } from './tags.js';
 import type { CheckAskQueue } from './checkNow.js';
@@ -95,10 +101,30 @@ export interface MailboxSession {
   recentItems(folder: { folderId: string }, window: ChangeWindow, top: number): Promise<string[]>;
 }
 
+/** The part of a chosen site the loop uses. The real one is siteIndex/siteUse.ts's SiteSession, opened through sites.ts. */
+export interface SiteWorkSession {
+  readonly siteId: string;
+  /** The opt-in number the console recorded when the site was added. */
+  readonly optInNumber: number;
+  /** The site's own drives, as Graph listed them to the site identity in full. */
+  readonly driveIds: readonly string[];
+  readChanges(drive: { driveId: string }, cursor?: string, pageSize?: number): Promise<ChangePage>;
+  batchRead(drive: { driveId: string }, itemIds: readonly string[]): Promise<ReadOutcome[]>;
+  batchCheck(drive: { driveId: string }, itemIds: readonly string[]): Promise<CheckOutcome[]>;
+}
+
 export interface SyncDeps {
   writer: WriterClient;
   /** Opens the person's grant for the opt-in number the index named. Throws GrantRefused. */
   openGrant(ownerId: string, optInNumber: number): Promise<MailboxSession>;
+  /**
+   * Opens a chosen site for the opt-in number the index named, in a sync cycle
+   * that lasts at least until `until` (sites.ts). Throws SiteRefused. Absent,
+   * a site's work is not read.
+   */
+  openSite?(siteId: string, optInNumber: number, until: number): Promise<SiteWorkSession>;
+  /** Chosen sites whose lifetime has run out, which the index is told have ended. Absent, none. */
+  endedSites?(): Promise<string[]>;
   noteSucceeded(ownerId: string, grantId: string): Promise<void>;
   /** The index said the target is stopped at or before this record number. */
   recordIndexStop(ownerId: string, recordNumber: number): Promise<void>;
@@ -126,7 +152,7 @@ export type WorkResult =
   | { outcome: 'done'; written: number; checked: number; presence?: { asked: number; stored: number } }
   /** The switch, the setting, the hold or the loop stopping ended it part way. Nothing more was read. */
   | { outcome: 'halted'; why: 'switch' | 'disabled' | 'hold' | 'stopping' }
-  /** Nothing was read: no live grant with the same number, or a site. */
+  /** Nothing was read: no live grant or chosen site with the same number, or no site reader. */
   | { outcome: 'not_read'; why: string }
   /**
    * The index refused or couldn't take it; the work was dropped. With
@@ -143,6 +169,62 @@ class Halt extends Error {
 
 function partitionKey(p: PartitionRef): string {
   return p.kind === 'mailbox' ? `mailbox:${p.owner}` : `site:${p.site}`;
+}
+
+/** Why a grant or a chosen site refused, as a work's `why`, or null for any other error. */
+function refusedWhy(err: unknown): string | null {
+  if (err instanceof GrantRefused) return `grant:${err.reason}`;
+  if (err instanceof SiteRefused) return `site:${err.reason}`;
+  return null;
+}
+
+/**
+ * One partition's sources as the work reads them: a mailbox's folders through
+ * the grant, or a site's drives through the site identity. Each source is
+ * named by its id, folder or drive, and sourceRef says which.
+ */
+interface Reader {
+  sourceRef(id: string): SourceRef;
+  /** The id of a source of this partition's kind, or null for another kind. */
+  idOf(source: SourceRef): string | null;
+  listSources(limit: number, beforePage: () => Promise<void>): Promise<{ overLimit: true } | { overLimit: false; ids: string[] }>;
+  readChanges(id: string, cursor: string | undefined, pageSize: number): Promise<ChangePage>;
+  batchRead(id: string, itemIds: readonly string[]): Promise<ReadOutcome[]>;
+  batchCheck(id: string, itemIds: readonly string[]): Promise<CheckOutcome[]>;
+  /** Ids of items changed in the window, newest first. Null when the partition has no such listing. */
+  recentItems: ((id: string, window: ChangeWindow, top: number) => Promise<string[]>) | null;
+}
+
+function mailboxReader(session: MailboxSession): Reader {
+  return {
+    sourceRef: (folderId) => ({ kind: 'mail_folder', folderId }),
+    idOf: (source) => (source.kind === 'mail_folder' ? source.folderId : null),
+    async listSources(limit, beforePage) {
+      const list = await session.listFolders(limit, beforePage);
+      return list.overLimit ? { overLimit: true } : { overLimit: false, ids: list.folderIds };
+    },
+    readChanges: (folderId, cursor, pageSize) => session.readChanges({ folderId }, cursor, pageSize),
+    batchRead: (folderId, ids) => session.batchRead({ folderId }, ids),
+    batchCheck: (folderId, ids) => session.batchCheck({ folderId }, ids),
+    recentItems: (folderId, window, top) => session.recentItems({ folderId }, window, top),
+  };
+}
+
+function siteReader(session: SiteWorkSession): Reader {
+  return {
+    sourceRef: (driveId) => ({ kind: 'drive', driveId }),
+    idOf: (source) => (source.kind === 'drive' ? source.driveId : null),
+    async listSources(limit, beforePage) {
+      // The drives were listed in full when the site was opened; this is the one step before they are sent.
+      await beforePage();
+      const ids = [...session.driveIds];
+      return ids.length > limit ? { overLimit: true } : { overLimit: false, ids };
+    },
+    readChanges: (driveId, cursor, pageSize) => session.readChanges({ driveId }, cursor, pageSize),
+    batchRead: (driveId, ids) => session.batchRead({ driveId }, ids),
+    batchCheck: (driveId, ids) => session.batchCheck({ driveId }, ids),
+    recentItems: null,
+  };
 }
 
 function chunked<T>(items: readonly T[], size: number): T[][] {
@@ -167,7 +249,9 @@ class WorkRun {
   private readonly deadline: number;
   private readonly sourcesDeadline: number;
   private fields!: WorkFields;
-  private session!: MailboxSession;
+  /** The person's grant, for a mailbox's work only. */
+  private session: MailboxSession | null = null;
+  private reader!: Reader;
   private tags: TagListOnWrite | null = null;
   private listUpdate: ListUpdateOnWrite | null = null;
   private tagRead: SyncTagRead = { kind: 'off' };
@@ -206,8 +290,9 @@ class WorkRun {
     // Busy, or a wait named on any refusal: the next ask waits, rather than following at once.
     const wait = retryAfterMs(outcome);
     if (wait !== null || isTryLater(outcome)) result.backOffMs = wait ?? 0;
-    if (code === 'target_stopped') {
-      // A stop holds on both sides: end the matching grant here, covering this opt-in.
+    if (code === 'target_stopped' && this.session) {
+      // A stop holds on both sides: end the matching grant here, covering this opt-in. A chosen site's
+      // row is the console's, which the sync copy can only read: the index's stop holds there.
       try {
         await this.deps.recordIndexStop(this.session.ownerId, this.work.optInRecord + 1);
       } catch (err) {
@@ -217,20 +302,44 @@ class WorkRun {
     throw new Halt(result);
   }
 
-  async run(): Promise<WorkResult> {
+  /** Opens the grant or the chosen site. Returns a result when nothing may be read. */
+  private async open(): Promise<WorkResult | null> {
     const { work, deps } = this;
-    if (work.partition.kind !== 'mailbox') return { outcome: 'not_read', why: 'site' };
-    const owner = work.partition.owner;
-
     await this.step();
+    if (work.partition.kind === 'site') {
+      if (!deps.openSite) return { outcome: 'not_read', why: 'site' };
+      const siteId = work.partition.site;
+      let site: SiteWorkSession;
+      try {
+        site = await deps.openSite(siteId, work.optInRecord, this.deadline);
+      } catch (err) {
+        if (err instanceof SiteRefused) return { outcome: 'not_read', why: `site:${err.reason}` };
+        throw err;
+      }
+      // Belt and braces: the session must be this site's, under the number the index named.
+      if (site.siteId !== siteId || site.optInNumber !== work.optInRecord) return { outcome: 'not_read', why: 'site:mismatch' };
+      this.reader = siteReader(site);
+      return null;
+    }
+    const owner = work.partition.owner;
+    let session: MailboxSession;
     try {
-      this.session = await deps.openGrant(owner, work.optInRecord);
+      session = await deps.openGrant(owner, work.optInRecord);
     } catch (err) {
       if (err instanceof GrantRefused) return { outcome: 'not_read', why: `grant:${err.reason}` };
       throw err;
     }
     // Belt and braces: the session must be this person's, under the number the index named.
-    if (this.session.ownerId !== owner || this.session.optInNumber !== work.optInRecord) return { outcome: 'not_read', why: 'grant:mismatch' };
+    if (session.ownerId !== owner || session.optInNumber !== work.optInRecord) return { outcome: 'not_read', why: 'grant:mismatch' };
+    this.session = session;
+    this.reader = mailboxReader(session);
+    return null;
+  }
+
+  async run(): Promise<WorkResult> {
+    const { work, deps } = this;
+    const refused = await this.open();
+    if (refused) return refused;
 
     this.fields = workFields(work, await deps.policyRevision());
 
@@ -247,11 +356,11 @@ class WorkRun {
       await this.walk(folders);
       walked = true;
       // The sync succeeded whatever comes of the presence check after it.
-      await this.noteSuccess(owner);
+      await this.noteSuccess();
       if (work.presenceCheck) await this.presence(folders);
     } catch (err) {
       // A large mailbox takes many works: one that ran out of hold after the index took its list still synced.
-      if (listed && !walked && err instanceof Halt && err.result.outcome === 'halted' && err.result.why === 'hold') await this.noteSuccess(owner);
+      if (listed && !walked && err instanceof Halt && err.result.outcome === 'halted' && err.result.why === 'hold') await this.noteSuccess();
       throw err;
     }
     const result: WorkResult = { outcome: 'done', written: this.written, checked: this.checked };
@@ -259,10 +368,11 @@ class WorkRun {
     return result;
   }
 
-  /** A sync succeeded: the 14 days without one, after which a grant ends, count from now. */
-  private async noteSuccess(owner: string): Promise<void> {
+  /** A sync succeeded: the 14 days without one, after which a grant ends, count from now. A chosen site has no such rule. */
+  private async noteSuccess(): Promise<void> {
+    if (!this.session) return;
     try {
-      await this.deps.noteSucceeded(owner, this.session.grantId);
+      await this.deps.noteSucceeded(this.session.ownerId, this.session.grantId);
     } catch (err) {
       console.error('[indexSync] could not record a successful sync:', err instanceof Error ? err.name : 'error');
     }
@@ -272,15 +382,16 @@ class WorkRun {
 
   private async sendSources(): Promise<string[]> {
     await this.step(this.sourcesDeadline);
-    let list: MailSourceList;
+    let list: Awaited<ReturnType<Reader['listSources']>>;
     try {
       // Every page of the list passes the same step, so a hold or stop ends it before its next read.
-      list = await this.session.listFolders(WRITER_LIMITS.sourcesPerList, () => this.step(this.sourcesDeadline));
+      list = await this.reader.listSources(WRITER_LIMITS.sourcesPerList, () => this.step(this.sourcesDeadline));
     } catch (err) {
       if (err instanceof Halt) throw err;
-      if (err instanceof GrantRefused) throw new Halt({ outcome: 'dropped', why: `grant:${err.reason}` });
+      const why = refusedWhy(err);
+      if (why) throw new Halt({ outcome: 'dropped', why });
       // Mail off for the person, or for everyone: the mailbox has nothing to walk.
-      if (err instanceof ChangeFeedRefused && err.reason === 'source-refused') list = { overLimit: false, folderIds: [] };
+      if (err instanceof ChangeFeedRefused && err.reason === 'source-refused') list = { overLimit: false, ids: [] };
       else throw new Halt({ outcome: 'dropped', why: err instanceof ChangeFeedRefused ? `sources:${err.reason}` : 'sources:graph' });
     }
     if (list.overLimit) {
@@ -288,10 +399,10 @@ class WorkRun {
       await this.expect(await this.deps.writer.sources(this.fields, 0, true, true, []), 'sources');
       return [];
     }
-    const parts = list.folderIds.length === 0 ? [[]] : chunked(list.folderIds, WRITER_LIMITS.sourcesPerPart);
+    const parts = list.ids.length === 0 ? [[]] : chunked(list.ids, WRITER_LIMITS.sourcesPerPart);
     for (let part = 0; part < parts.length; part++) {
       // eslint-disable-next-line security/detect-object-injection -- part is a numeric index into a local array
-      const sources: SourceRef[] = parts[part].map((folderId) => ({ kind: 'mail_folder', folderId }));
+      const sources: SourceRef[] = parts[part].map((id) => this.reader.sourceRef(id));
       for (let attempt = 0; ; attempt++) {
         await this.step(this.sourcesDeadline);
         const sent = await this.deps.writer.sources(this.fields, part, part === parts.length - 1, false, sources);
@@ -311,7 +422,7 @@ class WorkRun {
         break;
       }
     }
-    return list.folderIds;
+    return list.ids;
   }
 
   // ── 4. The check pass ──
@@ -332,18 +443,19 @@ class WorkRun {
       bySource.set(k, [...(bySource.get(k) ?? []), item]);
     }
     for (const items of bySource.values()) {
-      const source = items[0].source;
-      if (source.kind !== 'mail_folder' || !folders.has(source.folderId)) {
-        // A folder no longer on the list after policy: nothing in it is allowed.
+      const id = this.reader.idOf(items[0].source);
+      if (id === null || !folders.has(id)) {
+        // A folder or drive no longer on the list after policy, or another kind's: nothing in it is allowed.
         for (const i of items) answers.set(key(i), 'removed');
         continue;
       }
       await this.step();
       let outcomes: CheckOutcome[];
       try {
-        outcomes = await this.session.batchCheck({ folderId: source.folderId }, items.map((i) => i.itemId));
+        outcomes = await this.reader.batchCheck(id, items.map((i) => i.itemId));
       } catch (err) {
-        if (err instanceof GrantRefused) throw new Halt({ outcome: 'dropped', why: `grant:${err.reason}` });
+        const why = refusedWhy(err);
+        if (why) throw new Halt({ outcome: 'dropped', why });
         outcomes = [];
       }
       const byId = new Map(outcomes.map((o) => [o.itemId, o.outcome]));
@@ -391,30 +503,33 @@ class WorkRun {
     // For pinned work these are the cursors stored during the walk pinned to the same version: a
     // walk longer than one hold carries on from where the last accepted page left it.
     const cursors = new Map(this.work.cursors.map((c) => [sourceKey(c.source), c.cursor]));
-    // Folders the index already follows first: they are cheap. Walks from the start after.
-    const ordered = [...folders].sort((a, b) => Number(!cursors.has(sourceKey({ kind: 'mail_folder', folderId: a }))) - Number(!cursors.has(sourceKey({ kind: 'mail_folder', folderId: b }))));
-    for (const folderId of ordered) {
-      await this.walkFolder(folderId, cursors.get(sourceKey({ kind: 'mail_folder', folderId })) ?? null);
+    const keyOf = (id: string) => sourceKey(this.reader.sourceRef(id));
+    // Folders or drives the index already follows first: they are cheap. Walks from the start after.
+    const ordered = [...folders].sort((a, b) => Number(!cursors.has(keyOf(a))) - Number(!cursors.has(keyOf(b))));
+    for (const id of ordered) {
+      await this.walkFolder(id, cursors.get(keyOf(id)) ?? null);
     }
   }
 
-  private async mayWalkFromStart(folderId: string): Promise<boolean> {
+  private async mayWalkFromStart(id: string): Promise<boolean> {
     await this.step();
-    const verdict = await this.deps.claimFullWalk({ partition: partitionKey(this.work.partition), source: sourceKey({ kind: 'mail_folder', folderId }) });
+    const verdict = await this.deps.claimFullWalk({ partition: partitionKey(this.work.partition), source: sourceKey(this.reader.sourceRef(id)) });
     return verdict === 'allowed';
   }
 
+  /** Follows one folder or drive. */
   private async walkFolder(folderId: string, handle: string | null): Promise<void> {
-    const source: SourceRef = { kind: 'mail_folder', folderId };
+    const source = this.reader.sourceRef(folderId);
     let from = handle;
     if (from === null && !(await this.mayWalkFromStart(folderId))) return;
     for (;;) {
       await this.step();
       let page: ChangePage;
       try {
-        page = await this.session.readChanges({ folderId }, from ?? undefined, WRITER_LIMITS.batchItems);
+        page = await this.reader.readChanges(folderId, from ?? undefined, WRITER_LIMITS.batchItems);
       } catch (err) {
-        if (err instanceof GrantRefused) throw new Halt({ outcome: 'dropped', why: `grant:${err.reason}` });
+        const why = refusedWhy(err);
+        if (why) throw new Halt({ outcome: 'dropped', why });
         if (err instanceof ChangeFeedRefused) {
           if (err.reason === 'disabled') throw new Halt({ outcome: 'halted', why: 'disabled' });
           const dead = err.reason === 'cursor-invalid' || err.reason === 'cursor-expired' || err.reason === 'resync-required' || err.reason === 'link-refused';
@@ -452,9 +567,10 @@ class WorkRun {
       await this.step();
       let outcomes: ReadOutcome[];
       try {
-        outcomes = await this.session.batchRead({ folderId }, ids);
+        outcomes = await this.reader.batchRead(folderId, ids);
       } catch (err) {
-        if (err instanceof GrantRefused) throw new Halt({ outcome: 'dropped', why: `grant:${err.reason}` });
+        const why = refusedWhy(err);
+        if (why) throw new Halt({ outcome: 'dropped', why });
         return null;
       }
       for (const o of outcomes) read.set(o.itemId, o);
@@ -507,6 +623,11 @@ class WorkRun {
    * the check.
    */
   private async presence(folders: readonly string[]): Promise<void> {
+    const recentItems = this.reader.recentItems;
+    if (!recentItems) {
+      console.warn('[indexSync] a site has no listing of recent files yet; its presence check stays due');
+      return;
+    }
     const now = this.deps.now();
     const window: ChangeWindow = {
       changedAfter: new Date(now - WRITER_LIMITS.presenceChangedWithinDays * 86_400_000).toISOString(),
@@ -519,9 +640,10 @@ class WorkRun {
       await this.step();
       let ids: string[];
       try {
-        ids = await this.session.recentItems({ folderId }, window, need);
+        ids = await recentItems(folderId, window, need);
       } catch (err) {
-        if (err instanceof GrantRefused) throw new Halt({ outcome: 'dropped', why: `grant:${err.reason}` });
+        const why = refusedWhy(err);
+        if (why) throw new Halt({ outcome: 'dropped', why });
         console.warn('[indexSync] the presence check could not list a folder; it stays due:', err instanceof Error ? err.name : 'error');
         return;
       }
@@ -529,9 +651,10 @@ class WorkRun {
       await this.step();
       let read: ReadOutcome[];
       try {
-        read = await this.session.batchRead({ folderId }, ids);
+        read = await this.reader.batchRead(folderId, ids);
       } catch (err) {
-        if (err instanceof GrantRefused) throw new Halt({ outcome: 'dropped', why: `grant:${err.reason}` });
+        const why = refusedWhy(err);
+        if (why) throw new Halt({ outcome: 'dropped', why });
         console.warn('[indexSync] the presence check could not read its pick; it stays due:', err instanceof Error ? err.name : 'error');
         return;
       }
@@ -542,7 +665,7 @@ class WorkRun {
           console.warn('[indexSync] the presence check has an item with no verdict yet; it stays due');
           return;
         }
-        if (o.outcome === 'changed' && o.chunks.length > 0) picked.push({ source: { kind: 'mail_folder', folderId }, itemId });
+        if (o.outcome === 'changed' && o.chunks.length > 0) picked.push({ source: this.reader.sourceRef(folderId), itemId });
       }
     }
     await this.step();

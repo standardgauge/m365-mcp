@@ -76,6 +76,8 @@ export function siteIndexEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
  *  - `cycle-ended`: the cycle's tripwire is too old; start a new cycle.
  *  - `site-not-chosen`: the site isn't on the chosen list, or its lifetime
  *    ran out.
+ *  - `opt-in-mismatch`: the site is chosen under another opt-in number than
+ *    the one the index named.
  *  - `site-not-granted`: the site is chosen but Graph refuses it to the
  *    identity: an administrator hasn't granted it yet.
  *  - `site-not-allowed`: the site isn't on the allow-list.
@@ -96,6 +98,7 @@ export type SiteRefusal =
   | 'label-proof-missing'
   | 'cycle-ended'
   | 'site-not-chosen'
+  | 'opt-in-mismatch'
   | 'site-not-granted'
   | 'site-not-allowed'
   | 'drive-refused'

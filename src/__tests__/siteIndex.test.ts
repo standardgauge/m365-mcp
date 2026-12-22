@@ -58,6 +58,11 @@ import { resetTripwireForTests } from '../services/siteIndex/tripwire.js';
 import { querySource, setArmGetForTests } from '../services/siteIndex/alertGate.js';
 import { MAX_DRIVE_PAGES, startSiteCycle, type SiteSession } from '../services/siteIndex/siteUse.js';
 import { setAllowedSites } from '../services/serviceSettings.js';
+import { productionSiteDeps, SiteCycles } from '../services/indexSync/sites.js';
+import { newTagState } from '../services/indexSync/tags.js';
+import { processWork, type SyncDeps } from '../services/indexSync/work.js';
+import { WriterClient } from '../services/indexSync/writer.js';
+import { INDEX_PROTOCOL_VERSION } from '../services/meaningBackend.js';
 import { addGlobalDenyEntry } from '../services/denyList.js';
 
 const TENANT = 'tenant-a';
@@ -302,6 +307,10 @@ async function asAnsweringCopy<T>(fn: () => Promise<T>): Promise<T> {
 
 const SITE_NAMES = new Map([[CHOSEN, 'Deals'], [OTHER, 'Other']]);
 let optInNumber = 0;
+/** The opt-in number each site was last picked under. */
+const pickedUnder = new Map<string, number>();
+/** The number a work names for `siteId`: the one it was last picked under. */
+const under = (siteId: string): number => pickedUnder.get(siteId) ?? 0;
 
 /**
  * Pick a site the way the search index console does once the index has
@@ -311,6 +320,7 @@ let optInNumber = 0;
 async function pick(siteId = CHOSEN, lifetime: GrantLifetime = '90d'): Promise<void> {
   optInNumber += 1;
   const record = optInNumber;
+  pickedUnder.set(siteId, record);
   await asAnsweringCopy(() => putChosenSite(TENANT, { siteId, name: SITE_NAMES.get(siteId) ?? siteId, lifetime, optInNumber: record, addedBy: 'admin@fabrikam.com' }, clockMs));
 }
 
@@ -407,7 +417,7 @@ describe('the tripwire', () => {
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
     const probes = graphCalls().map((c) => c.path);
     expect(probes).toEqual(expect.arrayContaining([`/sites/${TRIP_SITE}`, `/users/${MAILBOX_USER}/messages`, `/users/${ONEDRIVE_USER}/drive`]));
-    const site = await cycle.openSite(CHOSEN);
+    const site = await cycle.openSite(CHOSEN, under(CHOSEN));
     const page = await site.readChanges({ driveId: DRIVE });
     expect(page.changes).toEqual([{ id: 'f1', change: 'upsert', lastModified: FILES.f1.createdDateTime }]);
     const [read] = await site.batchRead({ driveId: DRIVE }, ['f1']);
@@ -419,7 +429,7 @@ describe('the tripwire', () => {
 
   it.each(['site', 'mailbox', 'onedrive'] as const)('stops sync when the set-aside %s opens, and every later cycle and read stays stopped', async (which) => {
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    const site = await cycle.openSite(CHOSEN);
+    const site = await cycle.openSite(CHOSEN, under(CHOSEN));
 
     tenant.opens.add(which);
     const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -431,7 +441,7 @@ describe('the tripwire', () => {
     const before = graphCalls().length;
     expect(await refusal(site.readChanges({ driveId: DRIVE }))).toBe('tripped');
     expect(await refusal(site.batchRead({ driveId: DRIVE }, ['f1']))).toBe('tripped');
-    expect(await refusal(cycle.openSite(CHOSEN))).toBe('tripped');
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('tripped');
     expect(graphCalls().length).toBe(before);
 
     // Closing what opened doesn't clear it, and nor does a restart.
@@ -464,18 +474,18 @@ describe('the tripwire', () => {
 
   it('runs again for every cycle: a cycle refuses reads once it is CYCLE_MS old', async () => {
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    const site = await cycle.openSite(CHOSEN);
+    const site = await cycle.openSite(CHOSEN, under(CHOSEN));
     clockMs += CYCLE_MS;
     expect(await refusal(site.readChanges({ driveId: DRIVE }))).toBe('cycle-ended');
-    expect(await refusal(cycle.openSite(CHOSEN))).toBe('cycle-ended');
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('cycle-ended');
   });
 
   it('turning chosen sites off stops a cycle already running, before its next Graph call', async () => {
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    const site = await cycle.openSite(CHOSEN);
+    const site = await cycle.openSite(CHOSEN, under(CHOSEN));
     delete process.env[SITE_INDEX_ENV];
     const before = graphCalls().length;
-    expect(await refusal(cycle.openSite(CHOSEN))).toBe('disabled');
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('disabled');
     expect(await refusal(site.readChanges({ driveId: DRIVE }))).toBe('disabled');
     expect(await refusal(site.batchRead({ driveId: DRIVE }, ['f1']))).toBe('disabled');
     expect(await refusal(site.batchCheck({ driveId: DRIVE }, ['f1']))).toBe('disabled');
@@ -484,13 +494,13 @@ describe('the tripwire', () => {
 
   it('a cycle already running stops when this stops being the sync copy, before its next Graph call', async () => {
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    const site = await cycle.openSite(CHOSEN);
+    const site = await cycle.openSite(CHOSEN, under(CHOSEN));
     const before = graphCalls().length;
     process.env.MCP_DATA_ENCRYPTION_KEY = randomBytes(32).toString('hex');
     expect(await refusal(site.readChanges({ driveId: DRIVE }))).toBe('session-key-present');
     delete process.env.MCP_DATA_ENCRYPTION_KEY;
     delete process.env.MCP_RUN_MODE;
-    expect(await refusal(cycle.openSite(CHOSEN))).toBe('not-sync-copy');
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('not-sync-copy');
     expect(await refusal(site.batchCheck({ driveId: DRIVE }, ['f1']))).toBe('not-sync-copy');
     expect(graphCalls().length).toBe(before);
   });
@@ -625,7 +635,7 @@ describe('label support', () => {
     tenant.graphLabels.set('proof-docx', [LABEL]);
     tenant.graphLabels.set('proof-pdf', [LABEL.toUpperCase()]);
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    const site = await cycle.openSite(CHOSEN);
+    const site = await cycle.openSite(CHOSEN, under(CHOSEN));
     // With a label blocked, reads go through the label gate, still inside the chosen site.
     expect((await site.readChanges({ driveId: DRIVE })).changes.map((c) => c.id)).toEqual(['f1']);
     expect((await site.batchRead({ driveId: DRIVE }, ['f1']))[0]).toMatchObject({ outcome: 'changed' });
@@ -694,14 +704,14 @@ describe('label support', () => {
 
     it('stops a site already open before its next Graph read, for every operation', async () => {
       const cycle = await unblockedCycle();
-      const site = await cycle.openSite(CHOSEN);
+      const site = await cycle.openSite(CHOSEN, under(CHOSEN));
       expect((await site.readChanges({ driveId: DRIVE })).changes.map((c) => c.id)).toEqual(['f1']);
       await asAnsweringCopy(() => addGlobalDenyEntry(TENANT, 'label', LABEL, 'admin@fabrikam.com'));
       const before = graphCalls().length;
       expect(await refusal(site.readChanges({ driveId: DRIVE }))).toBe('label-proof-missing');
       expect(await refusal(site.batchRead({ driveId: DRIVE }, ['f1']))).toBe('label-proof-missing');
       expect(await refusal(site.batchCheck({ driveId: DRIVE }, ['f1']))).toBe('label-proof-missing');
-      expect(await refusal(cycle.openSite(CHOSEN))).toBe('label-proof-missing');
+      expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('label-proof-missing');
       expect(graphCalls().length).toBe(before);
     });
 
@@ -727,7 +737,7 @@ describe('label support', () => {
       ['batchCheck', (site: SiteSession) => site.batchCheck({ driveId: DRIVE }, ['f1'])],
     ])('%s refuses a label blocked between its check and its own label read, before any Graph call', async (_name, op) => {
       const cycle = await unblockedCycle();
-      const site = await cycle.openSite(CHOSEN);
+      const site = await cycle.openSite(CHOSEN, under(CHOSEN));
       const before = graphCalls().length;
       expect(await blockAfterCheck(() => op(site))).toBe('label-proof-missing');
       expect(graphCalls().length).toBe(before);
@@ -735,7 +745,7 @@ describe('label support', () => {
 
     it('refuses when the label policy can\'t be read mid-cycle', async () => {
       const cycle = await unblockedCycle();
-      const site = await cycle.openSite(CHOSEN);
+      const site = await cycle.openSite(CHOSEN, under(CHOSEN));
       memoryTables.beforeList = (table) => {
         if (table === 'GlobalDenyList') throw new Error('storage down');
       };
@@ -746,7 +756,7 @@ describe('label support', () => {
 
     it('a new cycle reads again once it proves support', async () => {
       const cycle = await unblockedCycle();
-      const site = await cycle.openSite(CHOSEN);
+      const site = await cycle.openSite(CHOSEN, under(CHOSEN));
       await asAnsweringCopy(() => addGlobalDenyEntry(TENANT, 'label', LABEL, 'admin@fabrikam.com'));
       expect(await refusal(site.batchRead({ driveId: DRIVE }, ['f1']))).toBe('label-proof-missing');
       expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('label-proof-missing');
@@ -754,7 +764,7 @@ describe('label support', () => {
       tenant.graphLabels.set('proof-docx', [LABEL]);
       tenant.graphLabels.set('proof-pdf', [LABEL]);
       const next = await startSiteCycle({ tenantId: TENANT, now });
-      const reopened = await next.openSite(CHOSEN);
+      const reopened = await next.openSite(CHOSEN, under(CHOSEN));
       expect((await reopened.batchRead({ driveId: DRIVE }, ['f1']))[0]).toMatchObject({ outcome: 'changed' });
     });
   });
@@ -767,7 +777,7 @@ describe('only the chosen site, and only reads', () => {
     tenant.granted.add(OTHER);
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
     const before = graphCalls().length;
-    expect(await refusal(cycle.openSite(OTHER))).toBe('site-not-chosen');
+    expect(await refusal(cycle.openSite(OTHER, under(OTHER)))).toBe('site-not-chosen');
     expect(graphCalls().length).toBe(before);
   });
 
@@ -777,28 +787,54 @@ describe('only the chosen site, and only reads', () => {
     arm.fired.set(RULE_ENTRA, clockMs - DAY);
     arm.fired.set(RULE_EXCHANGE, clockMs - DAY);
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    expect(await refusal(cycle.openSite(CHOSEN))).toBe('site-not-chosen');
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('site-not-chosen');
   });
 
   it('refuses a chosen site taken off the allow-list, and one taken off the chosen list mid-cycle', async () => {
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    const site = await cycle.openSite(CHOSEN);
+    const site = await cycle.openSite(CHOSEN, under(CHOSEN));
     await clearInConsole();
     expect(await refusal(site.readChanges({ driveId: DRIVE }))).toBe('site-not-chosen');
     await pick();
+    const repicked = await cycle.openSite(CHOSEN, under(CHOSEN));
     await asAnsweringCopy(() => setAllowedSites(TENANT, []));
-    expect(await refusal(site.batchRead({ driveId: DRIVE }, ['f1']))).toBe('site-not-allowed');
+    expect(await refusal(repicked.batchRead({ driveId: DRIVE }, ['f1']))).toBe('site-not-allowed');
+  });
+
+  it('refuses a site chosen under another number than the work names, before any call to it', async () => {
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    const before = graphCalls().length;
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN) + 1))).toBe('opt-in-mismatch');
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN) - 1))).toBe('opt-in-mismatch');
+    expect(await refusal(cycle.openSite(CHOSEN, Number.NaN))).toBe('opt-in-mismatch');
+    expect(graphCalls().length).toBe(before);
+  });
+
+  it('a renewal while a site is open refuses every later operation of the work opened under the old number', async () => {
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    const stale = await cycle.openSite(CHOSEN, under(CHOSEN));
+    expect((await stale.batchRead({ driveId: DRIVE }, ['f1']))[0]).toMatchObject({ outcome: 'changed' });
+    // The console renews the row in place: same site, newer opt-in number.
+    await pick();
+    const before = graphCalls().length;
+    expect(await refusal(stale.readChanges({ driveId: DRIVE }))).toBe('opt-in-mismatch');
+    expect(await refusal(stale.batchRead({ driveId: DRIVE }, ['f1']))).toBe('opt-in-mismatch');
+    expect(await refusal(stale.batchCheck({ driveId: DRIVE }, ['f1']))).toBe('opt-in-mismatch');
+    expect(graphCalls().length).toBe(before);
+    // Work named under the new number reads, in the same cycle.
+    const renewed = await cycle.openSite(CHOSEN, under(CHOSEN));
+    expect((await renewed.batchRead({ driveId: DRIVE }, ['f1']))[0]).toMatchObject({ outcome: 'changed' });
   });
 
   it('refuses a chosen site Graph hasn\'t granted', async () => {
     tenant.granted.clear();
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    expect(await refusal(cycle.openSite(CHOSEN))).toBe('site-not-granted');
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('site-not-granted');
   });
 
   it('refuses a drive the index names that isn\'t the site\'s own', async () => {
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    const site = await cycle.openSite(CHOSEN);
+    const site = await cycle.openSite(CHOSEN, under(CHOSEN));
     expect(site.driveIds).toEqual([DRIVE]);
     expect(await refusal(site.readChanges({ driveId: OTHER_DRIVE }))).toBe('drive-refused');
     expect(await refusal(site.batchCheck({ driveId: OTHER_DRIVE }, ['f1']))).toBe('drive-refused');
@@ -817,7 +853,7 @@ describe('only the chosen site, and only reads', () => {
         ['p3', { value: [{ id: DRIVE_3 }] }],
       ]);
       const cycle = await startSiteCycle({ tenantId: TENANT, now });
-      const site = await cycle.openSite(CHOSEN);
+      const site = await cycle.openSite(CHOSEN, under(CHOSEN));
       expect(site.driveIds).toEqual([DRIVE, DRIVE_2, DRIVE_3]);
       expect(drivePagesCalled()).toBe(3);
       await expect(site.readChanges({ driveId: DRIVE_3 })).resolves.toBeDefined();
@@ -826,7 +862,7 @@ describe('only the chosen site, and only reads', () => {
     it('an empty page with no next link is an empty site, not a refusal', async () => {
       tenant.drivePages = new Map<string, unknown>([['', { value: [] }]]);
       const cycle = await startSiteCycle({ tenantId: TENANT, now });
-      expect((await cycle.openSite(CHOSEN)).driveIds).toEqual([]);
+      expect((await cycle.openSite(CHOSEN, under(CHOSEN))).driveIds).toEqual([]);
     });
 
     it.each<[string, unknown]>([
@@ -841,7 +877,7 @@ describe('only the chosen site, and only reads', () => {
     ])('refuses the site when a drive page has %s', async (_name, page) => {
       tenant.drivePages = new Map<string, unknown>([['', page]]);
       const cycle = await startSiteCycle({ tenantId: TENANT, now });
-      expect(await refusal(cycle.openSite(CHOSEN))).toBe('record-unavailable');
+      expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('record-unavailable');
     });
 
     it('refuses a malformed later page rather than keeping the drives before it', async () => {
@@ -850,7 +886,7 @@ describe('only the chosen site, and only reads', () => {
         ['p2', { value: null }],
       ]);
       const cycle = await startSiteCycle({ tenantId: TENANT, now });
-      expect(await refusal(cycle.openSite(CHOSEN))).toBe('record-unavailable');
+      expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('record-unavailable');
     });
 
     it('refuses a next link that leads to another site\'s drives', async () => {
@@ -861,7 +897,7 @@ describe('only the chosen site, and only reads', () => {
       const cycle = await startSiteCycle({ tenantId: TENANT, now });
       const before = graphCalls().length;
       // The link leaves the drive list, so it is refused before restrictToSite would have to.
-      expect(await refusal(cycle.openSite(CHOSEN))).toBe('record-unavailable');
+      expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('record-unavailable');
       expect(graphCalls().slice(before).some((c) => c.path.includes(OTHER))).toBe(false);
     });
 
@@ -871,7 +907,7 @@ describe('only the chosen site, and only reads', () => {
         ['p2', { value: [{ id: DRIVE_2 }], '@odata.nextLink': pageLink('p2') }],
       ]);
       const cycle = await startSiteCycle({ tenantId: TENANT, now });
-      expect(await refusal(cycle.openSite(CHOSEN))).toBe('record-unavailable');
+      expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('record-unavailable');
       expect(drivePagesCalled()).toBe(2);
     });
 
@@ -880,20 +916,20 @@ describe('only the chosen site, and only reads', () => {
       for (let i = 1; i <= MAX_DRIVE_PAGES + 5; i++) pages.set(`p${i}`, { value: [{ id: `b!d${i}` }], '@odata.nextLink': pageLink(`p${i + 1}`) });
       tenant.drivePages = pages;
       const cycle = await startSiteCycle({ tenantId: TENANT, now });
-      expect(await refusal(cycle.openSite(CHOSEN))).toBe('record-unavailable');
+      expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('record-unavailable');
       expect(drivePagesCalled()).toBe(MAX_DRIVE_PAGES);
     });
 
     it('a later page Graph fails to answer refuses the site', async () => {
       tenant.drivePages = new Map<string, unknown>([['', { value: [{ id: DRIVE }], '@odata.nextLink': pageLink('gone') }]]);
       const cycle = await startSiteCycle({ tenantId: TENANT, now });
-      expect(await refusal(cycle.openSite(CHOSEN))).toBe('record-unavailable');
+      expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('record-unavailable');
     });
   });
 
   it('refuses a read when its audit row can\'t be written', async () => {
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    const site = await cycle.openSite(CHOSEN);
+    const site = await cycle.openSite(CHOSEN, under(CHOSEN));
     memoryTables.beforeWrite = (table) => { if (table === 'auditLog') throw new Error('storage down'); };
     expect(await refusal(site.readChanges({ driveId: DRIVE }))).toBe('audit-unavailable');
     memoryTables.beforeWrite = null;
@@ -903,14 +939,14 @@ describe('only the chosen site, and only reads', () => {
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
     const before = chosenSiteCalls().length;
     logAuditsInCalls((op) => op === 'index.site_open');
-    expect(await refusal(cycle.openSite(CHOSEN))).toBe('audit-unavailable');
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('audit-unavailable');
     expect(chosenSiteCalls().length).toBe(before);
   });
 
   it('writes the open row before listing the site\'s drives', async () => {
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
     logAuditsInCalls();
-    await cycle.openSite(CHOSEN);
+    await cycle.openSite(CHOSEN, under(CHOSEN));
     expect(graphCalls().slice(-2)).toEqual([
       { method: 'AUDIT', path: `index.site_open site:${CHOSEN}` },
       { method: 'GET', path: `/sites/${CHOSEN}/drives` },
@@ -919,7 +955,7 @@ describe('only the chosen site, and only reads', () => {
 
   it('writes an audit row naming the site for every read', async () => {
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    const site = await cycle.openSite(CHOSEN);
+    const site = await cycle.openSite(CHOSEN, under(CHOSEN));
     await site.readChanges({ driveId: DRIVE });
     const rows = memoryTables.rows('auditLog').filter((r) => String(r.operation).startsWith('index.site_'));
     expect(rows.map((r) => [r.operation, r.resource])).toEqual(expect.arrayContaining([
@@ -939,7 +975,7 @@ describe('the site\'s drive list is read in full', () => {
       ['3', { value: [{ id: 'drive-last' }] }],
     ]);
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    const site = await cycle.openSite(CHOSEN);
+    const site = await cycle.openSite(CHOSEN, under(CHOSEN));
     expect(site.driveIds).toEqual([DRIVE, 'drive-later', 'drive-last']);
     expect(tenant.calls.filter((c) => c.path === `/sites/${CHOSEN}/drives`)).toHaveLength(3);
     expect((await site.readChanges({ driveId: 'drive-last' })).changes.map((c) => c.id)).toEqual(['f1']);
@@ -957,14 +993,14 @@ describe('the site\'s drive list is read in full', () => {
   ])('refuses the site on %s', async (_name, pages) => {
     tenant.drivePages = pages;
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    expect(await refusal(cycle.openSite(CHOSEN))).toBe('record-unavailable');
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('record-unavailable');
   });
 
   it('refuses the site when the walk runs out of pages, without reading past it', async () => {
     tenant.drivePages = new Map<string, unknown>([['', { value: [{ id: DRIVE }], '@odata.nextLink': page('1') }]]);
     for (let i = 1; i <= 60; i++) tenant.drivePages.set(String(i), { value: [{ id: `d${i}` }], '@odata.nextLink': page(String(i + 1)) });
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    expect(await refusal(cycle.openSite(CHOSEN))).toBe('record-unavailable');
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('record-unavailable');
     expect(tenant.calls.filter((c) => c.path === `/sites/${CHOSEN}/drives`)).toHaveLength(50);
   });
 });
@@ -1031,7 +1067,7 @@ describe('the chosen list is the one the search index console keeps', () => {
     expect(read.find((s) => s.siteId === OTHER)).toMatchObject({ name: 'Other', lifetime: 'always', expiresAt: null });
     tenant.granted.add(OTHER);
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    await expect(cycle.openSite(OTHER)).resolves.toBeDefined();
+    await expect(cycle.openSite(OTHER, under(OTHER))).resolves.toBeDefined();
   });
 
   it('a site cleared in the console is not read, and nothing of it is left behind', async () => {
@@ -1040,7 +1076,7 @@ describe('the chosen list is the one the search index console keeps', () => {
     expect(memoryTables.rows('IndexChosenSites')).toEqual([]);
     expect(await listChosenSites(TENANT)).toEqual([]);
     const before = graphCalls().length;
-    expect(await refusal(cycle.openSite(CHOSEN))).toBe('site-not-chosen');
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('site-not-chosen');
     expect(graphCalls().length).toBe(before);
   });
 
@@ -1048,8 +1084,8 @@ describe('the chosen list is the one the search index console keeps', () => {
     await pick(OTHER);
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
     await clearInConsole(null);
-    expect(await refusal(cycle.openSite(CHOSEN))).toBe('site-not-chosen');
-    expect(await refusal(cycle.openSite(OTHER))).toBe('site-not-chosen');
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('site-not-chosen');
+    expect(await refusal(cycle.openSite(OTHER, under(OTHER)))).toBe('site-not-chosen');
   });
 
   it('a row in any other shape chooses nothing, here or in the console', async () => {
@@ -1062,7 +1098,7 @@ describe('the chosen list is the one the search index console keeps', () => {
     expect(await listChosenSites(TENANT)).toEqual([]);
     expect(await asAnsweringCopy(() => listConsoleChosenSites(TENANT))).toEqual([]);
     const cycle = await startSiteCycle({ tenantId: TENANT, now });
-    expect(await refusal(cycle.openSite(CHOSEN))).toBe('site-not-chosen');
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('site-not-chosen');
   });
 
   it('a row moved under another site\'s key chooses nothing, so a per-site clear leaves nothing readable', async () => {
@@ -1089,5 +1125,74 @@ describe('the chosen list is the one the search index console keeps', () => {
   it('the sync copy writes nothing to the chosen list', () => {
     expect(SYNC_READ_TABLES).toContain('IndexChosenSites');
     expect(SYNC_READ_WRITE_TABLES).not.toContain('IndexChosenSites');
+  });
+});
+
+describe('the sync loop reads a chosen site through the cycle', () => {
+  /** A site's work, from due to the last write, against an index that takes everything. */
+  async function siteWork(cycles: SiteCycles, optInRecord: number): Promise<{ result: unknown; calls: Array<{ call: string; body: Record<string, unknown> }> }> {
+    const calls: Array<{ call: string; body: Record<string, unknown> }> = [];
+    const writer = new WriterClient(async (call, body) => {
+      calls.push({ call, body: body as Record<string, unknown> });
+      const b = body as Record<string, unknown>;
+      const answer = call === 'sources' ? { part: b.part } : call === 'write' ? { written: (b.items as unknown[]).length, removed: 0 } : {};
+      return { contract: INDEX_PROTOCOL_VERSION, ok: true, ...answer };
+    });
+    const deps: SyncDeps = {
+      writer,
+      openGrant: () => Promise.reject(new Error('a site work opened a grant')),
+      openSite: (siteId, n, until) => cycles.open(siteId, n, until),
+      noteSucceeded: async () => undefined,
+      recordIndexStop: async () => undefined,
+      policyRevision: async () => 1,
+      endedOwners: async () => [],
+      readSwitch: async () => 'running',
+      claimFullWalk: async () => 'allowed',
+      readTags: async () => ({ kind: 'off' }),
+      enabled: () => true,
+      now,
+      sleep: async () => true,
+      stopped: () => false,
+    };
+    const work = { partition: { kind: 'site' as const, site: CHOSEN }, epoch: 1, optInRecord, cursors: [], check: [], pinned: null, presenceCheck: false, lease: 'lease', heldUntil: new Date(clockMs + 600_000).toISOString() };
+    return { result: await processWork(work, deps, newTagState()), calls };
+  }
+
+  it('sends the chosen site\'s drives and its files, touching only the sync copy\'s tables and writing only the read-write ones', async () => {
+    const touched = new Set<string>();
+    const written = new Set<string>();
+    memoryTables.beforeGet = (t) => void touched.add(t);
+    memoryTables.beforeList = (t) => void touched.add(t);
+    memoryTables.beforeWrite = (t) => {
+      touched.add(t);
+      written.add(t);
+    };
+    const { result, calls } = await siteWork(new SiteCycles(productionSiteDeps(now)), optInNumber);
+    expect(result).toMatchObject({ outcome: 'done' });
+    expect(calls.find((c) => c.call === 'sources')?.body.sources).toEqual(expect.arrayContaining([{ kind: 'drive', driveId: DRIVE }]));
+    expect(calls.filter((c) => c.call === 'write').map((c) => c.body.source)).toContainEqual({ kind: 'drive', driveId: DRIVE });
+
+    const listed = [...SYNC_READ_TABLES, ...SYNC_READ_WRITE_TABLES] as string[];
+    expect([...touched].filter((t) => !listed.includes(t))).toEqual([]);
+    expect([...written].filter((t) => !(SYNC_READ_WRITE_TABLES as readonly string[]).includes(t))).toEqual([]);
+    for (const t of ['mcpSessions', 'mcpMsalCache', 'mcpInstallNonces']) expect(touched).not.toContain(t);
+    expect(written).toContain('IndexSiteTripwire');
+    expect(written).toContain('auditLog');
+  });
+
+  it('reads nothing from a site chosen under another number than the index named', async () => {
+    const before = chosenSiteCalls().length;
+    const { result, calls } = await siteWork(new SiteCycles(productionSiteDeps(now)), optInNumber + 1);
+    expect(result).toEqual({ outcome: 'not_read', why: 'site:opt-in-mismatch' });
+    expect(calls).toEqual([]);
+    expect(chosenSiteCalls().length).toBe(before);
+  });
+
+  it('reads nothing once the tripwire opens something', async () => {
+    tenant.opens.add('site');
+    const { result, calls } = await siteWork(new SiteCycles(productionSiteDeps(now)), optInNumber);
+    expect(result).toEqual({ outcome: 'not_read', why: 'site:tripped' });
+    expect(calls).toEqual([]);
+    expect(chosenSiteCalls()).toEqual([]);
   });
 });

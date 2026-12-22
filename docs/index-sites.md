@@ -249,7 +249,13 @@ from any site unless every check passes:
 6. While any label is blocked, label support is proved.
 
 A cycle lasts an hour. After that it refuses every read and the loop starts a
-new one, so the tripwire runs at least hourly while sync runs.
+new one, so the tripwire runs at least hourly while sync runs. The loop shares
+one cycle between its workers and starts a new one before a work the current
+one wouldn't outlast; a cycle that couldn't start isn't tried again for five
+minutes ([the sync loop](index-sync.md#a-chosen-sites-work)). A site is opened
+for a work only under the opt-in number on its chosen row, the one the index
+named, and every operation of the work checks the row still carries it, so a
+renewal part way through refuses the stale work's next read.
 
 Within a cycle the loop opens one picked site at a time. The site must still be
 picked, within its lifetime, on the allow-list, and granted, and the drives it

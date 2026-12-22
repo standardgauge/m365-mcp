@@ -5,12 +5,14 @@ and only with `MCP_INDEX_SYNC_LOOP_ENABLED=true`. With the setting off nothing
 here runs, and the copy that answers people never runs it, whatever its
 settings say.
 
-The loop keeps an outside retrieval index current with opted-in people's mail.
-This server makes every call and the index makes none back. The loop asks the
-index's writer what is due, checks that it holds a live grant for that person
-with the same opt-in number, reads the changes as the grant's owner, cuts them
-into clean chunks and sends them. The index decides what is due and this server
-decides what may be read.
+The loop keeps an outside retrieval index current with opted-in people's mail
+and the shared sites an administrator chose. This server makes every call and
+the index makes none back. The loop asks the index's writer what is due,
+checks that it holds a live grant for that person, or that the site is chosen,
+with the same opt-in number, reads the changes as the grant's owner or as the
+sync copy's [site identity](index-sites.md), cuts them into clean chunks and
+sends them. The index decides what is due and this server decides what may be
+read.
 
 It is not a tool and not a route. The sync copy has no address, no tools and no
 sign-in, so nothing outside the process can reach the loop, and nothing it does
@@ -51,13 +53,14 @@ loop sends for the work carries the lease, the partition's epoch, the opt-in
 number and the policy revision. The index refuses a message whose lease isn't
 its newest for the partition, or whose hold has ended. In order, the loop:
 
-1. **Reads only a mailbox.** This build has no reader for shared sites, so a
-   site's work is dropped unread.
-2. **Opens the person's grant** with the opt-in number the index named
+1. **Opens the person's grant** with the opt-in number the index named
    (`openGrantForSync`, [index grants](index-grants.md)). Opening checks this
    server's own stop record, the number, the lifetime and the 14-day rule
    before the refresh token is redeemed. Without a live grant carrying the same
    number, nothing is read and nothing is sent.
+2. **Or, for a site, opens the chosen site** in a sync cycle, under the
+   opt-in number on its chosen row ([below](#a-chosen-sites-work)). The steps
+   after this one work the site's drives where they say folders.
 3. **Sends the whole list of folders it walks**, after policy, before anything
    else, in parts of at most 5,000, within the five minutes the index allows.
    A folder is on the list only when every rule the change feed applies to a
@@ -379,6 +382,47 @@ the loop sends none. That never widens what a person's mail is matched
 against. It means mail isn't tagged by name until a way to learn each
 person's entries is decided.
 
+## A chosen site's work
+
+A site's work runs the same steps as a mailbox's, on the site's drives instead
+of the person's folders, read with the sync copy's own site identity
+(`src/services/indexSync/sites.ts`, [chosen sites](index-sites.md)). With
+`MCP_SITE_INDEX_ENABLED` off, a site's work is not read and nothing is sent.
+
+- **The cycle.** A site is read only inside a sync cycle (`startSiteCycle`),
+  which checks the switch, the copy, the tripwire record, both permission
+  alert rules, the tripwire itself and, while a label is blocked, label
+  support ([each sync cycle](index-sites.md#each-sync-cycle)). Every worker
+  of a copy shares one cycle. A work takes the current one only when it lasts
+  past the work's own deadline, so a cycle never ends part way through a work;
+  otherwise a new one starts, which runs the tripwire again. A cycle that
+  couldn't start isn't tried again for five minutes, and until then every
+  site's work is left unread. A refusal about the cycle, not one site (the
+  switch, the copy, the tripwire, the label proof, the cycle's age), ends the
+  cycle, and the next work starts a new one.
+- **The opt-in number.** The console records the number of the site's
+  `site_added` entry on its chosen row. The site is opened only while it is
+  chosen, within its lifetime, under the number the index named; otherwise
+  nothing is read and nothing is sent. The cycle then checks the allow-list
+  and that the site is granted, lists its drives in full, and checks all of it
+  again before every operation, the number included. A site renewed while a
+  work is open refuses that work's next read as `opt-in-mismatch`; only work
+  the index names under the new number reads it.
+- **The source list** is the site's drives, as Graph lists them to the
+  identity. The check pass answers an item named under a mail folder, or a
+  drive that isn't the site's own, as removed, unread.
+- **Ended sites.** A chosen site whose lifetime has run out is named with the
+  ended grants on each `due`. While the chosen list can't be read, the loop
+  doesn't ask.
+- **A stop the index makes.** `target_stopped` ends the work. The chosen row
+  is the console's, which the sync copy can only read, so nothing is recorded
+  here; the stop holds on the index's side, and the console clears and stops
+  the site on this one.
+- **No presence check yet.** There is no listing of a site's recent files, so
+  a site's weekly presence check isn't answered and stays due.
+- **No tag entries.** A site's write carries none, like a mailbox's, and no
+  library column text.
+
 ## Settings
 
 | Setting | Meaning |
@@ -439,20 +483,24 @@ The same test runs the kit's m365-mcp conformance cases against this loop:
 sits behind a grant (the folder list, change feed, batch read and batch
 check, and the presence listing) answered by a double over the kit's
 synthetic fixture, and the asks to check now are kept in memory instead of in
-`IndexCheckAsks`. 21 of the 36 cases pass, among them a list of 45 to check
+`IndexCheckAsks`; a chosen site is answered by the same double, through the
+work's site reader. 30 of the 36 cases pass, among them a list of 45 to check
 answered in three calls, the weekly presence check, the policy revision sent
-before `due`, and `check_now` split into calls of 200 and sent again after a
-passing refusal. The other 15 are listed in the test with the reason each
-fails, and run as expected failures, so one that starts passing has to come
-off the list:
+before `due`, `check_now` split into calls of 200 and sent again after a
+passing refusal, files written under their own drive when two drives of a site
+hold the same id, and a site's ended grant. The other 6 are listed in the test
+with the reason each fails, and run as expected failures, so one that starts
+passing has to come off the list:
 
-- Eleven go on to a shared site, which this build doesn't read. In three of
-  them the mailbox half passes first.
-- A mailbox write carries no tag entries (see Tags). That fails the case on
-  the entries a holder can open, the case on reading the list again after a
-  stale refusal, which also resends the list read at the start of the work,
-  and the pinned walk case, since no list is kept for a pinned version and
-  `pinned_list_lost` is never sent.
+- A write carries no tag entries (see Tags), a site's included. That fails the
+  case on the entries a holder can open, the case on reading the list again
+  after a stale refusal, which also resends the list read at the start of the
+  work, and the pinned walk case, since no list is kept for a pinned version
+  and `pinned_list_lost` is never sent.
+- The batch read reads no library column, so a file's write carries no column
+  text.
+- A handle the change feed didn't issue for that source is refused as
+  invalid, and the loop then walks the source from the start, which writes it.
 - The opt-in screen is the answering copy's console, whose own tests cover
   it. It isn't wired to this harness.
 
@@ -465,8 +513,8 @@ only. 7.0.0 adds the asker's own mailbox coverage and first-pass state to
 
 ## What it doesn't do
 
-- **Shared sites.** A site's work is dropped. Reading sites needs the sync
-  copy's own Graph identity and its tripwire, built separately.
+- **A site's presence check, tag entries and library columns.** See
+  [a chosen site's work](#a-chosen-sites-work).
 - **Confirming pending stops with the index.** Passing a stop on is the
   answering copy's call, not the sync copy's.
 

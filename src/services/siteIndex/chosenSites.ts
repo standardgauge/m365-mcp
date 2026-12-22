@@ -47,3 +47,8 @@ export async function activeChosenSite(siteId: string, now: number, tenantId?: s
   if (!site || siteExpired(site, now)) return null;
   return site;
 }
+
+/** The ids of chosen sites whose lifetime has run out at `now`. */
+export async function expiredChosenSites(now: number, tenantId?: string): Promise<string[]> {
+  return (await listChosenSites(tenantId)).filter((s) => siteExpired(s, now)).map((s) => s.siteId);
+}
