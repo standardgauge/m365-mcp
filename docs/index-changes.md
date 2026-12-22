@@ -84,6 +84,7 @@ system. Another system's call is `404`.
 | `202` | `joined` | Rebuild: joined to a later slot under the rebuild cap. Not success: nothing has been written yet. Each clear carries `slotAt`. |
 | `202` | `queued`, `sent` | Check: kept for the sync copy to send, then sent. Each ask shows `marked`, `skipped` (no live grant here) or `dropped` (the index refused it). |
 | `503` | `not_cleared_yet` | Rebuild or stop: the index hasn't written the entry. The target is held, and the request is sent again every minute. Retry with the same request id. |
+| `503` | `not_queued_yet` | Check: not every ask the call planned was kept. Some may be sent already; the rest are not. Retry with the same request id, which keeps the rest. |
 | `429` | `rebuild_cap` | Rebuild: the partition is held by the cap until an administrator releases it. |
 | `400` | | `invalid_request`: the body doesn't fit. |
 | `401` | | `unauthenticated` or `secret_expired`. |
@@ -258,6 +259,23 @@ out, and the sync loop checks them as for any check: a refused item leaves
 the index only as a `removed` check result under that work's lease. Nothing
 covers the whole firm, and nothing raises the policy revision.
 
+A check is `queued` or `sent` only once every ask it was split into is kept.
+The call's record notes how many asks it planned before any is kept, and is
+marked kept only after the last one is. A status lookup that finds fewer asks,
+or a call not marked kept, answers `not_queued_yet` rather than reporting the
+part that happened to be kept as the whole. Asks already kept are sent as
+usual; a retry with the same request id keeps the rest and keeps none twice.
+
+Each ask is sent by one sender. Every sync worker in every replica of the
+sync copy reads the same waiting asks, so a sender claims an ask first: it
+writes its own token and a claim expiry, five minutes on, against the version
+of the row it read. Of two senders that read the same ask, one claim lands and
+the other sends nothing. Only the sender holding the claim settles the ask, so
+two senders' answers never overwrite each other. A claim older than five
+minutes was left by a sender that died, and the next sender takes the ask over.
+A check_now call gives up after 30 seconds, so a live sender never loses its
+claim.
+
 An ask still waiting 15 minutes after it was kept alerts the operator once,
 `ALERT index check not sent`, from the answering copy's minute round: the sync
 copy isn't sending them, or the index keeps answering try again.
@@ -316,7 +334,7 @@ table as empty, and asks wait and alert.
 | `IndexChangeNonces` | Each signed request's nonce, for ten minutes | Answering copy |
 | `IndexChangeRequests` | Each call: system, request id, a digest of the body, the clear each target came to; and a row per accepted call under its system and hour, with that hour's alert | Answering copy |
 | `IndexRebuildCap` | Per partition: its webhook rebuilds in the last 24 hours, the slot waiting, whether it is held | Answering copy |
-| `IndexCheckAsks` | Each `check_now` call to make: partition, item ids, state, count marked | Answering copy keeps; sync copy settles |
+| `IndexCheckAsks` | Each `check_now` call to make: partition, item ids, state, count marked, the sender's claim | Answering copy keeps; sync copy settles |
 
 All of them hold ids, times and counts only, never content.
 
