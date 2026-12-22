@@ -40,7 +40,7 @@ import { ChangeFeedRefused } from '../services/changeFeed/config.js';
 import { GrantRefused } from '../services/indexGrants/config.js';
 import type { CheckOutcome, ReadOutcome } from '../services/indexBatch.js';
 import type { SwitchState, WalkScope, WalkVerdict } from '../services/indexSync/control.js';
-import { SyncLoop, SWITCHED_OFF_WAIT_MS, UNAVAILABLE_WAIT_MS, type LoopHooks } from '../services/indexSync/loop.js';
+import { newLoopState, SyncLoop, SWITCHED_OFF_WAIT_MS, UNAVAILABLE_WAIT_MS, type LoopHooks } from '../services/indexSync/loop.js';
 import { describeRead, newTagState, type SyncTagRead } from '../services/indexSync/tags.js';
 import { PRESENCE_FOLDERS, processWork, type MailboxSession, type SyncDeps, type WorkResult } from '../services/indexSync/work.js';
 import { RETRY_AFTER_MAX_MS, WriterClient, type PartitionRef, type TagVersion, type Work } from '../services/indexSync/writer.js';
@@ -664,6 +664,31 @@ describe('the policy revision', () => {
       await together([loop.once(), loop.once(), loop.once(), loop.once()], h);
       const sent = r.index.calls.filter((c) => c.call === 'policy_revision');
       expect(sent.map((c) => c.body)).toEqual([expect.objectContaining({ revision: 3 }), expect.objectContaining({ revision: 4 })]);
+    });
+
+    it('it is sent once between loops built on one shared state', async () => {
+      const r = rig();
+      const state = newLoopState();
+      const deps = { ...r.deps, policyRevision: async () => 3 };
+      const h = held(r);
+      await together([new SyncLoop(deps, 1, undefined, state).once(), new SyncLoop(deps, 1, undefined, state).once()], h);
+      expect(r.index.calls.map((c) => c.call)).toEqual(['policy_revision', 'due', 'due']);
+    });
+
+    it('a rise while the lower one is out is sent once, after that answer', async () => {
+      const { r, revision, loop } = revisionRig();
+      const h = held(r);
+      const first = loop.once();
+      while (h.out() === 0) await new Promise((res) => setImmediate(res));
+      revision.value = 4;
+      const later = [loop.once(), loop.once()];
+      for (let i = 0; i < 20; i++) await new Promise((res) => setImmediate(res));
+      expect(h.out()).toBe(1);
+      h.release();
+      await Promise.all([first, ...later]);
+      const sent = r.index.calls.filter((c) => c.call === 'policy_revision');
+      expect(sent.map((c) => c.body)).toEqual([expect.objectContaining({ revision: 3 }), expect.objectContaining({ revision: 4 })]);
+      expect(r.index.calls.filter((c) => c.call === 'due')).toHaveLength(3);
     });
 
     it('a refusal is sent again once before the next asks, not once per worker', async () => {
