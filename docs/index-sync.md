@@ -463,8 +463,27 @@ of the person's folders, read with the sync copy's own site identity
 | `MCP_SYNC_GRAPH_IDENTITY_CLIENT_ID` | The client id of the sync copy's Graph identity (`<appName>-sync`), which reads the tag list. Only when tags are on |
 | `INDEX_SYNC_TAG_COLUMNS` | The library columns that hold a client, deal or subject, by internal name, separated by commas, at most 20. Unset reads none. The image refuses to start on a name that isn't an internal column name |
 
-The templates don't set these yet, as they don't yet set the grant
-registration's settings ([sync-only copy](sync-copy.md#deploying-it)). The
+With `syncCopy`, the templates set the writer's three from two parameters,
+each only when given: `mcpIndexWriterUrl` and `mcpIndexWriterAudience` set
+`MCP_INDEX_WRITER_URL` and `MCP_INDEX_WRITER_AUDIENCE`, and
+`MCP_INDEX_WRITER_IDENTITY_CLIENT_ID` is the sync copy's own identity,
+`<appName>-sync`, whose principal id the index lets in. It isn't a
+parameter: the sync copy carries only its own two identities and the
+image-pull one ([what keeps the two apart](sync-copy.md#what-keeps-the-two-apart)),
+so no other client id could get a token. The
+deployment refuses one of the two without the other, and a URL the image
+would refuse at startup wherever a template can tell: not `https`, user info,
+a query or a fragment, or an address outside the private ranges
+([where the index is](#where-the-index-is)). A template can't resolve a name,
+so a name passes and the image resolves it. About an address written out it
+is stricter than the image: an IPv4 address must be four plain decimal
+numbers, and an IPv6 one in `fc00::/7` as written. The check is `infra/index-address.bicep`, held to
+the image's by `src/__tests__/indexAddress.test.ts`. Set by hand on the
+Container App instead, these settings are removed the next time the template
+is applied without them.
+
+The templates don't set `MCP_INDEX_SYNC_LOOP_ENABLED`,
+`MCP_INDEX_SYNC_WORKERS` or `MCP_SYNC_GRAPH_IDENTITY_CLIENT_ID`. The
 templates do create `IndexSyncControl` and `IndexSyncResyncCap`, and give the
 sync copy's storage identity Reader on the first and Contributor on the
 second, each on that table alone; an existing install gets them by applying

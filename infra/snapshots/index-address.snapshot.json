@@ -1,0 +1,274 @@
+{
+  "diagnostics": [],
+  "outputs": {
+    "urlResults": [
+      {
+        "got": true,
+        "label": "a name",
+        "problem": "",
+        "url": "https://index.example.com",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "a name with a port and path",
+        "problem": "",
+        "url": "https://index.example.com:8443/v1",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "surrounding whitespace",
+        "problem": "",
+        "url": "  https://index.example.com/ ",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "upper-case scheme",
+        "problem": "",
+        "url": "HTTPS://index.example.com",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "10/8",
+        "problem": "",
+        "url": "https://10.1.2.3",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "172.16/12, low end",
+        "problem": "",
+        "url": "https://172.16.0.1",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "172.16/12, high end",
+        "problem": "",
+        "url": "https://172.31.255.254",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "192.168/16",
+        "problem": "",
+        "url": "https://192.168.0.10:8443/",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "100.64/10, low end",
+        "problem": "",
+        "url": "https://100.64.0.1",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "100.64/10, high end",
+        "problem": "",
+        "url": "https://100.127.255.255",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "unique local fc",
+        "problem": "",
+        "url": "https://[fc00::1]",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "unique local fd, upper case, with port",
+        "problem": "",
+        "url": "https://[FD12:3456::1]:8443/",
+        "want": true
+      },
+      {
+        "got": false,
+        "label": "empty",
+        "problem": "is not set",
+        "url": "",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "whitespace only",
+        "problem": "is not set",
+        "url": "   ",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "http",
+        "problem": "must be https",
+        "url": "http://10.1.2.3",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "no scheme",
+        "problem": "must be https",
+        "url": "index.example.com",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "user info",
+        "problem": "must carry no user info, query or fragment",
+        "url": "https://user:pass@index.example.com",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "query",
+        "problem": "must carry no user info, query or fragment",
+        "url": "https://index.example.com/?a=1",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "fragment",
+        "problem": "must carry no user info, query or fragment",
+        "url": "https://index.example.com/#a",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "no host",
+        "problem": "has no host",
+        "url": "https://",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "public IPv4",
+        "problem": "203.0.113.10 is not a private address; the index is reached only at a private one",
+        "url": "https://203.0.113.10",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "just below 172.16/12",
+        "problem": "172.15.255.255 is not a private address; the index is reached only at a private one",
+        "url": "https://172.15.255.255",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "just above 172.16/12",
+        "problem": "172.32.0.1 is not a private address; the index is reached only at a private one",
+        "url": "https://172.32.0.1",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "just above 100.64/10",
+        "problem": "100.128.0.1 is not a private address; the index is reached only at a private one",
+        "url": "https://100.128.0.1",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "loopback",
+        "problem": "127.0.0.1 is not a private address; the index is reached only at a private one",
+        "url": "https://127.0.0.1",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "link-local, the metadata endpoint",
+        "problem": "169.254.169.254 is not a private address; the index is reached only at a private one",
+        "url": "https://169.254.169.254",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "unspecified",
+        "problem": "0.0.0.0 is not a private address; the index is reached only at a private one",
+        "url": "https://0.0.0.0",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "an octet over 255",
+        "problem": "10.0.0.256 must be written as four decimal numbers from 0 to 255",
+        "url": "https://10.0.0.256",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "three parts",
+        "problem": "10.1.2 must be written as four decimal numbers from 0 to 255",
+        "url": "https://10.1.2",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "leading zero",
+        "problem": "010.1.2.3 must be written as four decimal numbers from 0 to 255",
+        "url": "https://010.1.2.3",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "one number",
+        "problem": "167772161 must be written as four decimal numbers from 0 to 255",
+        "url": "https://167772161",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "hex last label",
+        "problem": "index.0x1 must be written as four decimal numbers from 0 to 255",
+        "url": "https://index.0x1",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "IPv6 loopback",
+        "problem": "[::1] is not a private address; the index is reached only at a private one, and an IPv6 address must be in fc00::/7",
+        "url": "https://[::1]",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "IPv6 link-local",
+        "problem": "[fe80::1] is not a private address; the index is reached only at a private one, and an IPv6 address must be in fc00::/7",
+        "url": "https://[fe80::1]",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "IPv6 public",
+        "problem": "[2001:db8::1] is not a private address; the index is reached only at a private one, and an IPv6 address must be in fc00::/7",
+        "url": "https://[2001:db8::1]",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "IPv6 short first group",
+        "problem": "[fc0::1] is not a private address; the index is reached only at a private one, and an IPv6 address must be in fc00::/7",
+        "url": "https://[fc0::1]",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "IPv4-mapped, private",
+        "problem": "[::ffff:10.0.0.1] is not a private address; the index is reached only at a private one, and an IPv6 address must be in fc00::/7",
+        "url": "https://[::ffff:10.0.0.1]",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "IPv4-mapped, public",
+        "problem": "[::ffff:203.0.113.10] is not a private address; the index is reached only at a private one, and an IPv6 address must be in fc00::/7",
+        "url": "https://[::ffff:203.0.113.10]",
+        "want": false
+      }
+    ]
+  },
+  "predictedResources": []
+}
