@@ -178,8 +178,9 @@ old, or when a change has no snapshot after it.
 module creates two alert rules, both notifying
 `settingsBackupAlertActionGroupId` when it is set. Attach an action group so
 they reach someone; without one they only show under Alerts in the portal. An
-email address in it receives nothing until its owner confirms it ([runbook:
-the alert](operations-runbook.md#who-the-alert-reaches)).
+email address in it receives nothing until its owner confirms it with the code
+Azure mails, which expires after 30 minutes ([runbook: the
+alert](operations-runbook.md#who-the-alert-reaches)).
 
 - `<account>-change-without-snapshot`. When a change is left without a
   snapshot the server logs `[settingsBackup] ALERT settings change has no

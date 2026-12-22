@@ -628,11 +628,39 @@ and raise the alert; the next check, within ten minutes, catches up once it has.
 ### Who the alert reaches
 
 Without an action group the alert only shows under **Alerts** in the portal.
-Azure sends each email address in an action group a message titled "Verify your
-email for Azure Monitor action group", and sends it no alerts until its owner
-follows the link. Confirm the address, then use **Test action group** in the
-portal and see the test mail arrive. An alert that fired before that is not
-sent again.
+
+An email address in an action group gets no alerts until its owner confirms
+it. Azure sends the address a message titled "Verify your email for Azure
+Monitor action group", with a link and a six-digit code. The owner opens the
+link and enters the code on that page. Opening the link without entering the
+code confirms nothing, and the code expires 30 minutes after the message is
+sent. So have whoever reads that mailbox on hand when you add the address.
+
+The action group shows the address as `Enabled` whether or not it has been
+confirmed, so its status proves nothing. A test does. Use **Test action
+group** in the portal, or send one from the command line:
+
+```bash
+GROUP_ID=$(az monitor action-group show -g "$RG" -n "<action group>" --query id -o tsv)
+az rest --method post \
+  --url "https://management.azure.com$GROUP_ID/createNotifications?api-version=2023-01-01" \
+  --body '{"alertType":"logalertv2","emailReceivers":[{"name":"<receiver name>","emailAddress":"<address>","useCommonAlertSchema":false}]}'
+```
+
+A confirmed address gets the test mail within a minute or two. For an address
+that has not been confirmed the request is refused with `There are no valid
+receivers in the request`, and nothing is sent.
+
+If the code expired, remove the address from the group and add it again. Azure
+then sends a new message with a new code:
+
+```bash
+az monitor action-group update -g "$RG" -n "<action group>" --remove-action "<receiver name>"
+az monitor action-group update -g "$RG" -n "<action group>" \
+  --add-action email "<receiver name>" "<address>"
+```
+
+An alert that fired before the address was confirmed is not sent again.
 
 ### Changing the retention
 
