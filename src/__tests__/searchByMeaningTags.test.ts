@@ -151,7 +151,7 @@ class TaggedIndex {
         partition: h.e.partition, source: h.e.source, itemId: h.e.itemId, chunk: 0, rank: i + 1,
         ...(filter !== null ? { tagMatch: h.match } : {}),
       })),
-      partitions: partitions.map((p) => ({ partition: p, searched: true, lastSuccess: INDEXED_AT })),
+      partitions: partitions.map((p) => ({ partition: p, searched: true, lastSuccess: INDEXED_AT, ...(p.kind === 'mailbox' ? { coverage: 100, firstPass: 'finished' } : {}) })),
     };
   }
 }

@@ -177,7 +177,7 @@ class FakeIndex {
       contract: INDEX_PROTOCOL_VERSION,
       ok: true,
       candidates: all.slice(0, 50).map((c, i) => ({ ...c, rank: i + 1 })),
-      partitions: partitions.map((p) => ({ partition: p, searched: true, lastSuccess: INDEXED_AT })),
+      partitions: partitions.map((p) => ({ partition: p, searched: true, lastSuccess: INDEXED_AT, ...(p.kind === 'mailbox' ? { coverage: 100, firstPass: 'finished' } : {}) })),
     }));
   }
 }

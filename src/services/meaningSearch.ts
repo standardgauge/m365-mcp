@@ -42,7 +42,7 @@ import { ToolCallError } from './toolErrors.js';
 import { takeQuestion } from './meaningLimits.js';
 import {
   FIND_TIMEOUT_MS, MAX_SITES_PER_QUESTION, QUESTION_MAX_CHARS,
-  type Candidate, type FindOutcome, type ForgetItem, type KeywordOnlyReason, type MeaningBackend, type Partition, type PartitionReport,
+  type Candidate, type FindOutcome, type FirstPass, type ForgetItem, type KeywordOnlyReason, type MeaningBackend, type Partition, type PartitionReport,
 } from './meaningBackend.js';
 import { LIVE_READ_CONCURRENCY, liveReadRule, LiveReader, type LiveItem, type LiveReadCode, type ReadTarget } from './meaningLiveRead.js';
 import type { TextChunk } from './meaningLiveRead.js';
@@ -233,6 +233,41 @@ export interface MeaningResult {
   tagMatch?: boolean;
 }
 
+/** The caller's own mailbox as find reported it: its age, with its coverage and first-pass state beside it. */
+export interface MailboxReport {
+  searched: boolean;
+  lastSuccess: string | null;
+  /** Searched, and its last success more than STALE_AFTER_MS before the question. */
+  stale: boolean;
+  /** A whole percent, or null before anything readable was sent or when it wasn't searched. */
+  coverage: number | null;
+  /** Shown wherever coverage is: the figure means little before the first pass has finished. */
+  firstPass: FirstPass;
+}
+
+/** A site as find reported it: whether it was searched and its last success, to the hour. Never its coverage. */
+export interface SiteReport {
+  site: string;
+  searched: boolean;
+  lastSuccess: string | null;
+  /** Searched, and its last success more than STALE_AFTER_MS before the question. */
+  stale: boolean;
+}
+
+export interface MeaningIndexReport {
+  partitionsSearched: number;
+  partitionsNotSearched: number;
+  oldestSync: string | null;
+  /** Only when the caller's mailbox was in the question. */
+  mailbox?: MailboxReport;
+  /**
+   * Each site asked about, in the order asked, as find reported it. Its age
+   * and nothing else: a site's coverage goes only to an administrator,
+   * through the console.
+   */
+  sites: SiteReport[];
+}
+
 export interface MeaningAnswer {
   results: MeaningResult[];
   count: number;
@@ -240,7 +275,7 @@ export interface MeaningAnswer {
   keywordOnlyReason?: KeywordOnlyReason;
   mayBeIncomplete?: true;
   notes: string[];
-  index?: { partitionsSearched: number; partitionsNotSearched: number; oldestSync: string | null };
+  index?: MeaningIndexReport;
   /**
    * Only with tags on, and only names from entries the caller can open:
    * those recognised in the question, those filtered by, and the names given
@@ -262,7 +297,49 @@ const TAGS_UNAVAILABLE_NOTE = 'Tags could not be read just now, so none were use
 const TAGS_NOT_RECOGNISED_NOTE = 'Some tag names given match no tag you can see, so they were not used.';
 const TAGS_FILLED_NOTE = 'Results with tagMatch false do not carry the tags filtered by. They fill out the answer.';
 
+/** A searched partition whose last success is older than this is named as stale. It is still searched. */
+export const STALE_AFTER_MS = 3 * 60 * 60 * 1000;
+
+const STALE_NOTE = 'Some of what was searched last synced more than three hours ago, so recent changes there may be missing.';
+const FIRST_PASS_NOTE = 'Your mailbox is still being indexed for the first time, so search by meaning may miss some of it.';
+
 const INCOMPLETE_NOTE = 'Some items could not be checked just now, so this answer may be incomplete. Asking again later may find more.';
+
+/**
+ * What the answer says about the partitions find searched, from find's own
+ * report and nothing fetched for it. Each site asked about gets its own age;
+ * one find didn't report on has no age to give and is left out. Staleness is worked out from the last
+ * success as given: a site's is rounded down to the hour, so a site can be
+ * named stale up to an hour early, never late. A partition that has never
+ * synced has no age to judge and isn't named stale; its null last success
+ * says so.
+ */
+function indexReport(reports: readonly PartitionReport[], asked: readonly Partition[], now: number): MeaningIndexReport {
+  const searched = reports.filter((r) => r.searched);
+  const times = searched.map((r) => r.lastSuccess).filter((t): t is string => t !== null).sort();
+  const stale = (r: PartitionReport): boolean => r.searched && r.lastSuccess !== null && now - Date.parse(r.lastSuccess) > STALE_AFTER_MS;
+  const index: MeaningIndexReport = {
+    partitionsSearched: searched.length,
+    partitionsNotSearched: reports.length - searched.length,
+    oldestSync: searched.some((r) => r.lastSuccess === null) ? null : (times[0] ?? null),
+    sites: asked.flatMap((p) => {
+      if (p.kind !== 'site') return [];
+      const r = reports.find((x) => x.partition.kind === 'site' && x.partition.site === p.site);
+      return r ? [{ site: p.site, searched: r.searched, lastSuccess: r.lastSuccess, stale: stale(r) }] : [];
+    }),
+  };
+  const own = reports.find((r) => r.partition.kind === 'mailbox');
+  if (own) {
+    index.mailbox = {
+      searched: own.searched,
+      lastSuccess: own.lastSuccess,
+      stale: stale(own),
+      coverage: own.coverage ?? null,
+      firstPass: own.firstPass ?? 'running',
+    };
+  }
+  return index;
+}
 
 function lower(id: string): string {
   return id.toLowerCase();
@@ -712,13 +789,9 @@ export async function searchByMeaning(args: MeaningArgs, ctx: MeaningContext): P
     answer.keywordOnlyReason = found.fallback;
     notes.push(KEYWORD_NOTES.get(found.fallback) ?? '');
   } else {
-    const searched = reports.filter((r) => r.searched);
-    const times = searched.map((r) => r.lastSuccess).filter((t): t is string => t !== null).sort();
-    answer.index = {
-      partitionsSearched: searched.length,
-      partitionsNotSearched: reports.length - searched.length,
-      oldestSync: searched.some((r) => r.lastSuccess === null) ? null : (times[0] ?? null),
-    };
+    answer.index = indexReport(reports, partitions, now);
+    if (answer.index.mailbox?.stale || answer.index.sites.some((s) => s.stale)) notes.push(STALE_NOTE);
+    if (answer.index.mailbox?.searched && answer.index.mailbox.firstPass === 'running') notes.push(FIRST_PASS_NOTE);
   }
   if (tagList) {
     answer.tags = { recognised: recognised.map((e) => e.name), filteredBy: named.entries.map((e) => e.name), notRecognised: named.notRecognised };

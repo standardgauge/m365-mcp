@@ -98,7 +98,32 @@ because the live read decides what comes back.
    `changedSinceIndexed`.
 
 The answer also says how old the oldest searched partition is (`index.oldestSync`)
-and how many partitions were searched.
+and how many partitions were searched. Beside them, `index.mailbox` gives the
+caller's own mailbox as the index reported it: whether it was searched, its
+last successful sync, its coverage as a whole percent, and whether its first
+pass has finished (`firstPass`, `running` or `finished`). The first-pass state
+goes everywhere the coverage does, because the figure means little before the
+first pass finishes. A mailbox that wasn't searched shows `coverage: null` and
+`firstPass: "running"`. While the mailbox's first pass is still running, a note
+says search by meaning may miss some of it.
+
+A site gets its age and nothing else. `index.sites` lists each site asked
+about, in the order asked, with whether it was searched (`searched`), its last
+success (`lastSuccess`) and whether it is stale (`stale`). The index gives a
+site's last success rounded down to the hour, and never its coverage: opening a site doesn't mean
+opening every file in it, and anything counted over its files would move with
+files the caller can't see. This server never asks the index's `status` for a
+site's coverage to put in an answer; that figure is the console's, for an
+administrator.
+
+A searched partition whose last success is more than three hours before the
+question is named as stale: `index.mailbox.stale` for the mailbox, and
+`stale` on its entry in `index.sites` for a site. It is still searched and the answer
+still goes out, with a note saying recent changes there may be missing.
+Staleness is worked out from the last success the index gave, so a site, whose
+time is rounded down, can be named stale up to an hour early and never late. A
+partition that has never synced has no age to judge and isn't named stale; its
+`lastSuccess` is null.
 
 ## When the answer is by keyword
 
@@ -166,8 +191,9 @@ Each call is a JSON `POST` to `{SEARCH_BY_MEANING_INDEX_URL}/{call}` with a
 bearer token from the managed identity. Every body carries `contract`, the
 protocol version, now `7.1.0`; an answer with another major version is read as
 unavailable. Since 7.0.0 the index's report on the asker's own mailbox also
-carries its coverage and whether its first pass has finished; this build reads
-past both and doesn't show them yet. An answer is read to at most 1 MiB, counted on the bytes as they
+carries its coverage and whether its first pass has finished, and a site's
+report carries its last success to the hour and nothing else; the answer shows
+them as above. An answer is read to at most 1 MiB, counted on the bytes as they
 arrive and before any of it is parsed; a longer one is cut off there and read
 as unavailable. The server makes two calls:
 
@@ -180,7 +206,11 @@ as unavailable. The server makes two calls:
   its partition, its source (`{ kind: "mail_folder", folderId }` or
   `{ kind: "drive", driveId }`), its item id, chunk number and rank, and, when
   the find filtered by tags, `tagMatch`; each partition report says whether it
-  was searched and when it last synced.
+  was searched and when it last synced, and a mailbox's also carries
+  `coverage` (a whole percent or null) and `firstPass`. A mailbox report
+  without both, a site report carrying either, or a site's last success that
+  isn't on the hour doesn't fit the contract, and the answer is read as
+  unavailable.
 - `forget`: `{ contract, partition, items }`, each item its source, id and
   reason, `not_in_own_mailbox` or `policy_blocked`.
 

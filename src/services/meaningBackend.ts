@@ -16,7 +16,8 @@
  * the protocol version in `contract` and a bearer token for the index's
  * audience. Two calls are used here: `find` (the question, the partitions
  * this server built, optional dates and tag numbers; answers ranked
- * candidates and a report per partition) and `forget` (items the live read showed must go, each with
+ * candidates and a report per partition: its age, and for the asker's own
+ * mailbox its coverage and first-pass state) and `forget` (items the live read showed must go, each with
  * its reason). An answer is `{ ok: true, ... }` or a refusal
  * `{ ok: false, refusal: { code, kind } }`. The answer is checked field by
  * field; anything that doesn't fit is treated as the index being unavailable.
@@ -68,12 +69,23 @@ export interface Candidate {
   tagMatch?: boolean;
 }
 
+/** Whether a mailbox's first pass through the index has finished. Coverage means little before it has. */
+export type FirstPass = 'running' | 'finished';
+
 export interface PartitionReport {
   partition: Partition;
   /** False when the backend skipped it: being cleared, stopped, or never filled. */
   searched: boolean;
-  /** The partition's last successful sync, or null. */
+  /** The partition's last successful sync, or null. A site's is to the hour. */
   lastSuccess: string | null;
+  /**
+   * The asker's own mailbox only, never a site: its coverage as a whole
+   * percent, null before anything readable was sent or when it wasn't
+   * searched. The index gives it on a mailbox and never on a site.
+   */
+  coverage?: number | null;
+  /** On exactly the partitions coverage is on. */
+  firstPass?: FirstPass;
 }
 
 /** Why the answer is by keyword alone. A code the caller is shown. */
@@ -229,6 +241,8 @@ export function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<
   });
 }
 
+const HOUR_MS = 60 * 60 * 1000;
+
 const OBJECT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TIME_PREFIX = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/;
 const TIME_FRACTION = /^\.\d{1,3}$/;
@@ -324,8 +338,23 @@ export function readFindAnswer(answer: unknown, sent: readonly Partition[]): Fin
     const partition = parsePartition(raw.partition);
     if (!partition || typeof raw.searched !== 'boolean') return UNAVAILABLE;
     if (raw.lastSuccess !== null && !isTime(raw.lastSuccess)) return UNAVAILABLE;
+    const lastSuccess = raw.lastSuccess as string | null;
+    // Since 7.0.0 a mailbox carries its coverage and first-pass state and a site never does,
+    // and a site's last success is to the hour. A report that breaks either is not the contract.
+    if (partition.kind === 'mailbox') {
+      if (!('coverage' in raw) || !(raw.coverage === null || (isCount(raw.coverage) && raw.coverage <= 100))) return UNAVAILABLE;
+      if (raw.firstPass !== 'running' && raw.firstPass !== 'finished') return UNAVAILABLE;
+    } else {
+      if ('coverage' in raw || 'firstPass' in raw) return UNAVAILABLE;
+      if (lastSuccess !== null && Date.parse(lastSuccess) % HOUR_MS !== 0) return UNAVAILABLE;
+    }
     if (!sent.some((p) => samePartition(p, partition))) continue;
-    partitions.push({ partition, searched: raw.searched, lastSuccess: raw.lastSuccess as string | null });
+    const report: PartitionReport = { partition, searched: raw.searched, lastSuccess };
+    if (partition.kind === 'mailbox') {
+      report.coverage = raw.coverage as number | null;
+      report.firstPass = raw.firstPass as FirstPass;
+    }
+    partitions.push(report);
   }
   return { ok: true, candidates, partitions };
 }
