@@ -1,5 +1,6 @@
 // Conformance tests for m365-mcp, which makes every call and answers none. The
-// suite runs m365-mcp's sync step, and its console's opt-in screen, against a
+// suite runs m365-mcp's sync step, its console's opt-in screen, and what it
+// does with a webhook call to check now, against a
 // scripted index that hands out the work each test names, records every
 // request, and fails the test on one that doesn't fit the schema. A real m365-mcp passes these with a harness over its
 // Graph double; the fake passes them with its switches.
@@ -11,7 +12,7 @@ import { problemsOf, type Shape } from '../shape';
 import { isCompatible } from '../version';
 import { ensure, same, type ConformanceCase } from './assert';
 import { ARCHIVE, AT, BLOCKED_LABEL, DOCUMENTS, FIXTURE, INBOX, ITEMS, OTHER_SITE, PEOPLE, RECORDS, SITE } from './fixture';
-import type { Caller, Fixture, McpSide } from './sides';
+import type { Caller, Fixture, ItemAt, McpSide } from './sides';
 
 const ADELE: PartitionRef = { kind: 'mailbox', owner: PEOPLE.adele };
 const BIANCA: PartitionRef = { kind: 'mailbox', owner: PEOPLE.bianca };
@@ -120,6 +121,8 @@ class ScriptedIndex {
         return Promise.resolve({ contract: v, ok: true, revision: (request as IndexRequest<'policy_revision'>).revision });
       case 'status':
         return Promise.resolve({ contract: v, ok: true, partitions: [], newestRecord: this.newestRecord });
+      case 'check_now':
+        return Promise.resolve({ contract: v, ok: true, marked: (request as IndexRequest<'check_now'>).items?.length ?? 0 });
       case 'opt_in':
         this.newestRecord += 1;
         return Promise.resolve({ contract: v, ok: true, requestId: (request as IndexRequest<'opt_in'>).requestId, record: this.newestRecord });
@@ -155,6 +158,10 @@ class ScriptedIndex {
 
   statuses(): IndexRequest<'status'>[] {
     return this.sent.flatMap((s) => (s.op === 'status' ? [s.request] : []));
+  }
+
+  checkNows(): IndexRequest<'check_now'>[] {
+    return this.sent.flatMap((s) => (s.op === 'check_now' ? [s.request] : []));
   }
 
   dues(): IndexRequest<'due'>[] {
@@ -204,6 +211,11 @@ function ensureChained(writes: readonly Write[], from: string | null, message: s
     ensure(w.more === (i < writes.length - 1), `${message}: only the last page ends the feed`);
     expected = w.cursor;
   });
+}
+
+/** Synthetic items in Adele's inbox that m365-mcp is asked about by name. */
+function askedAbout(n: number): ItemAt[] {
+  return Array.from({ length: n }, (_, i) => ({ grant: ADELE, source: IN_INBOX, itemId: `AAMkAGI2-asked-${String(i).padStart(3, '0')}` }));
 }
 
 function outcomes(index: ScriptedIndex): string[] {
@@ -817,6 +829,58 @@ export function mcpConformance(): readonly ConformanceCase<McpSide>[] {
         same(index.ops(), ['status', 'opt_in'], 'an administrator adding a site, the same way');
         same(index.statuses().map((r) => r.viewer), [admin], 'status as the administrator looking');
         same(index.optIns().map((r) => [r.seenRecord, r.kind, r.target]), [[10, 'site_added', SITE_GRANT]], 'the newest number, which the accepted opt-in moved on');
+      },
+    },
+    {
+      name: 'marks the items another system asked about with check_now, by source and id, one partition a call and at most 200 items a call, only where it holds a live grant, and sends nothing else',
+      async run(side) {
+        await side.harness.grant(ADELE, OPT_IN);
+        await side.harness.grant(SITE_GRANT, OPT_IN);
+        const index = new ScriptedIndex();
+        const adele = [AT.lunchPlan, ...askedAbout(LIMITS.checkNowItems + 4)];
+        await side.checkNow(index.call, { kind: 'items', items: [...adele, AT.budget, AT.retention, AT.biancaNote, AT.lunchPlan] });
+        same([...new Set(index.ops())], ['check_now'], 'only check_now');
+        const calls = index.checkNows();
+        ensure(calls.every((c) => c.items !== null && c.items.length >= 1 && c.items.length <= LIMITS.checkNowItems), 'at most a call\'s worth each');
+        ensure(!calls.some((c) => JSON.stringify(c.partition) === JSON.stringify(BIANCA)), 'nothing for a mailbox without a grant');
+        const named = (ref: PartitionRef) => calls.filter((c) => JSON.stringify(c.partition) === JSON.stringify(ref)).flatMap((c) => c.items ?? []).map((i) => `${key(i.source)}|${i.itemId}`).sort();
+        same(named(ADELE), adele.map((a) => `${key(a.source)}|${a.itemId}`).sort(), 'every item asked about in the mailbox, once each, under its folder');
+        same(calls.filter((c) => JSON.stringify(c.partition) === JSON.stringify(ADELE)).length, 2, 'split across two calls');
+        same(named(SITE_GRANT), [`${key(IN_DOCUMENTS)}|${ITEMS.budget}`, `${key(IN_RECORDS)}|${ITEMS.retention}`].sort(), 'each file under its own drive');
+      },
+    },
+    {
+      name: 'marks a whole mailbox or site with one check_now naming no items, nothing for one without a live grant, and checks what due hands out as for any check',
+      async run(side) {
+        await side.harness.grant(SITE_GRANT, OPT_IN);
+        const index = new ScriptedIndex();
+        await side.checkNow(index.call, { kind: 'partition', partition: SITE_GRANT });
+        await side.checkNow(index.call, { kind: 'partition', partition: ADELE });
+        same(index.checkNows().map((c) => [c.partition, c.items]), [[SITE_GRANT, null]], 'one call, for the site only, naming no items');
+        await side.harness.labelItem(AT.budget, 'Finance');
+        await side.harness.blockLabel('Finance');
+        const checked = await step(side, work(SITE_GRANT, { check: [{ source: IN_DOCUMENTS, itemId: ITEMS.budget }, { source: IN_DOCUMENTS, itemId: ITEMS.scopeDoc }] }));
+        same(outcomes(checked), ['removed', 'allowed'], 'the blocked file is removed by its check result, and only that way');
+        ensure(!checked.ops().some((op) => op === 'forget' || op === 'stop' || op === 'clear'), 'nothing else removes it');
+      },
+    },
+    {
+      name: 'sends a check_now refused as try again again, the same request, in the next sync step before it asks what is due, and drops one refused for good',
+      async run(side) {
+        await side.harness.grant(ADELE, OPT_IN);
+        const index = new ScriptedIndex();
+        index.refuseNext('check_now', 'unavailable', 1);
+        await side.checkNow(index.call, { kind: 'items', items: [AT.lunchPlan] });
+        const first = index.checkNows();
+        same(first.length, 1, 'sent once');
+        await step(side, null, index);
+        const ops = index.ops();
+        ensure(ops.includes('check_now') && ops.indexOf('check_now') < ops.indexOf('due'), 'sent again before due');
+        same(index.checkNows(), first, 'the same request');
+        same((await step(side, null, index)).ops().filter((op) => op === 'check_now'), [], 'not again once taken');
+        index.refuseNext('check_now', 'invalid_request', 1);
+        await side.checkNow(index.call, { kind: 'items', items: [AT.identityNote] });
+        same((await step(side, null, index)).ops().filter((op) => op === 'check_now'), [], 'a refusal for good is dropped');
       },
     },
   ];

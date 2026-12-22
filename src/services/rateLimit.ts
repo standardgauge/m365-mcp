@@ -3,7 +3,8 @@ import { isIP } from 'net';
 import { forwardedClientEntry, stripAddress } from './clientAddress.js';
 
 // Per-client-address request limiter for the unauthenticated public endpoints
-// (login, device, install-poll, mcp).
+// (login, device, install-poll, install-confirm, mcp, and the index changes
+// webhook).
 //
 // Container Apps ingress has no native rate limit, and these routes answer
 // anyone. `device` is the expensive one: every call starts an MSAL device-code
@@ -17,24 +18,29 @@ import { forwardedClientEntry, stripAddress } from './clientAddress.js';
 //
 // Configuration, all optional:
 //   RATE_LIMIT_<ROUTE>_PER_MINUTE  requests per address per minute for that
-//                                  route (LOGIN, DEVICE, INSTALL_POLL, MCP).
+//                                  route (LOGIN, DEVICE, INSTALL_POLL,
+//                                  INSTALL_CONFIRM, MCP, INDEX_CHANGES).
 //                                  0 turns the limiter off for the route.
 //   RATE_LIMIT_TRUSTED_PROXY_HOPS  how many proxies in front of the app append
 //                                  to X-Forwarded-For (see clientAddress.ts).
 
-export type RateLimitedRoute = 'login' | 'device' | 'install-poll' | 'install-confirm' | 'mcp';
+export type RateLimitedRoute = 'login' | 'device' | 'install-poll' | 'install-confirm' | 'mcp' | 'index-changes';
 
 // Defaults sized for a whole office behind one NAT address, not one user.
 // install-poll: the install scripts poll every 2s, so 30/min per install.
 // install-confirm: one GET and one POST per install; wrong codes are also
 // capped per handoff, so this only bounds the table reads.
 // mcp: one request per tool call; an agent can burst, several share an address.
+// index-changes: both webhook routes share it. A system makes a call and polls
+// it; anything faster is a script stuck in a loop, or someone who holds no
+// credential making the server check signatures and fetch Entra's keys.
 export const DEFAULT_LIMITS: Record<RateLimitedRoute, number> = {
   login: 30,
   device: 10,
   'install-poll': 120,
   'install-confirm': 30,
   mcp: 1200,
+  'index-changes': 60,
 };
 
 const WINDOW_MS = 60_000;
@@ -118,11 +124,15 @@ export function trackedAddressCount(): number {
  * Wrap a handler so requests over the route's per-address limit get 429 with
  * Retry-After and never reach it. Place inside withSecurity so the 429 still
  * carries the security headers.
+ *
+ * `counted`, when given, is read on every request: while it answers false the
+ * request goes straight to the handler and isn't counted. A route that answers
+ * 404 while its feature is off passes it, so a 429 can't show the route exists.
  */
-export function withRateLimit(route: RateLimitedRoute, handler: HttpHandler): HttpHandler {
+export function withRateLimit(route: RateLimitedRoute, handler: HttpHandler, counted?: () => boolean): HttpHandler {
   return async (request: HttpRequest, context: InvocationContext): Promise<HttpResponseInit> => {
     const limit = limitFor(route);
-    if (limit === 0) return (await handler(request, context)) ?? {};
+    if (limit === 0 || (counted && !counted())) return (await handler(request, context)) ?? {};
 
     const address = clientAddress(request);
     const retryAfter = take(`${route}|${address}`, limit);

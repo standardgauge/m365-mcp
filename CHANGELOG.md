@@ -16,11 +16,21 @@ forward on its image alone.
 
 ### Upgrade notes
 
-- This release speaks index contract `6.1.1`. Move the index to contract 6
-  with it or before it: an index still at major 5 refuses every call from
-  this server, and this server reads its answers as unavailable, so
+- This release speaks index contract `7.1.0`. Move the index to contract
+  7.1 with it or before it: an index at an older major refuses every call
+  from this server, and this server reads its answers as unavailable, so
   `search_by_meaning` answers by keyword, the console can't reach the index,
-  and the sync loop backs off until both speak major 6.
+  and the sync loop backs off until both speak major 7. An index at 7.0
+  refuses `check_now`, so the webhook's `check` asks wait and alert until it
+  is at 7.1.
+- A deployment that runs the sync copy (`syncCopy=true`) and turns on the
+  index changes webhook reapplies its template, which creates
+  `IndexCheckAsks` and gives the sync copy's storage identity Contributor on
+  it ([docs/index-changes.md](docs/index-changes.md#settings)). Until then
+  the sync copy reads the table as empty and `check` asks wait and alert.
+  Set `MCP_INDEX_CHANGES_ENABLED=true` on the sync copy as well: it sends
+  `check` asks only while its own setting is on, and turning the webhook off
+  means turning it off on both copies.
 - Settings backup needs its own storage account, which a deployment does not
   create, since deploys update the image and never apply Bicep. Until it
   exists the server runs as before with backup off, and the admin console says
@@ -48,6 +58,40 @@ forward on its image alone.
   the sync copy has nothing to do.
 
 ### Added
+
+- The index changes webhook ([docs/index-changes.md](docs/index-changes.md)),
+  off unless `MCP_INDEX_GRANTS_ENABLED=true` and
+  `MCP_INDEX_CHANGES_ENABLED=true`. Another system the firm runs, such as an
+  offboarding script or a relabeling job, calls `POST /api/index/changes`
+  with a request id and `check`, `rebuild` or `stop` for mailboxes, sites or,
+  for `check`, items. An administrator issues each system its own credential
+  in the console, limited to named actions, to any person's mailbox or named
+  people, and to named sites, and never the whole firm: an Entra workload's
+  app-only token, or requests signed with HMAC-SHA256 under a secret that
+  expires. A replayed signed request, an expired secret, and a target or
+  action outside the credential are refused. Rebuild and stop go through the
+  console's clear path and succeed only once the index has written the entry;
+  otherwise they answer an error and the request waits, held, and is retried.
+  Webhook rebuilds are capped at one an hour and three in 24 hours per
+  partition: calls inside the hour join one later slot and hold the target,
+  and a fourth answers `rebuild_cap` until an administrator's console rebuild
+  releases it. `check` is passed to the sync copy, which sends it to the
+  index as `check_now`; a `check` is `queued` or `sent` only once every ask
+  it was split into is kept, and answers `not_queued_yet` until then.
+  Unusual volume, a capped partition and an ask the
+  sync copy hasn't sent each alert. `GET /api/index/changes/{changeId}` looks
+  a call up. Both routes share a per-address limit,
+  `RATE_LIMIT_INDEX_CHANGES_PER_MINUTE` (60 by default); a request that
+  proves no credential writes no audit row; and concurrent calls share one
+  fetch of Entra's key set. With either setting off, the routes answer 404 and
+  the tool list is unchanged.
+- The sync loop sends other systems' asks to check items now as `check_now`
+  before it asks what is due, only for a partition it holds a live grant for
+  and only while `MCP_INDEX_CHANGES_ENABLED` is on in the sync copy
+  ([docs/index-sync.md](docs/index-sync.md#checking-now)). Each ask is
+  claimed by one sender across every worker and replica, sent once and
+  settled only by that sender; a claim left by a sender that died is taken
+  over after five minutes.
 
 - The index sync loop ([docs/index-sync.md](docs/index-sync.md)), off unless
   `MCP_INDEX_SYNC_LOOP_ENABLED=true`, and only ever in the sync-only copy. It

@@ -17,6 +17,7 @@
     "IndexGrantLeases",
     "IndexGrantUsage",
     "auditLog",
-    "IndexSyncResyncCap"
+    "IndexSyncResyncCap",
+    "IndexCheckAsks"
   ]
 }

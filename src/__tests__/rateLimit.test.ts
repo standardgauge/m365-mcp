@@ -4,7 +4,8 @@
  * Covers the window arithmetic, the client-address derivation (rightmost
  * X-Forwarded-For entry by default, so a caller cannot choose its own bucket by
  * prepending addresses), the IPv6 /64 grouping, the memory bound, the env
- * overrides, and that each of the four routes is registered behind it.
+ * overrides, a route that isn't counted while its feature is off, and that
+ * each public route is registered behind it.
  */
 
 import { jest } from '@jest/globals';
@@ -34,6 +35,7 @@ const ENV_KEYS = [
   'RATE_LIMIT_DEVICE_PER_MINUTE',
   'RATE_LIMIT_INSTALL_POLL_PER_MINUTE',
   'RATE_LIMIT_MCP_PER_MINUTE',
+  'RATE_LIMIT_INDEX_CHANGES_PER_MINUTE',
   'RATE_LIMIT_TRUSTED_PROXY_HOPS',
 ];
 
@@ -179,6 +181,28 @@ describe('withRateLimit', () => {
   });
 });
 
+describe('a route counted only while its feature is on', () => {
+  const ok: HttpHandler = async () => ({ status: 200 });
+  const call = async (h: HttpHandler, xff: string) => (await h(req(xff), ctx)) as HttpResponseInit;
+
+  it('passes everything through uncounted while off, and limits once on', async () => {
+    process.env.RATE_LIMIT_INDEX_CHANGES_PER_MINUTE = '1';
+    let on = false;
+    const h = withRateLimit('index-changes', ok, () => on);
+    for (let i = 0; i < 5; i++) expect((await call(h, '203.0.113.9')).status).toBe(200);
+    expect(trackedAddressCount()).toBe(0);
+    on = true;
+    expect((await call(h, '203.0.113.9')).status).toBe(200);
+    expect((await call(h, '203.0.113.9')).status).toBe(429);
+  });
+
+  it('reads its override from RATE_LIMIT_INDEX_CHANGES_PER_MINUTE', () => {
+    expect(limitFor('index-changes')).toBe(DEFAULT_LIMITS['index-changes']);
+    process.env.RATE_LIMIT_INDEX_CHANGES_PER_MINUTE = '7';
+    expect(limitFor('index-changes')).toBe(7);
+  });
+});
+
 describe('route wiring', () => {
   // Each public unauthenticated route must register its handler through
   // withRateLimit. A source check, because the handlers' own imports
@@ -189,6 +213,7 @@ describe('route wiring', () => {
     ['functions/auth/installPoll.ts', 'install-poll'],
     ['functions/auth/installConfirm.ts', 'install-confirm'],
     ['functions/mcp/mcpEndpoint.ts', 'mcp'],
+    ['functions/index/indexChanges.ts', 'index-changes'],
   ])('%s is behind the %s limiter', async (file, route) => {
     const { readFileSync } = await import('fs');
     const { join } = await import('path');

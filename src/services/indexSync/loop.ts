@@ -26,6 +26,7 @@
 import { getPolicyRevision } from '../changeFeed/policyRevision.js';
 import { endedGrantOwners, noteGrantSyncSucceeded, recordIndexStop } from '../indexGrants/grantStore.js';
 import { openGrantForSync } from '../indexGrants/grantUse.js';
+import { tableCheckAskQueue, sendCheckAsks } from './checkNow.js';
 import { claimFullWalk, readSwitch } from './control.js';
 import { syncLoopEnabled, type SyncLoopSettings } from './config.js';
 import { newTagState, readSyncTagList, type TagState } from './tags.js';
@@ -131,6 +132,10 @@ export class SyncLoop {
   /** One ask and, if work came back, the work. Returns how long to wait before the next ask. */
   async once(): Promise<NextAsk> {
     if (!(await this.mayAsk())) return SWITCHED_OFF_WAIT_MS;
+    // Other systems' asks to check now go first, so the due below can hand their items out.
+    if (this.deps.checkAsks && (await sendCheckAsks(this.deps.checkAsks, this.deps.writer, () => this.stopped)) > 0) {
+      if (!(await this.mayAsk())) return SWITCHED_OFF_WAIT_MS;
+    }
     const ended = await this.endedGrants();
     if (!ended) return UNAVAILABLE_WAIT_MS;
     let revision: number;
@@ -242,6 +247,7 @@ export function productionDeps(settings: SyncLoopSettings): SyncDeps {
     claimFullWalk: (scope) => claimFullWalk(scope),
     readTags: () => readSyncTagList(),
     enabled: () => syncLoopEnabled(),
+    checkAsks: tableCheckAskQueue(),
     now: () => Date.now(),
     // The loop replaces these two with ones that follow its own stop.
     sleep: (ms) => new Promise((r) => setTimeout(() => r(true), ms)),

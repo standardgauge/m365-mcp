@@ -45,6 +45,8 @@ export const WRITER_LIMITS = {
   endedGrants: 10_000,
   /** Most items one presence check asks about. */
   presenceItems: 20,
+  /** Most items one check_now names. */
+  checkNowItems: 200,
   /** The items a presence check picks changed at least this long ago... */
   presenceChangedAfterHours: 1,
   /** ...and at most this long ago. */
@@ -54,7 +56,7 @@ export const WRITER_LIMITS = {
 /** Longest a single call to the writer may take, token included. */
 export const WRITER_CALL_TIMEOUT_MS = 30_000;
 
-export type SyncCall = 'due' | 'sources' | 'write' | 'check_results' | 'presence' | 'pinned_list_lost' | 'policy_revision';
+export type SyncCall = 'due' | 'sources' | 'write' | 'check_results' | 'presence' | 'pinned_list_lost' | 'policy_revision' | 'check_now';
 
 /** Carries one call and returns the parsed JSON answer. Throws on any transport failure. */
 export type WriterTransport = (call: SyncCall, body: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>;
@@ -440,6 +442,16 @@ export class WriterClient {
       }
       return { stored };
     });
+  }
+
+  /**
+   * Another system asked for these items, or every item of the partition when
+   * `items` is null, to be checked now (indexSync/checkNow.ts). Made outside
+   * any work, so it carries no work fields: the index marks them due, and the
+   * check itself happens when due hands them out. Answers how many it marked.
+   */
+  checkNow(partition: PartitionRef, items: ItemRef[] | null): Promise<Outcome<{ marked: number }>> {
+    return this.call('check_now', { partition, items }, (r) => (isInt(r.marked) ? { marked: r.marked } : null));
   }
 
   /**

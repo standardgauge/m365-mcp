@@ -19,6 +19,8 @@ import { covers, indexConsoleCalls, type ClearKind, type IndexTarget, type Parti
 import { agreeToOptIn, consentVerifier, getOptInScreen, prepareConsent, showOptInScreen, type AgreeOutcome, type OptInScreen } from './optIn.js';
 import { grantReminderAtMs, createIndexExpiryReminder } from './reminders.js';
 import { clearView, clearViews, isHeld, requestClear, type ClearView } from './requests.js';
+import { indexChangesEnabled } from '../indexChanges/config.js';
+import { releaseRebuildCap } from '../indexChanges/rebuildCap.js';
 
 /**
  * What the console's routes call (functions/index/indexConsole.ts and
@@ -347,7 +349,15 @@ export function parseAdminTarget(raw: unknown): IndexTarget | null {
 
 export async function adminClear(session: UserSession, target: IndexTarget, kind: ClearKind): Promise<ClearView> {
   requireGrantsEnabled();
-  return requestClear({ tenantId: session.tenantId, kind, target, requestedBy: { kind: 'administrator', id: lower(session.userId) } });
+  const view = await requestClear({ tenantId: session.tenantId, kind, target, requestedBy: { kind: 'administrator', id: lower(session.userId) } });
+  // An administrator's rebuild doesn't count against the webhook's rebuild cap, and it is the release:
+  // what it covers starts its count again (docs/index-changes.md, "The rebuild cap").
+  if (kind === 'rebuild' && indexChangesEnabled()) {
+    await releaseRebuildCap(session.tenantId, target).catch((err: unknown) => {
+      console.error('[indexConsole] the rebuild cap could not be released:', err instanceof Error ? err.message : String(err));
+    });
+  }
+  return view;
 }
 
 export async function adminClearView(session: UserSession, requestId: string): Promise<ClearView | null> {

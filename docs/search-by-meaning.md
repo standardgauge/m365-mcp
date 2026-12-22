@@ -164,8 +164,10 @@ ids and the code, and never the question.
 
 Each call is a JSON `POST` to `{SEARCH_BY_MEANING_INDEX_URL}/{call}` with a
 bearer token from the managed identity. Every body carries `contract`, the
-protocol version, now `6.1.1`; an answer with another major version is read as
-unavailable. An answer is read to at most 1 MiB, counted on the bytes as they
+protocol version, now `7.1.0`; an answer with another major version is read as
+unavailable. Since 7.0.0 the index's report on the asker's own mailbox also
+carries its coverage and whether its first pass has finished; this build reads
+past both and doesn't show them yet. An answer is read to at most 1 MiB, counted on the bytes as they
 arrive and before any of it is parsed; a longer one is cut off there and read
 as unavailable. The server makes two calls:
 

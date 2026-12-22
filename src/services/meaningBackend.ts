@@ -28,7 +28,7 @@ import { CachedTokenCredential, ContainerAppManagedIdentityCredential } from './
  * The protocol version this server speaks: the version of the contract kit in
  * src/contract, which a test holds it to. An answer with another major version is refused.
  */
-export const INDEX_PROTOCOL_VERSION = '6.1.1';
+export const INDEX_PROTOCOL_VERSION = '7.1.0';
 
 /** Longest question, in characters. */
 export const QUESTION_MAX_CHARS = 1500;

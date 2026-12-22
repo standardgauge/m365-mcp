@@ -56,6 +56,7 @@ defence in depth, accuracy of a documented claim, or bounded nuisance.
 - [19. The search index console](#19-the-search-index-console)
 - [20. The index sync loop](#20-the-index-sync-loop)
 - [21. Chosen sites](#21-chosen-sites)
+- [22. The index changes webhook](#22-the-index-changes-webhook)
 - [Proposals reviewed, not built](#proposals-reviewed-not-built)
 - [Gap register](#gap-register)
 - [Penetration test scope](#penetration-test-scope)
@@ -135,6 +136,7 @@ content; it stores credentials, policy and audit rows.
 | A23 | Clears waiting for the index, opt-in screens and chosen sites | `IndexRequests` (each clear, waiting or accepted, and the per-person stops it wrote), `IndexOptInScreens` (the record number each screen read, its request id, the length picked, and the consent's PKCE verifier in an AES-GCM envelope under the data key bound to the screen) and `IndexChosenSites` ([search index console](index-console.md)). Only when `MCP_INDEX_GRANTS_ENABLED` is on | A waiting clear is what keeps a target out of search and its opt-ins unsent until the index records the clear. A screen's number is what the index judges an opt-in against. A chosen site row is what puts a site in search. |
 | A22 | The sync copy's storage identity | A user-assigned identity, `<appName>-sync-storage`, attached only to the sync-only Container App. Storage Table Data Reader or Contributor on single tables (`infra/sync-tables.json`), and Key Vault Secrets User on the grant key and grant client secret alone ([sync-only copy](sync-copy.md#deploying-it)) | Read and write on the grant store, stop record, cursors, leases, usage, policy revision, site tripwire, audit and full-resync cap tables; read on the settings, deny lists, per-person overrides and mail settings, chosen sites, and the sync loop's switch; the grant key and the grant client secret. With the key, every opted-in person's grant (A18). Nothing on the session, MSAL cache or install nonce tables. |
 | A24 | The sync loop's controls | Two tables. `IndexSyncControl` holds one row, the firm-wide switch, set by operators and only read by the sync copy. `IndexSyncResyncCap` holds one row per folder counting its walks from the start, written by the sync copy ([index sync loop](index-sync.md)) | Deleting or overwriting the switch row starts a stopped loop; deleting a cap row releases a held folder early. |
+| A25 | The webhook's credentials and records | `IndexChangeSystems` (each system's limits, and an Entra object id or the salt its signing secret is derived from under `MCP_SESSION_HMAC_KEY`), `IndexChangeNonces`, `IndexChangeRequests`, `IndexRebuildCap` and `IndexCheckAsks` ([index changes webhook](index-changes.md)). Only when `MCP_INDEX_CHANGES_ENABLED` is on | With the session HMAC key, a salt yields that system's secret, which can stop or rebuild what its credential names. A cap row deleted releases a held partition early; an ask row added marks items for checking, which hides and reveals nothing. |
 
 ---
 
@@ -165,6 +167,7 @@ content; it stores credentials, policy and audit rows.
 | TB6 | Azure control plane to runtime | Resource-group roles, Key Vault and storage data roles, the Container App's Key Vault references, the deploy principal. |
 | TB7 | Server to user device, as a code source | Installers, the shim and the desktop extension's auto-update are fetched from the instance and executed locally. |
 | TB8 | Tenant content to model | Untrusted text from mail, files and events enters model context and can steer tool calls. This is a boundary in data, not in network. |
+| TB9 | A firm's own system to server | The index changes webhook (section 22), authenticated per request by an Entra app-only token or an HMAC signature under a secret that expires. Takes no session, agent key or console cookie, and reaches nothing else. |
 
 ---
 
@@ -388,7 +391,7 @@ without the call site passing it down.
 | # | STRIDE | Threat | Current mitigation | Gap |
 |---|---|---|---|---|
 | 8.1 | R | A tool call happens without a record. | Every MCP `tools/call` path and every REST route through `withPolicyEnforcement` logs. A read through an index grant is the exception the other way: its row is written first and the read is refused when it can't be (row 18.6). | Writes are fire-and-forget: a failed write is logged to the console and the call proceeds. Retention is row 8.6; a SIEM path is tracked separately. |
-| 8.2 | R | A security-relevant event that is not a tool call goes unrecorded. | Audited as `auth.*`: sign-in and each way it fails (identity-platform error, state mismatch, missing PKCE verifier or nonce, missing code, foreign tenant, callback error) and device-code sign-in, both under the instance's own tenant with no actor when no user was identified; logout that ended a session; refresh and in-request session renewal, success and failure; both ends of the install handoff (`attach` when install-confirm binds the session after the right code, `confirm` when the user declines it or five wrong codes discard it, `poll` when the installer collects it, and an expired nonce). Admin policy changes and refused admin checks: 7.5. | Anonymous requests that never reach a session are not recorded (a logout with no session, an unknown install verifier, an unauthenticated tool call), because anyone could fill the table with them; the rate limiter and the console log cover those. A device-code sign-in records the address that started the flow, not the device the user signed in on, which the server never sees. |
+| 8.2 | R | A security-relevant event that is not a tool call goes unrecorded. | Audited as `auth.*`: sign-in and each way it fails (identity-platform error, state mismatch, missing PKCE verifier or nonce, missing code, foreign tenant, callback error) and device-code sign-in, both under the instance's own tenant with no actor when no user was identified; logout that ended a session; refresh and in-request session renewal, success and failure; both ends of the install handoff (`attach` when install-confirm binds the session after the right code, `confirm` when the user declines it or five wrong codes discard it, `poll` when the installer collects it, and an expired nonce). Admin policy changes and refused admin checks: 7.5. | Anonymous requests that never reach a session are not recorded (a logout with no session, an unknown install verifier, an unauthenticated tool call, an index changes webhook call that proves no credential), because anyone could fill the table with them; the rate limiter and the console log cover those. A device-code sign-in records the address that started the flow, not the device the user signed in on, which the server never sees. |
 | 8.3 | S, R | Recorded client address is wrong. | Every row, REST and MCP, records the ingress-appended forwarded address, never an entry the client wrote, and records nothing when that entry is not an IP address. | Correct only while `RATE_LIMIT_TRUSTED_PROXY_HOPS` matches the proxies actually in front of the app. Set too high, the address is again one the client chose; set too low, every row shows the proxy. |
 | 8.4 | T | Audit rows edited or deleted. | Only a Global Administrator can read them through the API; nothing in the API deletes them. | Anyone with the storage key can. No hash chain or immutable copy. Section 6.4. |
 | 8.5 | I | Audit rows hold tenant content. | Rows carry identifiers and paths, not message or file bodies. | Paths and denial reasons can include folder and file names. Accepted, and stated here so a reviewer does not read "stores no tenant content" as "stores no names". |
@@ -719,7 +722,8 @@ nothing here exists and nothing above changes.
 opt their mailbox into the retrieval index and out again, administrators pick
 shared sites, and anyone entitled clears a target ([search index
 console](index-console.md)). On when `MCP_INDEX_GRANTS_ENABLED=true`. It adds
-A23, fourteen routes behind the console session (TB2), and calls from the
+A23, seventeen routes behind the console session (TB2), three of them for the
+webhook's credentials (section 22), and calls from the
 answering copy to the index (`status`, `opt_in`, `stop`, `clear`,
 `clear_status`) over the transport `find` uses. With it off, every route answers
 404 and nothing is read or written, which `indexConsole.test.ts` and
@@ -785,6 +789,33 @@ the routes, tools and templates are unchanged, and nothing above changes.
 | 21.7 | R | A15 reads a site without a record. | Opening a site, every operation, and each read of the label proof's site and files write an audit row naming the site (and drive and file where there is one) through `logAccessStrict` before Graph is called, and are refused when it can't be written. | Code in the sync copy can skip it. A per-site daily cap and the index-side count of reads without writes aren't built here. |
 | 21.8 | T | Someone with write access to storage (A6) adds a chosen-site row, or deletes the trip row. | A chosen-site row is A23's, written by the console. Its key is its site id in base64url, and a row whose key isn't its own site id's, edited to name another site or moved under another key, chooses nothing in the console or the sync copy, so a per-site clear, which deletes the row under the site's key, can't leave a readable row behind. A row in any other shape chooses nothing. A chosen row reads nothing unless the site is also granted at Graph, which A6 can't do, and the audit compares the two. Tests cover each. | Deleting the trip row lets sync start again after a trip, once the process restarts. The trip's alert has already fired by then. |
 | 21.9 | D | A trip, a broken alert rule or a failed proof stops sync. | Intended: every one of them fails closed. The index's own freshness checks see sync stop. | A set-aside item deleted by mistake stops sync until it is replaced. |
+
+---
+
+## 22. The index changes webhook
+
+[`src/services/indexChanges/`](../src/services/indexChanges/) lets another
+system the firm runs ask this server to check, rebuild or stop what the index
+holds for a mailbox or site, when it finishes a change this server can't see
+([index changes webhook](index-changes.md)). On when
+`MCP_INDEX_GRANTS_ENABLED=true` and `MCP_INDEX_CHANGES_ENABLED=true`. It adds
+A25, TB9, two routes (`POST /api/index/changes`, `GET
+/api/index/changes/{changeId}`), three credential routes behind the console
+session (section 19), and one call from the sync copy to the index writer,
+`check_now`. With it off, all five routes answer 404 and nothing is written
+for it, and the sync copy, which reads the setting itself, reads no ask and
+sends no `check_now`, even for asks kept while it was on; `indexChanges.test.ts`
+and `indexConsole.test.ts` hold both.
+
+| # | STRIDE | Threat | Current mitigation | Gap |
+|---|---|---|---|---|
+| 22.1 | S | Someone calls the webhook as one of the firm's systems. | Each request proves a live credential. An Entra token must be signed by a key the tenant publishes (RS256 only), carry this tenant as issuer and `tid`, one of this server's audiences, an unexpired lifetime of at most 24 hours, no `scp`, and `oid` equal to `sub`; the `oid` must be one live credential's. A signed request carries an HMAC-SHA256 over the method, path, timestamp, nonce and body digest, compared in constant time, under a secret derived from the session HMAC key and a per-credential salt, so no secret is stored. A revoked credential is refused; an expired secret is refused, and says so only to a request whose signature matched. Tests cover a delegated token, another audience, tenant, issuer, identity, key and an expired token, and a wrong signature, path, unknown and revoked credential. | A secret is a bearer value until it expires or is revoked; the admin console shows it once and the system keeps it. A compromised workload's identity can call as itself. Rotating `MCP_SESSION_HMAC_KEY` invalidates every secret at once. |
+| 22.2 | E | A credential reaches beyond what it was issued for: search, read, opt someone in, another mailbox or site, or the whole firm. | Only the two webhook routes take these credentials, and they take nothing else; no tool, MCP path or console route accepts one. The webhook can only check, rebuild or stop. Every target must be inside the credential's limits, and the action one it may ask, or the whole call is refused before anything is written. A site is always named; the firm can't be named in a call or a credential. A system sees only its own calls. Tested. | A credential issued for any person's mailbox can stop anyone's grant, which is what an offboarding script needs. Issue `stop` only to the system that needs it. |
+| 22.3 | T, R | A captured request is replayed, or a retry does the work twice. | A signed request's timestamp must be within five minutes, and its nonce is taken once per credential (`409 replayed`). The request id is the call: the same id from the same system does the work once and answers its state now, and a different body under it is refused. Each target's clear is noted on the call's row before it is kept, so a retry finds it. Every call that proves its credential, accepted or refused, is audited with the system; one that proves none is not (row 8.2). Tested. | An Entra bearer token can be replayed within its lifetime; the request id and the credential's limits bound what that does. |
+| 22.4 | D | A stolen or runaway credential forces rebuilds without end, or floods the webhook. | Webhook rebuilds of a partition are capped at one an hour and three in 24 hours, counted here before anything is sent; calls inside the hour join one later slot; a fourth is refused until an administrator's console rebuild releases it, and alerts. Accepted calls per system per hour above `MCP_INDEX_CHANGES_ALERT_PER_HOUR` alert. Bodies are at most 256 KB and 200 targets. Both routes share the `index-changes` per-address limiter (60 a minute by default), checked before the body is read or a signature checked, so someone with no credential can't make the server do unbounded work; a refusal before a credential is proved writes nothing. Concurrent calls that find Entra's key set stale share one fetch, so a burst of bearer tokens costs Entra one request per replica. Tested, with a concurrent cold-cache burst. | The limiter counts per replica, so N replicas let one address make up to N times the limit (as for sign-in). Stops are not rationed, by design: a stolen `stop` credential can end the grants it names, and the people must opt in again. A held partition stays held until an administrator acts. |
+| 22.5 | T, D | A clear is reported before the index has it, or a joined rebuild runs on a target meanwhile read. | Rebuild and stop go through the console's clear path (row 19.3): hold, kept request, then the call. The call answers success only once the index has written every entry; otherwise `503`, with the request waiting, held and retried every minute. A rebuild joined to a later slot holds the target from the moment it is kept. Tested with an index that can't be reached and a request that can't be kept. | As row 19.3. |
+| 22.6 | I | The webhook tells a system how much someone has indexed, or tells it about targets it can't name. | A lookup answers only the calling system's own call, and only for the targets it named, within its limits. Every lookup, answered or refused (`unavailable` included), is audited with the system that made it once its signature or token is proved and its timestamp is current, refusals inside authentication included (expired, replayed, a nonce that couldn't be kept), so probing for other calls shows. Tested. | The counts before and after a clear of a mailbox say roughly how much of that person's mail was indexed. The index's design returns them with the call's id; a credential limited to the mailboxes it must act on limits who learns them. |
+| 22.7 | E, T | The copy that answers people steers the index's checking, or a check removes something no live read refused. | The answering copy can't call the index writer; it keeps asks in `IndexCheckAsks`, and the sync copy sends them as `check_now`, only for a partition it holds a live grant for. `check_now` marks items to check and hides, removes and turns on nothing: an item still leaves only as a `removed` check result after a live read, under a work's lease. The sync copy can't create the table and holds Contributor on it alone. An ask the sync copy doesn't send alerts after 15 minutes. | Someone with A6 can add ask rows, which make the index check items sooner, or delete them, which makes the check wait for its turn. Neither reveals or hides anything. The two copies read `MCP_INDEX_CHANGES_ENABLED` separately: off on the answering copy alone stops new asks, and asks already kept are sent until it is off on the sync copy too ([settings](index-changes.md#settings)). |
 
 ---
 
@@ -865,6 +896,13 @@ line names the rows it exercises.
     look for differences it can't see: response time and the audit log's
     refusal rows (15.1 to 15.3). The script refuses any URL but `https://`
     before it sends either key (15.10).
+12. **The index changes webhook.** With `MCP_INDEX_CHANGES_ENABLED` on and two
+    credentials issued, try each refusal: a replayed and a re-timed signed
+    request, a token for another audience or a delegated one, a target outside
+    one credential's limits, the firm, the other credential's call id, and a
+    fourth rebuild in a day. Check that a stop answers success only once the
+    index has the entry, and that no other route accepts either credential
+    (22.1 to 22.5).
 
 Out of scope: Microsoft Graph and Entra ID themselves, and any instance the
 tester's client does not own (see [SECURITY.md](../SECURITY.md)).

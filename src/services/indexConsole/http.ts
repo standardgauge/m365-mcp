@@ -17,6 +17,7 @@ export function refusalResponse(err: unknown): HttpResponseInit | null {
     ['expired', 409],
     ['try-again', 503],
     ['record-unavailable', 503],
+    ['released', 409],
     ['refresh-refused', 409],
     ['scope-refused', 409],
   ]).get(err.reason) ?? 500;

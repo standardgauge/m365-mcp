@@ -1015,9 +1015,12 @@ Setting min-replicas to 0 causes cold starts of 10-30 seconds. Do not set this o
 
 ### Rate limiting and ingress restriction
 
-Container Apps ingress has no native rate limit, so the server limits its five
+Container Apps ingress has no native rate limit, so the server limits its
 unauthenticated routes itself: `/api/auth/login`, `/api/auth/device`,
-`/api/auth/install-poll`, `/api/auth/install-confirm` and `/api/mcp`. Each client address gets a fixed
+`/api/auth/install-poll`, `/api/auth/install-confirm`, `/api/mcp`, and the
+index changes webhook's `POST /api/index/changes` and
+`GET /api/index/changes/{changeId}`, which share one window and are counted
+only while the webhook is on ([index changes](index-changes.md#who-can-reach-it)). Each client address gets a fixed
 one-minute window per route, counted in the replica's memory. Over the limit,
 the route answers `429` with `Retry-After` and the handler never runs.
 
@@ -1028,6 +1031,7 @@ the route answers `429` with `Retry-After` and the handler never runs.
 | `install-poll` | 120 | `RATE_LIMIT_INSTALL_POLL_PER_MINUTE` |
 | `install-confirm` | 30 | `RATE_LIMIT_INSTALL_CONFIRM_PER_MINUTE` |
 | `mcp` | 1200 | `RATE_LIMIT_MCP_PER_MINUTE` |
+| `index-changes` | 60 | `RATE_LIMIT_INDEX_CHANGES_PER_MINUTE` |
 
 The defaults are sized for an office behind one NAT address, not for one user.
 `device` is the tightest because every call starts a device-code flow that polls

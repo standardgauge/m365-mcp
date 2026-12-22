@@ -104,7 +104,7 @@ parameter, `false` by default. With it set to `true` they also deploy
   | Role | Tables |
   |---|---|
   | Storage Table Data Reader | `IndexChosenSites`, `serviceSettings`, `GlobalDenyList`, `UserDenyList`, `UserMailConfig`, `UserServiceOverrides`, `IndexSyncControl` |
-  | Storage Table Data Contributor | `IndexGrants`, `IndexGrantStops`, `IndexPolicyRevision`, `IndexSiteTripwire`, `IndexChangeCursors`, `IndexGrantLeases`, `IndexGrantUsage`, `auditLog`, `IndexSyncResyncCap` |
+  | Storage Table Data Contributor | `IndexGrants`, `IndexGrantStops`, `IndexPolicyRevision`, `IndexSiteTripwire`, `IndexChangeCursors`, `IndexGrantLeases`, `IndexGrantUsage`, `auditLog`, `IndexSyncResyncCap`, `IndexCheckAsks` |
 
   Nothing on `mcpSessions`, `mcpMsalCache`, `mcpInstallNonces` or any other
   table. The three per-person tables are there because a grant reads its

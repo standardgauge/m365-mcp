@@ -669,7 +669,7 @@ describe('a rebuild waiting for the index', () => {
 });
 
 describe('a clear and stop', () => {
-  it('whose request can\'t be kept ends nothing, sends nothing and lets go of its hold', async () => {
+  it('whose request can\'t be kept ends nothing, sends nothing, and lets go of its hold once its id can be voided', async () => {
     await optInAsPerson();
     memoryTables.beforeWrite = (table) => {
       if (table === 'IndexRequests') throw new Error('storage down');
@@ -678,7 +678,12 @@ describe('a clear and stop', () => {
     memoryTables.beforeWrite = null;
     expect(await describeGrant(TENANT, OWNER)).not.toBeNull();
     expect(await readStops(TENANT, OWNER)).toEqual([]);
+    // The id couldn't be voided either, so its hold stays until the retry loop can void it.
+    const [held] = (await readControl(TENANT)).holds;
+    expect(held).toBeDefined();
+    await retryWaiting(TENANT, Date.now() + ORPHAN_HOLD_MS);
     expect((await readControl(TENANT)).holds).toEqual([]);
+    expect(memoryTables.rows('IndexRequests').map((r) => [r.rowKey, r.state])).toEqual([[held.requestId, 'void']]);
     expect(index.sent('stop')).toHaveLength(0);
   });
 
@@ -1016,7 +1021,8 @@ describe('with the feature off', () => {
     delete process.env[INDEX_GRANTS_ENV];
     const tablesBefore = [...memoryTables.tables.keys()].sort();
     const names = [...handlers.keys()].filter((n) => n.startsWith('indexConsole') || n.startsWith('manageIndex') || n === 'indexConsentCallback');
-    expect(names.length).toBe(14);
+    // Fourteen console routes, and the three for the webhook's credentials (docs/index-changes.md).
+    expect(names.length).toBe(17);
     for (const name of names) {
       const req = { method: 'POST', headers: new Headers(), query: new URLSearchParams(), params: {}, json: async () => ({}) } as unknown as HttpRequest;
       const res = await handlers.get(name)!(req, { error: () => undefined } as unknown as InvocationContext);
