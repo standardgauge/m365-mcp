@@ -512,6 +512,18 @@ forward on its image alone.
   no session store key. The feed has no caller yet, so no stored cursor is
   affected. The change feed and the batch read take a grant's own bounds (its
   window and excluded folders) when a grant hands them over.
+- Built with TypeScript 6.0 instead of 5.9. The server compiles with
+  `module` and `moduleResolution` set to `nodenext`, since TypeScript 6
+  deprecates the `node10` resolution it used and 7 removes it. The output is
+  still CommonJS and is the same apart from one lazy `import()` in
+  `policyEnforcement`, which now stays a real dynamic import instead of being
+  rewritten to `require`. Every tsconfig and the Jest transform name their
+  `types`, which TypeScript 6 no longer picks up on its own. TypeScript 7 waits
+  for the tools that load the compiler: `typescript-eslint` 8.77 accepts
+  TypeScript below 6.1 and `ts-jest` 29.4 below 7, and 7.x ships no JavaScript
+  compiler API for them or for the `ts.transpileModule` calls in
+  `src/__tests__/fixtures/textExtractionChild.ts` and
+  `dev/two-replica-check.js`.
 
 ### Fixed
 
