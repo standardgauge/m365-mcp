@@ -107,8 +107,10 @@ first pass finishes. A mailbox that wasn't searched shows `coverage: null` and
 `firstPass: "running"`. While the mailbox's first pass is still running, a note
 says search by meaning may miss some of it.
 
-A site gets its age and nothing else. The index gives a site's last success
-rounded down to the hour, and never its coverage: opening a site doesn't mean
+A site gets its age and nothing else. `index.sites` lists each site asked
+about, in the order asked, with whether it was searched (`searched`), its last
+success (`lastSuccess`) and whether it is stale (`stale`). The index gives a
+site's last success rounded down to the hour, and never its coverage: opening a site doesn't mean
 opening every file in it, and anything counted over its files would move with
 files the caller can't see. This server never asks the index's `status` for a
 site's coverage to put in an answer; that figure is the console's, for an
@@ -116,7 +118,7 @@ administrator.
 
 A searched partition whose last success is more than three hours before the
 question is named as stale: `index.mailbox.stale` for the mailbox, and
-`index.staleSites` listing the site ids. It is still searched and the answer
+`stale` on its entry in `index.sites` for a site. It is still searched and the answer
 still goes out, with a note saying recent changes there may be missing.
 Staleness is worked out from the last success the index gave, so a site, whose
 time is rounded down, can be named stale up to an hour early and never late. A

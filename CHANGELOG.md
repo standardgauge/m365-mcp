@@ -62,11 +62,12 @@ forward on its image alone.
 - `search_by_meaning` shows the caller's own mailbox's coverage and
   first-pass state beside its age, as the index's `find` reports them under
   contract 7.0.0, in `index.mailbox`, and names any searched partition whose
-  last success is more than three hours old as stale (`index.mailbox.stale`,
-  `index.staleSites`), with a note. A site gets its age, to the hour, and
-  nothing else; nothing is fetched from `status` for an answer. A `find`
-  answer whose mailbox report lacks either field, or whose site report
-  carries one, is read as unavailable
+  last success is more than three hours old as stale, with a note. Each site
+  asked about gets its age and nothing else in `index.sites`: whether it was
+  searched, its last success to the hour, and whether it is stale. Nothing
+  is fetched from `status` for an answer. A `find` answer whose mailbox
+  report lacks either field, or whose site report carries one, is read as
+  unavailable
   ([docs/search-by-meaning.md](docs/search-by-meaning.md)).
 - The index changes webhook ([docs/index-changes.md](docs/index-changes.md)),
   off unless `MCP_INDEX_GRANTS_ENABLED=true` and
