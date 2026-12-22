@@ -771,7 +771,7 @@ describe('scripts/access-check.js', () => {
     expect(accessCheck.meaningPathMissing({ answeredBy: 'meaning_and_keyword', index: { partitionsSearched: 0 } })).toBe('the answer searched no index partition');
     expect(accessCheck.meaningPathMissing({ answeredBy: 'keyword', keywordOnlyReason: 'Leaked Title' })).toBe('keyword-only answer; the meaning path did not run');
     expect(accessCheck.meaningPathMissing({ answeredBy: 'keyword', keywordOnlyReason: 'board_minutes' })).toBe('keyword-only answer; the meaning path did not run');
-    for (const reason of ['unavailable', 'person_limit', 'busy', 'deadline', 'nothing_indexed']) {
+    for (const reason of ['unavailable', 'person_limit', 'busy', 'deadline', 'sites_loading', 'nothing_indexed']) {
       expect(accessCheck.meaningPathMissing({ answeredBy: 'keyword', keywordOnlyReason: reason })).toBe(`keyword-only answer: ${reason}; the meaning path did not run`);
     }
     expect(accessCheck.meaningPathMissing({ answeredBy: 'meaning_and_keyword', index: { partitionsSearched: 1 } })).toBeNull();

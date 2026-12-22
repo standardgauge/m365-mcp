@@ -436,7 +436,7 @@ export type StatusRequest = Infer<typeof StatusRequest>;
 export const HEALTH_SIGNALS = ['sync_requests', 'partitions_fresh', 'clearing_drill', 'restore_drill', 'presence_check'] as const;
 export type HealthSignal = (typeof HEALTH_SIGNALS)[number];
 
-const PartitionStatus = obj(
+const PartitionStatusFields = obj(
   {
     partition: PartitionRef,
     lastSuccess: nullable(Time),
@@ -454,8 +454,24 @@ const PartitionStatus = obj(
     coverage: nullable(int({ min: 0, max: 100 })),
     /** On exactly the partitions coverage goes on, and nowhere else. */
     firstPass: FirstPassState,
+    /**
+     * On a site whose approximate index isn't in the database's memory yet,
+     * after a restart, a failover or a new build, and nowhere else. While any
+     * site has it, find answers sites_loading for a question over sites.
+     */
+    indexLoading: lit(true),
   },
 );
+
+/** One partition on status: indexLoading on a site and never on a mailbox. */
+const PartitionStatus: Shape<Infer<typeof PartitionStatusFields>> = {
+  check(value, path, problems) {
+    const before = problems.length;
+    PartitionStatusFields.check(value, path, problems);
+    if (problems.length > before || !fits(PartitionStatusFields, value)) return;
+    if (value.partition.kind === 'mailbox' && 'indexLoading' in value) problems.push(`${path}.indexLoading: on a site, and never on a mailbox`);
+  },
+};
 
 const SignalState = obj({
   signal: oneOf(HEALTH_SIGNALS),
@@ -941,7 +957,7 @@ const WORK_REFUSALS: readonly CallRefusalCode[] = ['epoch_changed', 'target_stop
 
 /** Every call in the contract. m365-mcp makes each one and the index answers it; the index calls nothing. */
 export const INDEX_OPERATIONS = {
-  find: op('answering', FindRequest, FindResult, ['question_too_long', 'too_many_partitions', 'foreign_mailbox', 'person_limit', 'firm_busy', 'deadline']),
+  find: op('answering', FindRequest, FindResult, ['question_too_long', 'too_many_partitions', 'foreign_mailbox', 'person_limit', 'firm_busy', 'deadline', 'sites_loading']),
   forget: op('answering', ForgetRequest, ForgetResult),
   opt_in: op('answering', OptInRequest, OptInResult, ['stopped_since_seen', 'firm_clearing']),
   stop: op('answering', StopRequest, ClearStatus),

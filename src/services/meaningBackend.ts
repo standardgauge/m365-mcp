@@ -29,7 +29,7 @@ import { CachedTokenCredential, ContainerAppManagedIdentityCredential } from './
  * The protocol version this server speaks: the version of the contract kit in
  * src/contract, which a test holds it to. An answer with another major version is refused.
  */
-export const INDEX_PROTOCOL_VERSION = '7.1.0';
+export const INDEX_PROTOCOL_VERSION = '8.0.0';
 
 /** Longest question, in characters. */
 export const QUESTION_MAX_CHARS = 1500;
@@ -89,7 +89,7 @@ export interface PartitionReport {
 }
 
 /** Why the answer is by keyword alone. A code the caller is shown. */
-export type KeywordOnlyReason = 'unavailable' | 'person_limit' | 'busy' | 'deadline' | 'nothing_indexed';
+export type KeywordOnlyReason = 'unavailable' | 'person_limit' | 'busy' | 'deadline' | 'sites_loading' | 'nothing_indexed';
 
 export type FindOutcome =
   | { ok: true; candidates: Candidate[]; partitions: PartitionReport[] }
@@ -299,6 +299,7 @@ const FIND_REFUSALS: ReadonlyMap<string, FindOutcome> = new Map<string, FindOutc
   ['firm_busy', { ok: false, fallback: 'busy' }],
   ['throttled', { ok: false, fallback: 'busy' }],
   ['deadline', { ok: false, fallback: 'deadline' }],
+  ['sites_loading', { ok: false, fallback: 'sites_loading' }],
 ]);
 
 const UNAVAILABLE: FindOutcome = { ok: false, fallback: 'unavailable' };

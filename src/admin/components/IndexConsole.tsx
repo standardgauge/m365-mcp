@@ -41,7 +41,7 @@ interface AdminView {
   siteNotice: string;
   indexAvailable: boolean;
   mailboxes: Array<{ owner: string; email: string | null; lastSuccess: string | null; lastError: string | null; expiresAt: string | null }>;
-  sites: Array<{ siteId: string; name: string; lifetime: Lifetime; expiresAt: string | null; expired: boolean; lastSuccess: string | null; lastError: string | null; coverage: number | null; firstPass: 'running' | 'finished' | null }>;
+  sites: Array<{ siteId: string; name: string; lifetime: Lifetime; expiresAt: string | null; expired: boolean; lastSuccess: string | null; lastError: string | null; coverage: number | null; firstPass: 'running' | 'finished' | null; indexLoading: boolean }>;
   pickable: Array<{ id: string; name: string }>;
   signals: Array<{ signal: string; state: 'ok' | 'alert'; at: string | null }>;
   clears: ClearView[];
@@ -570,7 +570,7 @@ export function IndexAdmin({ userId }: { userId: string }) {
             <div className="readiness-info">
               <span className="readiness-title">{s.name}</span>
               <span className="readiness-desc">
-                {label(s.lifetime)}{s.expiresAt ? `, until ${when(s.expiresAt)}` : ''}. Last synced {when(s.lastSuccess)}.
+                {label(s.lifetime)}{s.expiresAt ? `, until ${when(s.expiresAt)}` : ''}. Last synced {when(s.lastSuccess)}{s.indexLoading ? ', index loading' : ''}.
                 {' '}Coverage {s.coverage ?? 'not measured yet'}{typeof s.coverage === 'number' ? '%' : ''}{s.firstPass === 'running' ? ', first pass still running' : ''}.
                 {s.lastError ? ` Last error: ${s.lastError}.` : ''}
               </span>

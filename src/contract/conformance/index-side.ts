@@ -342,11 +342,11 @@ export function indexConformance(): readonly ConformanceCase<IndexSide>[] {
     {
       name: 'refuses a request from another major version, and one that does not fit the schema',
       async run(side) {
-        expectRefusal(await call(side, 'find', { contract: '8.0.0', person: PEOPLE.adele, question: 'q', partitions: [ADELE] }), 'version_unsupported', 'another major');
-        expectRefusal(await call(side, 'due', { contract: '6.1.1', policyRevision: 1, endedGrants: [] }), 'version_unsupported', 'the major before');
+        expectRefusal(await call(side, 'find', { contract: '9.0.0', person: PEOPLE.adele, question: 'q', partitions: [ADELE] }), 'version_unsupported', 'another major');
+        expectRefusal(await call(side, 'due', { contract: '7.1.0', policyRevision: 1, endedGrants: [] }), 'version_unsupported', 'the major before');
         expectRefusal(await call(side, 'find', { contract: V, person: PEOPLE.adele, question: 'q', partitions: [ADELE], debug: true }), 'invalid_request', 'an unknown field');
         expectRefusal(await call(side, 'find', { contract: V, person: 'Adele', question: 'q', partitions: [ADELE] }), 'invalid_request', 'a person who is not an object id');
-        expectResult(await call(side, 'find', { contract: '7.999.0', person: PEOPLE.adele, question: 'q', partitions: [ADELE] }), 'a later minor of its own major');
+        expectResult(await call(side, 'find', { contract: '8.999.0', person: PEOPLE.adele, question: 'q', partitions: [ADELE] }), 'a later minor of its own major');
       },
     },
     {

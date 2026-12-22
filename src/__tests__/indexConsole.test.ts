@@ -75,6 +75,7 @@ import {
   type IndexStatus,
   type IndexTarget,
   type OptInTarget,
+  type PartitionStatus,
 } from '../services/indexConsole/indexCalls.js';
 import { resetChosenSitesForTests, listChosenSites } from '../services/indexConsole/chosenSites.js';
 import { resetOptInScreensForTests, agreeToOptIn, showOptInScreen } from '../services/indexConsole/optIn.js';
@@ -123,6 +124,8 @@ class FakeIndex implements IndexConsoleCalls {
   clears = new Map<string, ClearStatus>();
   /** Every call answers try_again / unavailable, as when the index can't be reached. */
   down = false;
+  /** status reports SITE with its index still loading. */
+  loadingSite = false;
   /** The index answers stop and clear, and can't write the control record entry. */
   unwritable = false;
   /** clear_status answers about another clear and request, as a stale or crossed answer would. */
@@ -146,7 +149,8 @@ class FakeIndex implements IndexConsoleCalls {
   async status(): Promise<CallOutcome<IndexStatus>> {
     this.calls.push('status');
     if (this.down) return { ok: false, kind: 'try_again', code: 'unavailable' };
-    return { ok: true, value: { partitions: [{ partition: MAILBOX, lastSuccess: '2026-12-01T09:00:00Z', lastError: null, coverage: 87, firstPass: 'finished' }], newestRecord: this.newest } };
+    const sites: PartitionStatus[] = this.loadingSite ? [{ partition: { kind: 'site', site: SITE }, lastSuccess: '2026-12-01T09:00:00Z', lastError: null, indexLoading: true }] : [];
+    return { ok: true, value: { partitions: [{ partition: MAILBOX, lastSuccess: '2026-12-01T09:00:00Z', lastError: null, coverage: 87, firstPass: 'finished' }, ...sites], newestRecord: this.newest } };
   }
 
   async optIn(input: { requestId: string; kind: Entry['kind']; target: OptInTarget; seenRecord: number }): Promise<CallOutcome<{ record: number }>> {
@@ -542,6 +546,14 @@ describe('an administrator', () => {
     expect(view.pickable).toEqual([{ id: SITE, name: 'Deals' }]);
   });
 
+  it('marks a chosen site whose index is still loading, and no other', async () => {
+    const screen = await adminShowSiteScreen(ADMIN_SESSION, SITE, 'site_added');
+    await adminAgreeSite(ADMIN_SESSION, screen.screenId, '90d', true);
+    expect((await adminView(ADMIN_SESSION)).sites).toEqual([expect.objectContaining({ siteId: SITE, indexLoading: false })]);
+    index.loadingSite = true;
+    expect((await adminView(ADMIN_SESSION)).sites).toEqual([expect.objectContaining({ siteId: SITE, lastSuccess: '2026-12-01T09:00:00Z', indexLoading: true })]);
+  });
+
   it('can suspend the sync copy, which refuses every grant and keeps them', async () => {
     await optInAsPerson();
     await adminSuspend(ADMIN_SESSION, true);
@@ -631,6 +643,14 @@ describe('the console\'s answers from the index', () => {
     expect(readStatus(status)).toEqual({ ok: true, value: { partitions: [{ partition: { kind: 'site', site: SITE }, lastSuccess: null, lastError: 'source_list_over_limit', coverage: 40, firstPass: 'running' }], newestRecord: 9 } });
     const { newestRecord: _n, ...without } = status;
     expect(readStatus(without).ok).toBe(false);
+  });
+
+  it('reads indexLoading on a site, and refuses it on a mailbox or as false', () => {
+    const site = { partition: { kind: 'site', site: SITE }, lastSuccess: null, lastError: null, indexLoading: true };
+    const read = readStatus({ contract: INDEX_PROTOCOL_VERSION, ok: true, partitions: [site], newestRecord: 9 });
+    expect(read).toEqual({ ok: true, value: { partitions: [site], newestRecord: 9 } });
+    expect(readStatus({ contract: INDEX_PROTOCOL_VERSION, ok: true, partitions: [{ ...site, indexLoading: false }], newestRecord: 9 }).ok).toBe(false);
+    expect(readStatus({ contract: INDEX_PROTOCOL_VERSION, ok: true, partitions: [{ partition: MAILBOX, lastSuccess: null, lastError: null, indexLoading: true }], newestRecord: 9 }).ok).toBe(false);
   });
 });
 

@@ -631,6 +631,7 @@ describe('the keyword answer, and why', () => {
     ['busy', { ok: false, fallback: 'busy' } as FindOutcome],
     ['deadline', { ok: false, fallback: 'deadline' } as FindOutcome],
     ['person_limit', { ok: false, fallback: 'person_limit' } as FindOutcome],
+    ['sites_loading', { ok: false, fallback: 'sites_loading' } as FindOutcome],
   ])('when the backend says %s', async (reason, outcome) => {
     backend.outcome = outcome;
     const answer = await ask();
@@ -638,6 +639,13 @@ describe('the keyword answer, and why', () => {
     expect(ids(answer)).toEqual(['m1']);
     expect(answer.notes[0]).toMatch(/keyword answer/);
     expect(answer.index).toBeUndefined();
+  });
+
+  it('while a site index is loading, says to ask again soon and names no site', async () => {
+    backend.outcome = { ok: false, fallback: 'sites_loading' };
+    const answer = await ask();
+    expect(answer.notes[0]).toBe('Meaning search over sites is not ready yet, so this is a keyword answer. Ask again in a minute or two.');
+    for (const site of [SITE_A, SITE_B]) expect(JSON.stringify(answer)).not.toContain(site);
   });
 
   it('when nothing this caller can search is enrolled, without asking the backend', async () => {
@@ -1075,7 +1083,8 @@ describe('the index wire format', () => {
     ['the obsolete major version 4', { contract: '4.0.0', ok: true, candidates: [], partitions: [] }],
     ['the obsolete major version 5', { contract: '5.0.0', ok: true, candidates: [], partitions: [] }],
     ['the obsolete major version 6', { contract: '6.1.1', ok: true, candidates: [], partitions: [] }],
-    ['a newer major version', { contract: '8.0.0', ok: true, candidates: [], partitions: [] }],
+    ['the obsolete major version 7', { contract: '7.1.0', ok: true, candidates: [], partitions: [] }],
+    ['a newer major version', { contract: '9.0.0', ok: true, candidates: [], partitions: [] }],
     ['no version', { ok: true, candidates: [], partitions: [] }],
     ['a candidate missing its source', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [{ partition: MAILBOX, itemId: 'm1', chunk: 0, rank: 1 }], partitions: [] }],
     ['a site partition holding a mail folder', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [{ partition: siteP(SITE_A), source: { kind: 'mail_folder', folderId: 'x' }, itemId: 'm1', chunk: 0, rank: 1 }], partitions: [] }],
@@ -1094,10 +1103,10 @@ describe('the index wire format', () => {
     expect(readFindAnswer(answer, [MAILBOX, siteP(SITE_A)])).toEqual({ ok: false, fallback: 'unavailable' });
   });
 
-  it('speaks the index protocol\'s current major, 7, and reads any minor of it', () => {
-    expect(INDEX_PROTOCOL_VERSION).toBe('7.1.0');
+  it('speaks the index protocol\'s current major, 8, and reads any minor of it', () => {
+    expect(INDEX_PROTOCOL_VERSION).toBe('8.0.0');
     const hit = mailHit('m1', 1);
-    for (const contract of ['7.0.0', '7.3.1']) {
+    for (const contract of ['8.0.0', '8.3.1']) {
       const read = readFindAnswer({ contract, ok: true, candidates: [hit], partitions: [] }, [MAILBOX]);
       expect(read).toEqual(expect.objectContaining({ ok: true, candidates: [expect.objectContaining({ itemId: 'm1' })] }));
     }
@@ -1130,10 +1139,11 @@ describe('the index wire format', () => {
     ['firm_busy', { ok: false, fallback: 'busy' }],
     ['throttled', { ok: false, fallback: 'busy' }],
     ['deadline', { ok: false, fallback: 'deadline' }],
+    ['sites_loading', { ok: false, fallback: 'sites_loading' }],
     ['unavailable', { ok: false, fallback: 'unavailable' }],
     ['too_many_partitions', { ok: false, refusal: 'too_many_sites' }],
   ])('maps the index refusal %s', (code, outcome) => {
-    expect(readFindAnswer({ contract: '7.1.0', ok: false, refusal: { code, kind: 'try_again' } }, [MAILBOX])).toEqual(outcome);
+    expect(readFindAnswer({ contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code, kind: 'try_again' } }, [MAILBOX])).toEqual(outcome);
   });
 });
 

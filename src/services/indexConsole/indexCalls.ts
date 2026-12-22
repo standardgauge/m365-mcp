@@ -53,6 +53,8 @@ export interface PartitionStatus {
   /** Whole percent. Only on a person's own mailbox, and on a site for an administrator. */
   coverage?: number | null;
   firstPass?: 'running' | 'finished';
+  /** On a site whose index the index hasn't read into memory yet, for an administrator. Never on a mailbox, and never false. */
+  indexLoading?: true;
 }
 
 export interface SignalStatus {
@@ -198,6 +200,10 @@ export function readStatus(answer: unknown): CallOutcome<IndexStatus> {
     if ('firstPass' in raw) {
       if (raw.firstPass !== 'running' && raw.firstPass !== 'finished') return UNAVAILABLE;
       p.firstPass = raw.firstPass;
+    }
+    if ('indexLoading' in raw) {
+      if (raw.indexLoading !== true || partition.kind !== 'site') return UNAVAILABLE;
+      p.indexLoading = true;
     }
     partitions.push(p);
   }

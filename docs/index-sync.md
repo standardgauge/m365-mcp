@@ -486,7 +486,7 @@ and the loop answers them as for any check.
 ## The contract
 
 Every message between the loop and the index is fixed by the index's
-contract, version `7.1.0`. The index publishes it as a kit: the messages and
+contract, version `8.0.0`. The index publishes it as a kit: the messages and
 their ceilings, the refusal codes, and the conformance cases each side has to
 pass. The kit is copied in whole into [`src/contract/`](../src/contract/) and
 never edited here; its manifest holds a hash of every file, and
@@ -527,7 +527,9 @@ out, where 5.0.0 allowed 20, so that 200 confirmations a hold keep a
 20,000-item mailbox inside the recheck age. 6.1.0 lets pinned work list
 cursors, which the loop already followed. 6.1.1 changes the index's side
 only. 7.0.0 adds the asker's own mailbox coverage and first-pass state to
-`find`, which the loop doesn't make. 7.1.0 adds `check_now` (above).
+`find`, which the loop doesn't make. 7.1.0 adds `check_now` (above). 8.0.0 adds the `sites_loading` refusal on
+`find` and `indexLoading` on a site's report on `status`, neither of which
+the loop sees.
 
 ## What it doesn't do
 

@@ -137,6 +137,7 @@ answer says `answeredBy: "keyword"` with one of these reasons:
 | `person_limit` | The person is past their limit, by this server's count or the index's |
 | `busy` | The index is at its limit for questions running at once, or throttles |
 | `deadline` | The index didn't answer within ten seconds |
+| `sites_loading` | The question names a site while the index is still reading a site index into memory, after a restart, a failover or a new build. The note asks the person to ask again in a minute or two and names no site |
 | `nothing_indexed` | No partition this caller can search is enrolled |
 
 ## Refusals
@@ -189,11 +190,13 @@ ids and the code, and never the question.
 
 Each call is a JSON `POST` to `{SEARCH_BY_MEANING_INDEX_URL}/{call}` with a
 bearer token from the managed identity. Every body carries `contract`, the
-protocol version, now `7.1.0`; an answer with another major version is read as
+protocol version, now `8.0.0`; an answer with another major version is read as
 unavailable. Since 7.0.0 the index's report on the asker's own mailbox also
 carries its coverage and whether its first pass has finished, and a site's
 report carries its last success to the hour and nothing else; the answer shows
-them as above. An answer is read to at most 1 MiB, counted on the bytes as they
+them as above. Since 8.0.0 `find` can refuse a question that names a site with
+`sites_loading` while a site index is still loading, which is answered by
+keyword as above. An answer is read to at most 1 MiB, counted on the bytes as they
 arrive and before any of it is parsed; a longer one is cut off there and read
 as unavailable. The server makes two calls:
 

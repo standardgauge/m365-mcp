@@ -1,20 +1,20 @@
 {
-  "version": "7.1.0",
+  "version": "8.0.0",
   "files": {
     "README.md": "0b08c74ac39d63d427f5a75c9d3f920fd63a8b0ebae4353708753f2860c29884",
     "conformance/assert.ts": "29ec81cd5ff84d6e6ad6f8e53e3b46227333c9d10553075ff1c6959b21fb3e9c",
     "conformance/fixture.ts": "f63ec8515b7cbeb39875edb793b4edf8658ee42ff7ce731365ecf6d38fb75e38",
-    "conformance/index-side.ts": "8b414f0d7b8dddac98cc7e66b0c302a11d8a9934e2a8d52350e5f68ece0764dc",
+    "conformance/index-side.ts": "55b28a50d7e270090c95e05437f81937b00889fcec854b05b483e56bb0911805",
     "conformance/mcp-side.ts": "288a51fef062c01344db06d2dbb7cc263f078d9aa5429036f06771ee1691549e",
     "conformance/sides.ts": "f9e03f501f5fc2920d635c3a0a6186404eeb454376d7b167c5fa566051633189",
     "envelope.ts": "daec5a895b5018b586993f7d36adbef5986777400e6fdf7ecaa3e59b9534f4cd",
     "fakes/clock.ts": "3c25637e949a2b24d7277aaaa13e3d7b88d2aefd4b8271b20af24654da2eb13a",
     "fakes/fake-index.ts": "cacc85284ce9fe3ea404b0ef56282027dd43331e12861995bd020c64d37b1a50",
     "fakes/fake-mcp.ts": "24425f1987a5457f16b2e122a1ff44bb7796841235a3a835439acd40d7e74f4a",
-    "refusals.ts": "2cd9416d141bbf55297592a6f739e04afdaf21bd23ec0991948445a67400cc4d",
-    "schema.ts": "cb2038a19ecb4b3c05421414f909ca93782fc5c53a9263eefd93e920a650ec11",
+    "refusals.ts": "4f0653983fe24bdfe60215b55528812605a4c8a184260a35019ce1c821e32624",
+    "schema.ts": "d1d5860a327c3701a264b14b1fa0eab27f3a212bb0c40a4cdf16adab349b71b0",
     "shape.ts": "a7c42f59d42f4e445360a59e2e806e5531d8af61539ff080d5d5c5fefb91ae3a",
     "verify.ts": "e6ffc755f4707d47c3fd6df68f5a70f8fd7cc81472acecf499ec704e03447e67",
-    "version.ts": "3ddae34b3f17494c44bd1c24d547d995e54d42b1fed5cbfa2e8b371e302bf339"
+    "version.ts": "a564419c96d3cdb3c82476b4fedb1fa5e3a65a541b54137a1dfb05ec162d07d6"
   }
 }
