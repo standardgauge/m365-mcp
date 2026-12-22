@@ -58,6 +58,11 @@ import { resetTripwireForTests } from '../services/siteIndex/tripwire.js';
 import { querySource, setArmGetForTests } from '../services/siteIndex/alertGate.js';
 import { MAX_DRIVE_PAGES, startSiteCycle, type SiteSession } from '../services/siteIndex/siteUse.js';
 import { setAllowedSites } from '../services/serviceSettings.js';
+import { productionSiteDeps, SiteCycles } from '../services/indexSync/sites.js';
+import { newTagState } from '../services/indexSync/tags.js';
+import { processWork, type SyncDeps } from '../services/indexSync/work.js';
+import { WriterClient } from '../services/indexSync/writer.js';
+import { INDEX_PROTOCOL_VERSION } from '../services/meaningBackend.js';
 import { addGlobalDenyEntry } from '../services/denyList.js';
 
 const TENANT = 'tenant-a';
@@ -1089,5 +1094,74 @@ describe('the chosen list is the one the search index console keeps', () => {
   it('the sync copy writes nothing to the chosen list', () => {
     expect(SYNC_READ_TABLES).toContain('IndexChosenSites');
     expect(SYNC_READ_WRITE_TABLES).not.toContain('IndexChosenSites');
+  });
+});
+
+describe('the sync loop reads a chosen site through the cycle', () => {
+  /** A site's work, from due to the last write, against an index that takes everything. */
+  async function siteWork(cycles: SiteCycles, optInRecord: number): Promise<{ result: unknown; calls: Array<{ call: string; body: Record<string, unknown> }> }> {
+    const calls: Array<{ call: string; body: Record<string, unknown> }> = [];
+    const writer = new WriterClient(async (call, body) => {
+      calls.push({ call, body: body as Record<string, unknown> });
+      const b = body as Record<string, unknown>;
+      const answer = call === 'sources' ? { part: b.part } : call === 'write' ? { written: (b.items as unknown[]).length, removed: 0 } : {};
+      return { contract: INDEX_PROTOCOL_VERSION, ok: true, ...answer };
+    });
+    const deps: SyncDeps = {
+      writer,
+      openGrant: () => Promise.reject(new Error('a site work opened a grant')),
+      openSite: (siteId, n, until) => cycles.open(siteId, n, until),
+      noteSucceeded: async () => undefined,
+      recordIndexStop: async () => undefined,
+      policyRevision: async () => 1,
+      endedOwners: async () => [],
+      readSwitch: async () => 'running',
+      claimFullWalk: async () => 'allowed',
+      readTags: async () => ({ kind: 'off' }),
+      enabled: () => true,
+      now,
+      sleep: async () => true,
+      stopped: () => false,
+    };
+    const work = { partition: { kind: 'site' as const, site: CHOSEN }, epoch: 1, optInRecord, cursors: [], check: [], pinned: null, presenceCheck: false, lease: 'lease', heldUntil: new Date(clockMs + 600_000).toISOString() };
+    return { result: await processWork(work, deps, newTagState()), calls };
+  }
+
+  it('sends the chosen site\'s drives and its files, touching only the sync copy\'s tables and writing only the read-write ones', async () => {
+    const touched = new Set<string>();
+    const written = new Set<string>();
+    memoryTables.beforeGet = (t) => void touched.add(t);
+    memoryTables.beforeList = (t) => void touched.add(t);
+    memoryTables.beforeWrite = (t) => {
+      touched.add(t);
+      written.add(t);
+    };
+    const { result, calls } = await siteWork(new SiteCycles(productionSiteDeps(now)), optInNumber);
+    expect(result).toMatchObject({ outcome: 'done' });
+    expect(calls.find((c) => c.call === 'sources')?.body.sources).toEqual(expect.arrayContaining([{ kind: 'drive', driveId: DRIVE }]));
+    expect(calls.filter((c) => c.call === 'write').map((c) => c.body.source)).toContainEqual({ kind: 'drive', driveId: DRIVE });
+
+    const listed = [...SYNC_READ_TABLES, ...SYNC_READ_WRITE_TABLES] as string[];
+    expect([...touched].filter((t) => !listed.includes(t))).toEqual([]);
+    expect([...written].filter((t) => !(SYNC_READ_WRITE_TABLES as readonly string[]).includes(t))).toEqual([]);
+    for (const t of ['mcpSessions', 'mcpMsalCache', 'mcpInstallNonces']) expect(touched).not.toContain(t);
+    expect(written).toContain('IndexSiteTripwire');
+    expect(written).toContain('auditLog');
+  });
+
+  it('reads nothing from a site chosen under another number than the index named', async () => {
+    const before = chosenSiteCalls().length;
+    const { result, calls } = await siteWork(new SiteCycles(productionSiteDeps(now)), optInNumber + 1);
+    expect(result).toEqual({ outcome: 'not_read', why: 'site:opt-in-mismatch' });
+    expect(calls).toEqual([]);
+    expect(chosenSiteCalls().length).toBe(before);
+  });
+
+  it('reads nothing once the tripwire opens something', async () => {
+    tenant.opens.add('site');
+    const { result, calls } = await siteWork(new SiteCycles(productionSiteDeps(now)), optInNumber);
+    expect(result).toEqual({ outcome: 'not_read', why: 'site:tripped' });
+    expect(calls).toEqual([]);
+    expect(chosenSiteCalls()).toEqual([]);
   });
 });

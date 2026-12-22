@@ -59,6 +59,16 @@ forward on its image alone.
 
 ### Added
 
+- The sync loop reads chosen sites ([docs/index-sync.md](docs/index-sync.md#a-chosen-sites-work)),
+  only in the sync copy and only with `MCP_SITE_INDEX_ENABLED=true` there as
+  well as the loop's own settings. A site's work opens the site in a sync
+  cycle, which runs the tripwire and the permission alert checks, under the
+  opt-in number on its chosen row, sends the site's drives as the source list
+  and their files as clean chunks, and names chosen sites whose lifetime ran
+  out with the ended grants. Every worker shares one cycle; one that can't
+  start is tried again after five minutes. A site's presence check stays due,
+  and its writes carry no tag entries or library columns yet.
+
 - The index changes webhook ([docs/index-changes.md](docs/index-changes.md)),
   off unless `MCP_INDEX_GRANTS_ENABLED=true` and
   `MCP_INDEX_CHANGES_ENABLED=true`. Another system the firm runs, such as an

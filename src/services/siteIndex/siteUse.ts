@@ -66,8 +66,8 @@ export interface SiteDrive { driveId: string }
 export interface SiteSession {
   readonly siteId: string;
   readonly driveIds: readonly string[];
-  /** One change feed page for a drive. */
-  readChanges(drive: SiteDrive, cursor?: string): Promise<ChangePage>;
+  /** One change feed page for a drive, of at most `pageSize` items when given. */
+  readChanges(drive: SiteDrive, cursor?: string, pageSize?: number): Promise<ChangePage>;
   /** Clean chunks for up to 20 files in a drive. */
   batchRead(drive: SiteDrive, itemIds: readonly string[]): Promise<ReadOutcome[]>;
   /** Allowed or removed for up to 20 files in a drive. */
@@ -264,9 +264,9 @@ export async function startSiteCycle(input: { tenantId?: string; now?: () => num
       return Object.freeze({
         siteId,
         driveIds: Object.freeze([...drives]),
-        async readChanges(drive: SiteDrive, cursor?: string) {
+        async readChanges(drive: SiteDrive, cursor?: string, pageSize?: number) {
           const driveId = await before('index.site_changes', drive);
-          return readChanges(feedGrant, { kind: 'drive', siteId, driveId }, cursor, clock());
+          return readChanges(feedGrant, { kind: 'drive', siteId, driveId }, cursor, clock(), pageSize === undefined ? {} : { pageSize });
         },
         async batchRead(drive: SiteDrive, itemIds: readonly string[]) {
           const driveId = await before('index.site_read', drive);
