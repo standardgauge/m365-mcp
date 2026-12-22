@@ -76,6 +76,10 @@ describe('infra/index-address.bicep, evaluated', () => {
       'empty:false', 'http:false', 'user info:false', 'query:false', 'fragment:false',
       'public IPv4:false', 'just below 172.16/12:false', 'just above 172.16/12:false', 'just above 100.64/10:false',
       'loopback:false', 'link-local, the metadata endpoint:false', 'IPv6 loopback:false', 'IPv6 link-local:false', 'IPv6 public:false',
+      // The whole authority, not just the host.
+      'the highest port:true', 'text after the closing bracket:false', 'a port that is not a number:false', 'a port over 65535:false',
+      'a second colon:false', 'unbracketed IPv6:false', 'IPv6 with a group that is not hex:false', 'IPv6 with two :::false',
+      'unclosed bracket:false', 'a space in the name:false',
     ]));
   });
 });

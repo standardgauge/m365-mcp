@@ -15,6 +15,10 @@ param urlCases = [
   { label: '100.64/10, high end', url: 'https://100.127.255.255', want: true }
   { label: 'unique local fc', url: 'https://[fc00::1]', want: true }
   { label: 'unique local fd, upper case, with port', url: 'https://[FD12:3456::1]:8443/', want: true }
+  { label: 'the highest port', url: 'https://index.example.com:65535', want: true }
+  { label: 'an empty port', url: 'https://index.example.com:/', want: true }
+  { label: 'a port after an IPv4 address', url: 'https://10.1.2.3:8443', want: true }
+  { label: 'unique local, written out in full', url: 'https://[fd00:0:0:0:0:0:0:1]', want: true }
   { label: 'empty', url: '', want: false }
   { label: 'whitespace only', url: '   ', want: false }
   { label: 'http', url: 'http://10.1.2.3', want: false }
@@ -41,4 +45,19 @@ param urlCases = [
   { label: 'IPv6 short first group', url: 'https://[fc0::1]', want: false }
   { label: 'IPv4-mapped, private', url: 'https://[::ffff:10.0.0.1]', want: false }
   { label: 'IPv4-mapped, public', url: 'https://[::ffff:203.0.113.10]', want: false }
+  { label: 'text after the closing bracket', url: 'https://[fc00::1]garbage', want: false }
+  { label: 'text after the port of an IPv6 address', url: 'https://[fc00::1]:8443x', want: false }
+  { label: 'a port that is not a number', url: 'https://index.example.com:notaport', want: false }
+  { label: 'a port over 65535', url: 'https://index.example.com:99999', want: false }
+  { label: 'a port one over 65535', url: 'https://10.1.2.3:65536', want: false }
+  { label: 'a second colon', url: 'https://10.1.2.3:443:443', want: false }
+  { label: 'unbracketed IPv6', url: 'https://fc00::1', want: false }
+  { label: 'IPv6 with a group that is not hex', url: 'https://[fc00:zzzz::1]', want: false }
+  { label: 'IPv6 with two ::', url: 'https://[fc00::1::2]', want: false }
+  { label: 'IPv6 with nine groups', url: 'https://[fc00:1:2:3:4:5:6:7:8]', want: false }
+  { label: 'IPv6 with a group over four digits', url: 'https://[fc00:12345::1]', want: false }
+  { label: 'IPv6 with a zone', url: 'https://[fc00::1%25eth0]', want: false }
+  { label: 'unclosed bracket', url: 'https://[fc00::1', want: false }
+  { label: 'a space in the name', url: 'https://index example.com', want: false }
+  { label: 'a caret in the name', url: 'https://index^.example.com', want: false }
 ]

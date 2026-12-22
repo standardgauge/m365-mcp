@@ -473,11 +473,14 @@ image-pull one ([what keeps the two apart](sync-copy.md#what-keeps-the-two-apart
 so no other client id could get a token. The
 deployment refuses one of the two without the other, and a URL the image
 would refuse at startup wherever a template can tell: not `https`, user info,
-a query or a fragment, or an address outside the private ranges
+a query or a fragment, anything after the host but a port from 0 to 65535, a
+malformed IPv6 address, or an address outside the private ranges
 ([where the index is](#where-the-index-is)). A template can't resolve a name,
-so a name passes and the image resolves it. About an address written out it
-is stricter than the image: an IPv4 address must be four plain decimal
-numbers, and an IPv6 one in `fc00::/7` as written. The check is `infra/index-address.bicep`, held to
+so a name passes and the image resolves it. It is stricter than the image in
+three places: an IPv4 address must be four plain decimal numbers, an IPv6 one
+must be in `fc00::/7` as written, in hex groups, and a name may hold only
+letters, digits, dots, hyphens and underscores (an international name in its
+`xn--` form). The check is `infra/index-address.bicep`, held to
 the image's by `src/__tests__/indexAddress.test.ts`. Set by hand on the
 Container App instead, these settings are removed the next time the template
 is applied without them.

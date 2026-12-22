@@ -104,8 +104,9 @@ forward on its image alone.
   `MCP_INDEX_WRITER_IDENTITY_CLIENT_ID` set to the sync copy's own identity.
   Each pair is set only when given, so a template applied without them
   deploys what it did before. The deployment refuses a URL that isn't
-  `https`, carries user info, a query or a fragment, gives one without the
-  other, or names an address outside the private ranges
+  `https`, carries user info, a query or a fragment, has a malformed host
+  or port, gives one without the other, or names an address outside the
+  private ranges
   (`infra/index-address.bicep`). A deployment that set these by hand on the
   Container App passes them as parameters the next time it applies its
   template; otherwise that apply removes them.
