@@ -614,6 +614,7 @@ describe('the policy revision', () => {
   it.each([
     ['refused', { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'unavailable', kind: 'try_again' } }],
     ['unanswered', { contract: INDEX_PROTOCOL_VERSION, ok: true }],
+    ['answered with a lower revision', { contract: INDEX_PROTOCOL_VERSION, ok: true, revision: 2 }],
   ])('%s, it still asks what is due, and sends it again before the next ask', async (_, answer) => {
     const { r, loop } = revisionRig();
     r.index.intercept = (c) => (c === 'policy_revision' ? answer : undefined);

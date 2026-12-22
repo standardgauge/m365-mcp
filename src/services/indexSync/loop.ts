@@ -194,8 +194,9 @@ export class SyncLoop {
       console.warn(`[indexSync] policy_revision ${'refusal' in sent ? `refused: ${sent.refusal.code}` : 'unavailable'}; due carries it`);
       return true;
     }
-    // The answer names the highest the index has been sent: never below this one, and never lower what's remembered.
-    this.state.revisionAcked = Math.max(this.state.revisionAcked ?? 0, revision, sent.result.revision);
+    // The answer names the highest the index has been sent, at least this one (the writer reads a lower one as
+    // unavailable), and never lowers what's remembered.
+    this.state.revisionAcked = Math.max(this.state.revisionAcked ?? 0, sent.result.revision);
     return true;
   }
 

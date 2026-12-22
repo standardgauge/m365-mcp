@@ -92,8 +92,8 @@ forward on its image alone.
   due ([docs/index-sync.md](docs/index-sync.md#the-weekly-presence-check)).
 - The index sync loop sends the policy revision as a `policy_revision` call
   before it asks what is due, whenever the revision has risen past the last
-  one the index acknowledged from this process. A refused or unanswered call
-  doesn't hold up the ask, since `due` carries the revision too, and is sent
+  one the index acknowledged from this process. A refused or unanswered call,
+  or one answered with a lower revision, doesn't hold up the ask, since `due` carries the revision too, and is sent
   again before the next one. A stop or the switch turning off while that call
   is out means `due` isn't asked, and workers asking together send it once
   between them ([docs/index-sync.md](docs/index-sync.md#before-each-ask)).
