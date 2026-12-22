@@ -62,6 +62,7 @@ function fileFor(path: string): FileFixture {
 function graphApi(path: string) {
   const chain = {
     select: () => chain,
+    header: () => chain,
     expand: () => chain,
     post: async () => {
       graphCalls.push(`POST ${path}`);

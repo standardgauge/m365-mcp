@@ -368,8 +368,8 @@ The shim also accepts `"--header", "Authorization:Bearer <session-token>"` in pl
 | `move_mail_folder` | Write | Move a mail folder under a new parent |
 | `search_mail` | Read | Search messages by text, or by `participant` / `from` / `to` address. `match` decides whether `q` is one exact phrase (default), all of its words in any order, or any of them. Reports which fields were searched, how results are ordered and which `match` ran |
 | `list_messages` | Read | Newest N messages in a mailbox or folder, newest first, optionally `since` a date |
-| `read_message` | Read | Fetch full message content. `includeHeaders: true` adds the message's internet headers (`Received` chain, authentication results, sender-added headers) |
-| `get_attachments` | Read | List or download attachments |
+| `read_message` | Read | Fetch full message content. `includeHeaders: true` adds the message's internet headers (`Received` chain, authentication results, sender-added headers). Takes a message's default id or its immutable id, and reports the immutable one ([immutable message ids](docs/index-change-feed.md#immutable-message-ids)) |
+| `get_attachments` | Read | List or download attachments. Takes either message id form, as `read_message` does |
 | `create_draft` | Write | Create a new draft, never sends. Attachments inline or from OneDrive/SharePoint by item ID, including images embedded in an HTML body by `contentId` |
 | `reply_to_message` | Write | Draft a threaded reply to the sender |
 | `reply_all_to_message` | Write | Draft a threaded reply to everyone |

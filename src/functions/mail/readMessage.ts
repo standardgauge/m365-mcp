@@ -9,6 +9,7 @@ import { assertOpaqueId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
 import { LabelGate } from '../../services/sensitivityLabels.js';
 import { withSecurity } from '../../services/securityHeaders.js';
+import { withImmutableIds } from '../../services/immutableIds.js';
 
 async function readMessageHandler(
   request: HttpRequest,
@@ -32,9 +33,11 @@ async function readMessageHandler(
   const denySubject = await resolveDenySubject(graph, userId, mailboxId);
 
   const base = mailboxId === 'me' ? '/me' : `/users/${mailboxId}`;
+  // Either id form finds the message wherever it is now; the deny list and label gate judge that folder.
+  const mail = withImmutableIds(graph);
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const message: any = await graph
+  const message: any = await mail
     .api(`${base}/messages/${messageId}`)
     .select(
       'id,subject,from,toRecipients,ccRecipients,receivedDateTime,body,hasAttachments,parentFolderId,isRead,importance,categories'
@@ -53,13 +56,13 @@ async function readMessageHandler(
   }
 
   const gate = new LabelGate({ tenantId: await getTenantId(userId), session: auth.session, subject: denySubject, operation: 'mail.get', source: 'http' });
-  await gate.assertOutlookItem(graph, `${base}/messages/${messageId}`);
+  await gate.assertOutlookItem(mail, `${base}/messages/${messageId}`);
 
   // Fetched separately, after both gates, so a refused message never has its headers read.
   let internetMessageHeaders: Array<{ name: string; value: string }> | undefined;
   if (includeHeaders) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const withHeaders: any = await graph.api(`${base}/messages/${messageId}`).select('internetMessageHeaders').get();
+    const withHeaders: any = await mail.api(`${base}/messages/${messageId}`).select('internetMessageHeaders').get();
     internetMessageHeaders = withHeaders.internetMessageHeaders ?? [];
   }
 

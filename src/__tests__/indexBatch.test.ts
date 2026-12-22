@@ -78,6 +78,8 @@ interface Message {
   body: { contentType: string; content: string };
   label?: string;
   messageClass?: string;
+  /** Exchange's immutable id. The map key is the default id, which changes when the message moves. */
+  immutableId?: string;
 }
 interface DriveFile {
   driveId: string;
@@ -95,13 +97,26 @@ let drives: Set<string>;
 let files: Map<string, DriveFile>;
 /** Graph status to fail a path with, for every call to it. */
 let failures: Map<string, number>;
-let calls: Array<{ path: string; select: string; expand: boolean; verb: string }>;
+let calls: Array<{ path: string; select: string; expand: boolean; immutable: boolean; verb: string }>;
 
 function graphError(status: number): GraphError {
   return new GraphError(status, `status ${status}`);
 }
 
-function respond(path: string, select: string, expand: boolean): unknown {
+/**
+ * A message by either id, as Exchange resolves it: the default id it has now, or its immutable id
+ * when the request asks for immutable ids (Graph promises that form only with the header). The id
+ * it reports is the form asked for.
+ */
+function findMessage(id: string, immutable: boolean): { id: string; msg: Message } | undefined {
+  const byDefault = messages.get(id);
+  if (byDefault) return { id: immutable && byDefault.immutableId ? byDefault.immutableId : id, msg: byDefault };
+  if (!immutable) return undefined;
+  const msg = [...messages.values()].find((m) => m.immutableId === id);
+  return msg ? { id, msg } : undefined;
+}
+
+function respond(path: string, select: string, expand: boolean, immutable = false): unknown {
   const fail = failures.get(path);
   if (fail) throw graphError(fail);
   let m = /^\/me\/mailFolders\/([^/]+)$/.exec(path);
@@ -112,9 +127,10 @@ function respond(path: string, select: string, expand: boolean): unknown {
   }
   m = /^\/me\/messages\/([^/]+)$/.exec(path);
   if (m) {
-    const msg = messages.get(m[1]);
-    if (!msg) throw graphError(404);
-    const out: Record<string, unknown> = { id: m[1], parentFolderId: msg.parentFolderId };
+    const found = findMessage(m[1], immutable);
+    if (!found) throw graphError(404);
+    const msg = found.msg;
+    const out: Record<string, unknown> = { id: found.id, parentFolderId: msg.parentFolderId };
     if (select.includes('body')) Object.assign(out, { subject: msg.subject, receivedDateTime: msg.receivedDateTime, body: msg.body });
     if (expand) {
       const props: Array<{ id: string; value: string }> = [];
@@ -151,8 +167,12 @@ function fileOf(path: string): DriveFile {
 
 const graph = {
   api(path: string) {
-    const state = { select: '', expand: false };
+    const state = { select: '', expand: false, immutable: false };
     const chain = {
+      header(name: string, value: string) {
+        if (name === 'Prefer' && value.includes('IdType="ImmutableId"')) state.immutable = true;
+        return chain;
+      },
       select(s: string) {
         state.select = s;
         return chain;
@@ -163,7 +183,7 @@ const graph = {
       },
       async get() {
         calls.push({ path, ...state, verb: 'get' });
-        return respond(path, state.select, state.expand);
+        return respond(path, state.select, state.expand, state.immutable);
       },
       async post() {
         calls.push({ path, ...state, verb: 'post' });
@@ -283,6 +303,61 @@ describe('batch check', () => {
       { itemId: 'f1', outcome: 'allowed' },
       { itemId: 'other-drive', outcome: 'removed' },
     ]);
+    expect(bodyReads()).toEqual([]);
+  });
+});
+
+describe('immutable message ids', () => {
+  // The change feed reports immutable ids, so those are what the sync loop hands back here.
+  const moveTo = (id: string, folderId: string, newDefaultId: string) => {
+    const msg = messages.get(id)!;
+    messages.delete(id);
+    messages.set(newDefaultId, { ...msg, parentFolderId: folderId });
+  };
+
+  beforeEach(() => {
+    messages.get('m1')!.immutableId = 'imm-m1';
+    messages.get('m2')!.immutableId = 'imm-m2';
+  });
+
+  it('reads and checks a message by its immutable id, asking Graph for immutable ids on every message read', async () => {
+    const [read] = await batchRead(ctx, INBOX, ['imm-m1']);
+    expect(read).toEqual(expect.objectContaining({ itemId: 'imm-m1', outcome: 'changed', chunks: [{ number: 0, text: 'We accept the revised terms.' }] }));
+    expect(await batchCheck(ctx, INBOX, ['imm-m1'])).toEqual([{ itemId: 'imm-m1', outcome: 'allowed' }]);
+    const messageReads = calls.filter((c) => c.path.startsWith('/me/messages/'));
+    expect(messageReads.length).toBeGreaterThan(0);
+    expect(messageReads.every((c) => c.immutable)).toBe(true);
+  });
+
+  it('still takes a default id', async () => {
+    expect((await batchRead(ctx, INBOX, ['m2'])).map((o) => [o.itemId, o.outcome])).toEqual([['m2', 'changed']]);
+  });
+
+  it('finds a message moved into the folder by the immutable id it had before the move', async () => {
+    moveTo('m1', 'hr-id', 'm1-in-hr');
+    moveTo('m1-in-hr', 'inbox-id', 'm1-back');
+    expect((await batchRead(ctx, INBOX, ['imm-m1'])).map((o) => [o.itemId, o.outcome])).toEqual([['imm-m1', 'changed']]);
+  });
+
+  it('removes a message that moved out of the folder, and reads no body from where it went', async () => {
+    moveTo('m1', 'hr-id', 'm1-in-hr');
+    expect(await batchRead(ctx, INBOX, ['imm-m1'])).toEqual([{ itemId: 'imm-m1', outcome: 'removed' }]);
+    expect(await batchCheck(ctx, INBOX, ['imm-m1'])).toEqual([{ itemId: 'imm-m1', outcome: 'removed' }]);
+    expect(bodyReads()).toEqual([]);
+  });
+
+  it('judges a moved message by the folder it is in now: a denied folder removes it, with no message read', async () => {
+    process.env.DEFAULT_MAIL_DENY_FOLDERS = 'HR';
+    moveTo('m1', 'hr-id', 'm1-in-hr');
+    expect(await batchRead(ctx, { kind: 'mail_folder', folderId: 'hr-id' }, ['imm-m1'])).toEqual([{ itemId: 'imm-m1', outcome: 'removed' }]);
+    expect(calls.filter((c) => c.path.startsWith('/me/messages'))).toEqual([]);
+  });
+
+  it('applies the label check to a message read by its immutable id', async () => {
+    mockLoadLabels.mockResolvedValue(new Set([BLOCKED]));
+    messages.get('m1')!.label = BLOCKED;
+    moveTo('m1', 'inbox-id', 'm1-again');
+    expect(await batchRead(ctx, INBOX, ['imm-m1'])).toEqual([{ itemId: 'imm-m1', outcome: 'removed' }]);
     expect(bodyReads()).toEqual([]);
   });
 });

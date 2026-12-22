@@ -14,7 +14,7 @@
  */
 
 import { ChangeFeedRefused } from './config.js';
-import { withImmutableIds, type GraphLike } from './immutableIds.js';
+import { withImmutableIds, type GraphLike } from '../immutableIds.js';
 import { encodeGraphId } from '../opaqueId.js';
 import { isInWindow, type MailBounds } from '../mailBounds.js';
 

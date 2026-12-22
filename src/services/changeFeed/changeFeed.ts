@@ -40,7 +40,7 @@ import { getMailConfig } from '../userMailConfig.js';
 import { ChangeFeedRefused, isChangeFeedEnabled } from './config.js';
 import { loadCursor, mintCursor, noteCursorUsed, purgeExpiredCursors, type CursorScope, type LinkKind } from './cursorStore.js';
 import { checkFeedLink, initialFeedLink, type BoundSource } from './feedLink.js';
-import { preferHeader, withImmutableIds, type GraphLike } from './immutableIds.js';
+import { preferHeader, withImmutableIds, type GraphLike } from '../immutableIds.js';
 import { getPolicyRevision } from './policyRevision.js';
 import { GRANT_CONCURRENCY, limitToGrant } from './grantLimiter.js';
 import { holdGrant } from './grantLease.js';

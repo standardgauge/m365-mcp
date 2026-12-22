@@ -44,6 +44,7 @@ import { cutChunks, type TextChunk } from './indexChunks.js';
 import { cleanMailBody } from './indexMailText.js';
 import { INDEX_ITEM_MAX_INPUT_CHARS } from './indexBatch.js';
 import { assertOpaqueId, ValidationError } from './opaqueId.js';
+import { withImmutableIds } from './immutableIds.js';
 
 export type { TextChunk };
 
@@ -328,7 +329,9 @@ export class LiveReader {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let msg: any;
     try {
-      const req = cancellable(this.ctx.graph.api(path), signal).select('id,parentFolderId,subject,from,receivedDateTime,webLink,conversationId,body');
+      // The index holds immutable ids. Either form finds the message in whatever folder it is in now, and the
+      // id reported back is the immutable one, so a hit found by the index and by keyword is one item.
+      const req = cancellable(withImmutableIds(this.ctx.graph).api(path), signal).select('id,parentFolderId,subject,from,receivedDateTime,webLink,conversationId,body');
       msg = await (labelsOn ? req.expand(LABEL_PROPERTIES_EXPAND) : req).get();
     } catch (err) {
       return this.graphFailure(err, 'not_in_own_mailbox');

@@ -30,6 +30,7 @@ function fakeApi(path: string) {
   requestedPaths.push(path);
   const req = {
     select: () => req,
+    header: () => req,
     get: () => (path in graphGets ? Promise.resolve(graphGets[path]) : Promise.reject(new Error(`unexpected GET ${path}`))),
     getStream: () => {
       if (!(path in graphStreams)) return Promise.reject(new Error(`unexpected stream ${path}`));

@@ -98,6 +98,8 @@ interface Message {
   body: string;
   label?: string;
   messageClass?: string;
+  /** Exchange's immutable id. The map key is the default id, which changes when the message moves. */
+  immutableId?: string;
 }
 interface DriveFile {
   site: string;
@@ -129,14 +131,28 @@ let requestSignals: Array<{ path: string; signal: AbortSignal }>;
 
 const graphError = (status: number) => new GraphError(status, `status ${status}`);
 
-function respond(path: string, expand: boolean): unknown {
+/**
+ * A message by either id, as Exchange resolves it: the default id it has now, or its immutable id
+ * when the request asks for immutable ids (Graph promises that form only with the header). The id
+ * it reports is the form asked for.
+ */
+function findMessage(id: string, immutable: boolean): { id: string; msg: Message } | undefined {
+  const byDefault = messages.get(id);
+  if (byDefault) return { id: immutable && byDefault.immutableId ? byDefault.immutableId : id, msg: byDefault };
+  if (!immutable) return undefined;
+  const msg = [...messages.values()].find((m) => m.immutableId === id);
+  return msg ? { id, msg } : undefined;
+}
+
+function respond(path: string, expand: boolean, immutable = false): unknown {
   let m = /^\/me\/messages\/([^/]+)$/.exec(path);
   if (m) {
     reads.push(path);
-    const msg = messages.get(m[1]);
-    if (!msg) throw graphError(404);
+    const found = findMessage(m[1], immutable);
+    if (!found) throw graphError(404);
+    const msg = found.msg;
     const out: Record<string, unknown> = {
-      id: m[1], parentFolderId: msg.folder, subject: msg.subject, from: { emailAddress: { address: msg.from } },
+      id: found.id, parentFolderId: msg.folder, subject: msg.subject, from: { emailAddress: { address: msg.from } },
       receivedDateTime: msg.receivedDateTime, conversationId: msg.conversationId, webLink: `https://outlook.example.com/${m[1]}`,
       body: { contentType: 'text', content: msg.body },
     };
@@ -179,6 +195,7 @@ function fileOf(path: string): DriveFile {
 const graph = {
   api(path: string) {
     let expand = false;
+    let immutable = false;
     let signal: AbortSignal | undefined;
     const failure = (): Promise<never> | null => {
       const key = [...failures.keys()].find((k) => path.startsWith(k));
@@ -188,6 +205,13 @@ const graph = {
       return f ? Promise.reject(graphError(f)) : null;
     };
     const chain = {
+      header: (name: string, value: string) => {
+        if (name === 'Prefer' && value.includes('IdType="ImmutableId"')) immutable = true;
+        return chain;
+      },
+      get asksImmutableIds() {
+        return immutable;
+      },
       option: (key: string, value: unknown) => {
         if (key === 'signal') {
           signal = value as AbortSignal;
@@ -200,7 +224,7 @@ const graph = {
         expand = true;
         return chain;
       },
-      get: async () => (await failure()) ?? respond(path, expand),
+      get: async () => (await failure()) ?? respond(path, expand, immutable),
       post: async (body?: unknown) => {
         if (path === '/search/query') {
           searchPosts.push(body);
@@ -564,6 +588,68 @@ describe('no result without a live read in the same call', () => {
     expect(reads).toEqual(expect.arrayContaining(['/me/messages/m1', '/me/messages/gone-2']));
     // A keyword hit was never in the index, so there is nothing to forget.
     expect(backend.forgets).toEqual([]);
+  });
+});
+
+describe('immutable message ids', () => {
+  // The index holds the immutable ids the change feed reported.
+  const moveTo = (id: string, folder: string, newDefaultId: string) => {
+    const msg = messages.get(id)!;
+    messages.delete(id);
+    messages.set(newDefaultId, { ...msg, folder });
+  };
+  /** Whether a Graph client asks for immutable ids on what it sends. */
+  const asksImmutableIds = (g: unknown) => (g as { api(p: string): { asksImmutableIds: boolean } }).api('/me/messages').asksImmutableIds;
+
+  beforeEach(() => {
+    messages.get('m1')!.immutableId = 'imm-m1';
+    messages.get('m2')!.immutableId = 'imm-m2';
+  });
+
+  it('reads a message the index names by its immutable id, after it moved folder, and reports that id', async () => {
+    moveTo('m1', 'mine', 'm1-in-personal');
+    backendFinds([mailHit('imm-m1', 1, 0, 'inbox')]);
+    const answer = await ask();
+    expect(ids(answer)).toEqual(['imm-m1']);
+    expect(answer.results[0].passage).toEqual({ chunk: 0, text: 'We plan the MFA rollout in January.\n\nConditional Access follows.' });
+    expect(backend.forgets).toEqual([]);
+  });
+
+  it('judges a moved message by the folder it is in now, not the one the index saw', async () => {
+    process.env.DEFAULT_MAIL_DENY_FOLDERS = 'HR';
+    moveTo('m1', 'hr', 'm1-in-hr');
+    backendFinds([mailHit('imm-m1', 1, 0, 'inbox'), mailHit('imm-m2', 2)]);
+    const answer = await ask();
+    expect(ids(answer)).toEqual(['imm-m2']);
+    expectNoTrace(answer, 'imm-m1');
+    expect(backend.forgets).toEqual([{ partition: MAILBOX, items: [{ source: { kind: 'mail_folder', folderId: 'inbox' }, itemId: 'imm-m1', reason: 'policy_blocked' }] }]);
+  });
+
+  it('applies the label check to a moved message read by its immutable id', async () => {
+    mockLoadLabels.mockResolvedValue(new Set([ADMIN_LABEL]));
+    mockAdminLabels.mockResolvedValue(new Set([ADMIN_LABEL]));
+    messages.get('m1')!.label = ADMIN_LABEL;
+    moveTo('m1', 'mine', 'm1-in-personal');
+    backendFinds([mailHit('imm-m1', 1)]);
+    const answer = await ask();
+    expect(answer.results).toEqual([]);
+    expect(backend.forgets).toEqual([{ partition: MAILBOX, items: [{ source: { kind: 'mail_folder', folderId: 'inbox' }, itemId: 'imm-m1', reason: 'policy_blocked' }] }]);
+  });
+
+  it('still reads a keyword hit by its default id', async () => {
+    backend.outcome = { ok: false, fallback: 'unavailable' };
+    mockSearchMail.mockResolvedValue({ messages: [{ id: 'm2' }] });
+    const answer = await ask();
+    expect(answer.results).toHaveLength(1);
+    expect(reads).toEqual(['/me/messages/m2']);
+  });
+
+  it('asks keyword search for immutable ids, so a message both searches find is one result', async () => {
+    backendFinds([mailHit('imm-m1', 1)]);
+    // Keyword search reports the form its client asks for.
+    mockSearchMail.mockImplementation(async (g) => ({ messages: [{ id: asksImmutableIds(g) ? 'imm-m1' : 'm1' }] }));
+    const answer = await ask();
+    expect(answer.results.map((r) => [r.messageId, r.foundBy])).toEqual([['imm-m1', ['meaning', 'keyword']]]);
   });
 });
 

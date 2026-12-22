@@ -40,6 +40,7 @@ import { sanitizeKqlPhrase } from './kqlSearch.js';
 import { assertOpaqueId, ValidationError } from './opaqueId.js';
 import { ToolCallError } from './toolErrors.js';
 import { takeQuestion } from './meaningLimits.js';
+import { withImmutableIds } from './immutableIds.js';
 import {
   FIND_TIMEOUT_MS, MAX_SITES_PER_QUESTION, QUESTION_MAX_CHARS,
   type Candidate, type FindOutcome, type FirstPass, type ForgetItem, type KeywordOnlyReason, type MeaningBackend, type Partition, type PartitionReport,
@@ -455,7 +456,8 @@ async function keywordHits(ctx: MeaningContext, parsed: Parsed, readableSites: R
 
   if (ctx.mailAllowed && parsed.includeMail) {
     runs.push(
-      searchMail(ctx.graph, { base: '/me', q: terms.join(' '), match: 'any', since: parsed.from, maxResults: KEYWORD_HITS })
+      // Immutable ids, the form the index holds, so a message both searches find merges into one item.
+      searchMail(withImmutableIds(ctx.graph), { base: '/me', q: terms.join(' '), match: 'any', since: parsed.from, maxResults: KEYWORD_HITS })
         .then((outcome) => outcome.messages
           .filter((m) => typeof m.id === 'string')
           .map((m): Hit => {

@@ -44,7 +44,7 @@ import { isServiceDisabledForUser } from '../userServiceOverrides.js';
 import { getMailConfig } from '../userMailConfig.js';
 import { isExcludedFolder, type MailBounds } from '../mailBounds.js';
 import { ChangeFeedRefused } from './config.js';
-import type { GraphLike } from './immutableIds.js';
+import type { GraphLike } from '../immutableIds.js';
 
 /** Folders per Graph page. */
 const PAGE_SIZE = 100;

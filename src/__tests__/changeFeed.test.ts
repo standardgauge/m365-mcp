@@ -24,7 +24,7 @@ import { readChanges, type FeedGrant, type FeedSource } from '../services/change
 import { ChangeFeedRefused, CHANGE_FEED_ENV } from '../services/changeFeed/config.js';
 import { CURSOR_RETENTION_MS, mintCursor, deleteGrantCursors } from '../services/changeFeed/cursorStore.js';
 import { checkFeedLink } from '../services/changeFeed/feedLink.js';
-import { IMMUTABLE_ID_PREFERENCE } from '../services/changeFeed/immutableIds.js';
+import { IMMUTABLE_ID_PREFERENCE } from '../services/immutableIds.js';
 import { activeGrantLimiters, limitToGrant } from '../services/changeFeed/grantLimiter.js';
 import { GRANT_LEASE_TTL_MS, SEND_MARGIN_MS, heldGrantLeases, holdGrant, setGrantLeaseAttemptsForTests, setGrantLeaseHeartbeatMsForTests } from '../services/changeFeed/grantLease.js';
 import { getTableClient } from '../services/storageClient.js';
