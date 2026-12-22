@@ -26,7 +26,13 @@ and, for every one of them:
   Dependabot branch, that pull request waits for review like any other;
 - every check run on its head commit finished as a success (or skipped), not
   only the ones `main` requires, and every check `main` requires is among
-  them.
+  them;
+- its head contains the current tip of `main`. The ruleset doesn't require
+  branches to be up to date, so GitHub will merge a stale head, and checks
+  that passed on an older `main` say nothing about the commit the merge makes.
+  A stale pull request gets one `@dependabot rebase` comment, made with the
+  merge token (Dependabot only takes commands from someone with write access),
+  and merges once the rebased head's checks pass.
 
 **Majors never merge on their own.** TypeScript and the React packages don't
 even get major pull requests (`ignore` in `dependabot.yml`): those upgrades need
@@ -36,7 +42,8 @@ is.
 The decision is `scripts/dependabot-merge-policy.sh`, which reads the
 `updated-dependencies` block Dependabot writes into every commit message;
 `scripts/test-dependabot-merge-policy.sh` is its test, run in CI. The other
-gates are in `scripts/dependabot-auto-merge.sh`. The workflow runs from `main`
+gates are in `scripts/dependabot-auto-merge.sh`, tested by
+`scripts/test-dependabot-auto-merge.sh` against canned API answers. The workflow runs from `main`
 whenever CI, the release workflow or the IaC scan finishes on a Dependabot
 branch, so whichever finishes last finds everything green. It never checks out
 the pull request's code. A manual dispatch with a pull request number evaluates
@@ -80,8 +87,11 @@ it, since a release has to be a commit with a passing CI push run
 
 Make it a fine-grained personal access token (or a GitHub App installation
 token) limited to this repository, with **Contents: read and write** and
-**Pull requests: read and write**, and nothing else. Store it as an Actions
-secret:
+**Pull requests: read and write**, and nothing else (Pull requests write
+also covers the `@dependabot rebase` comment on a stale one). Prefer the
+personal access token: Dependabot acts on commands from people with write
+access, and may ignore one an app posts, which would leave a stale pull
+request waiting for a person. Store it as an Actions secret:
 
 ```bash
 gh secret set DEPENDABOT_MERGE_TOKEN --repo <owner>/m365-mcp

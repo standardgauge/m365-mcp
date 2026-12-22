@@ -169,7 +169,8 @@ jobs:
 
   # ── Dependabot merge policy ────────────────────────────────────────────────
   # dependabot-auto-merge.yml runs from main and only after a change has
-  # landed, so the policy script is tested here, before it does.
+  # landed, so the policy script and the merge gates are tested here, before
+  # it does.
   dependabot-policy:
     name: Dependabot Merge Policy
     runs-on: ubuntu-latest
@@ -179,6 +180,9 @@ jobs:
 
       - name: The policy merges and holds what it should
         run: bash scripts/test-dependabot-merge-policy.sh
+
+      - name: The auto-merge gates hold what they should
+        run: bash scripts/test-dependabot-auto-merge.sh
 
   codeql:
     name: CodeQL SAST

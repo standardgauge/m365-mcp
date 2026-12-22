@@ -68,6 +68,9 @@ jobs:
       - name: The merge policy holds what it should
         run: bash scripts/test-dependabot-merge-policy.sh
 
+      - name: The merge gates hold what they should
+        run: bash scripts/test-dependabot-auto-merge.sh
+
       - name: Merge if every gate holds
         env:
           GH_TOKEN: ${{ github.token }}

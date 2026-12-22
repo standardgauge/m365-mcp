@@ -4,8 +4,8 @@
 # docs/dependabot.md describes the rule this enforces.
 #
 # Gates, in order. Each one that fails prints why and leaves the pull request
-# for a person (exit 0), except a missing merge token, which fails the run so
-# the Actions tab shows it:
+# for a person (exit 0), except a failed API call and a missing merge token,
+# which fail the run so the Actions tab shows them:
 #
 #   1. Opened by dependabot[bot], open, not a draft, from a branch of this
 #      repository, against the default branch, no `do-not-merge` label.
@@ -20,6 +20,15 @@
 #      this again.
 #   5. scripts/dependabot-merge-policy.sh says the update is within policy
 #      (patch or minor; never a major).
+#   6. The head contains the current tip of the base branch (compare
+#      behind_by is 0). `main` does not require branches to be up to date, so
+#      GitHub calls a stale head mergeable, and green checks on it say nothing
+#      about the commit a squash would make on today's `main`. A stale head
+#      gets one `@dependabot rebase` comment, made with the merge token, since
+#      Dependabot only takes commands from someone with write access. The
+#      rebase pushes a new head, its checks run, and those runs call this
+#      again. Checked last, so `main` has the least time to move before the
+#      merge.
 #
 # The merge goes through DEPENDABOT_MERGE_TOKEN, not the workflow's own token:
 # a push made with GITHUB_TOKEN starts no workflows, so CI would never run on
@@ -107,11 +116,32 @@ case "${status}" in
 esac
 
 # ── 5. the update itself ─────────────────────────────────────────────────────
-message="$(gh api "repos/${REPO}/commits/${head_sha}" --jq '.commit.message')"
+commit="$(gh api "repos/${REPO}/commits/${head_sha}")"
+message="$(jq -r '.commit.message' <<< "${commit}")"
 verdict=0
 decision="$(bash "${HERE}/dependabot-merge-policy.sh" "$(field .head.ref)" "$(field .title)" <<< "${message}")" || verdict=$?
 say "Policy: ${decision}"
 [ "${verdict}" -eq 0 ] || leave "outside the auto-merge policy"
+
+# ── 6. built on the current base ─────────────────────────────────────────────
+base_ref="$(field .base.ref)"
+behind="$(gh api "repos/${REPO}/compare/${base_ref}...${head_sha}" --jq '.behind_by')"
+[[ "${behind}" =~ ^[0-9]+$ ]] || leave "could not tell how far ${head_sha:0:12} is behind ${base_ref} (got '${behind}')"
+if [ "${behind}" -ne 0 ]; then
+  why="${head_sha:0:12} is ${behind} commit(s) behind ${base_ref}, so its checks did not test what a merge would make"
+  [ -n "${MERGE_TOKEN:-}" ] || leave "${why}; DEPENDABOT_MERGE_TOKEN is not set, so nothing can ask Dependabot to rebase"
+  since="$(jq -r '.commit.committer.date' <<< "${commit}")"
+  asked="$(gh api --paginate "repos/${REPO}/issues/${number}/comments" \
+    --jq "[.[] | select((.body | startswith(\"@dependabot rebase\")) and .created_at >= \"${since}\")] | length" \
+    | awk '{ n += $1 } END { print n + 0 }')"
+  if [ "${asked}" -eq 0 ]; then
+    GH_TOKEN="${MERGE_TOKEN}" gh api -X POST "repos/${REPO}/issues/${number}/comments" \
+      -f body='@dependabot rebase' >/dev/null
+    say "Asked Dependabot to rebase #${number} onto ${base_ref}."
+  fi
+  say "Waiting: ${why}. The rebased head's runs check again."
+  exit 0
+fi
 
 # ── merge ────────────────────────────────────────────────────────────────────
 if [ -z "${MERGE_TOKEN:-}" ]; then
