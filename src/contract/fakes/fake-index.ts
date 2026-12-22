@@ -495,7 +495,7 @@ export class FakeIndex {
       const searched = p !== undefined && p.state === 'active' && this.isOn(key);
       const lastSuccess = p?.lastSuccess ?? null;
       if (ref.kind === 'site') {
-        // A site's age to the hour, and nothing counted over its files (7.10).
+        // A site's age to the hour, and nothing counted over its files.
         partitions.push({ partition: ref, searched, lastSuccess: lastSuccess === null ? null : toHour(lastSuccess) });
       } else {
         // The asker's own mailbox, in full as status gives it to them; nothing searched, nothing covered.

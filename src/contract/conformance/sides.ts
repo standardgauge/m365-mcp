@@ -128,8 +128,8 @@ export interface McpHarness {
 
 /**
  * What another system the firm runs asked m365-mcp to check now, through its
- * webhook (7.9, "Clearing when something else changes"), once m365-mcp has
- * taken the call: named items, or a whole mailbox or site. Never the firm.
+ * webhook, once m365-mcp has taken the call: named items, or a whole mailbox
+ * or site. Never the firm.
  */
 export type CheckAsk =
   | { readonly kind: 'items'; readonly items: readonly ItemAt[] }
