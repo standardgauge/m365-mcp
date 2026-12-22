@@ -300,22 +300,32 @@ export interface MeaningAnswer {
   tags?: { recognised: string[]; filteredBy: string[]; notRecognised: string[] };
 }
 
-const KEYWORD_NOTES: ReadonlyMap<KeywordOnlyReason, string> = new Map([
-  ['unavailable', 'Meaning search is unavailable right now, so this is a keyword answer.'],
-  ['person_limit', 'You have reached the limit on meaning questions for now, so this is a keyword answer.'],
-  ['busy', 'Meaning search is busy right now, so this is a keyword answer.'],
-  ['deadline', 'Meaning search took too long, so this is a keyword answer.'],
-  ['sites_loading', 'Meaning search over sites is not ready yet, so this is a keyword answer. Ask again in a minute or two.'],
-  ['nothing_indexed', 'Nothing you can search is in the meaning index yet, so this is a keyword answer.'],
-]);
+/**
+ * A note for every reason the index can give. Taking a Record means a reason
+ * added to KeywordOnlyReason without a note here fails the type check instead
+ * of reaching the caller as an empty note.
+ */
+function notesByReason(notes: Record<KeywordOnlyReason, string>): ReadonlyMap<KeywordOnlyReason, string> {
+  return new Map(Object.entries(notes) as Array<[KeywordOnlyReason, string]>);
+}
 
-const NO_ANSWER_NOTES: ReadonlyMap<KeywordOnlyReason, string> = new Map([
-  ['unavailable', 'Meaning search is unavailable right now, so there is no answer.'],
-  ['person_limit', 'You have reached the limit on meaning questions for now, so there is no answer.'],
-  ['busy', 'Meaning search is busy right now, so there is no answer.'],
-  ['deadline', 'Meaning search took too long, so there is no answer.'],
-  ['nothing_indexed', 'Nothing you can search is in the meaning index yet, so there is no answer.'],
-]);
+const KEYWORD_NOTES: ReadonlyMap<KeywordOnlyReason, string> = notesByReason({
+  unavailable: 'Meaning search is unavailable right now, so this is a keyword answer.',
+  person_limit: 'You have reached the limit on meaning questions for now, so this is a keyword answer.',
+  busy: 'Meaning search is busy right now, so this is a keyword answer.',
+  deadline: 'Meaning search took too long, so this is a keyword answer.',
+  sites_loading: 'Meaning search over sites is not ready yet, so this is a keyword answer. Ask again in a minute or two.',
+  nothing_indexed: 'Nothing you can search is in the meaning index yet, so this is a keyword answer.',
+});
+
+const NO_ANSWER_NOTES: ReadonlyMap<KeywordOnlyReason, string> = notesByReason({
+  unavailable: 'Meaning search is unavailable right now, so there is no answer.',
+  person_limit: 'You have reached the limit on meaning questions for now, so there is no answer.',
+  busy: 'Meaning search is busy right now, so there is no answer.',
+  deadline: 'Meaning search took too long, so there is no answer.',
+  sites_loading: 'Meaning search over sites is not ready yet, so there is no answer. Ask again in a minute or two.',
+  nothing_indexed: 'Nothing you can search is in the meaning index yet, so there is no answer.',
+});
 
 const TAGS_UNAVAILABLE_NOTE = 'Tags could not be read just now, so none were used.';
 const TAGS_NOT_RECOGNISED_NOTE = 'Some tag names given match no tag you can see, so they were not used.';

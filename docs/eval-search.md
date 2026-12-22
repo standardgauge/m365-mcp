@@ -58,7 +58,9 @@ mark before and after.
 
 A signed-in session, an installed client, an unmarked key and anyone at all
 with the setting off see the tool list they saw before, and a call is
-`Unknown tool`. The static manifest never names it, because it can't say who
+`Unknown tool`. So is a call from a marked key when neither mail nor
+SharePoint is open to it, or when the settings that decide that can't be
+read. The static manifest never names it, because it can't say who
 is marked.
 
 ## What one question does
@@ -103,8 +105,9 @@ with them.
 There is no keyword answer to fall back to. The answer is empty,
 `answeredBy: "none"`, with `noAnswerReason` set to one of the
 [keyword fallback reasons](search-by-meaning.md#when-the-answer-is-by-keyword)
-(`unavailable`, `person_limit`, `busy`, `deadline`, `nothing_indexed`) and a
-note saying why. Whole-call refusals are those of `search_by_meaning`.
+(`unavailable`, `person_limit`, `busy`, `deadline`, `sites_loading`,
+`nothing_indexed`) and a note saying why. For `sites_loading` the note asks
+the person to ask again in a minute or two and names no site. Whole-call refusals are those of `search_by_meaning`.
 
 ## Why its own tool
 

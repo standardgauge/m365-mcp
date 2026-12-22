@@ -3582,9 +3582,15 @@ async function handleJsonRpc(msg: any, auth: { userId: string; session: any } | 
     const toolName = params?.name;
     const toolArgs = params?.arguments ?? {};
     // Off, search_by_meaning is an unknown tool, exactly as before it existed.
-    // eval_search is unknown to anyone it isn't offered to, the same way.
-    const hidden = (toolName === 'search_by_meaning' && !searchByMeaningEnabled())
+    // eval_search is unknown to anyone it isn't offered to, the same way,
+    // and to a marked key holding neither mail nor SharePoint, which
+    // tools/list hides it from. A failure to read the settings hides it too.
+    let hidden = (toolName === 'search_by_meaning' && !searchByMeaningEnabled())
       || (toolName === 'eval_search' && !evalSearchOffered(auth?.session));
+    if (!hidden && toolName === 'eval_search' && auth) {
+      hidden = await meaningServices(getTenantIdFromSession(auth.session), auth.userId, auth.session.agentKey)
+        .then((a) => !(a.mailAllowed || a.sitesAllowed), () => true);
+    }
     const tool = hidden ? undefined : toolMap.get(toolName);
 
     if (!tool) {

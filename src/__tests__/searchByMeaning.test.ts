@@ -1360,16 +1360,28 @@ describe('eval_search: the same path, asked of the index alone', () => {
 
   it.each([
     ['the backend is down', (): void => { backend.outcome = { ok: false, fallback: 'unavailable' }; }, 'unavailable'],
+    ['the backend is busy', (): void => { backend.outcome = { ok: false, fallback: 'busy' }; }, 'busy'],
+    ['the backend took too long', (): void => { backend.outcome = { ok: false, fallback: 'deadline' }; }, 'deadline'],
+    ['the person is at their limit', (): void => { backend.outcome = { ok: false, fallback: 'person_limit' }; }, 'person_limit'],
+    ['a site index is loading', (): void => { backend.outcome = { ok: false, fallback: 'sites_loading' }; }, 'sites_loading'],
     ['nothing is enrolled', (): void => { enrolledMailbox = false; enrolledSites = []; }, 'nothing_indexed'],
-  ])('when %s: an empty answer with the reason, never a keyword one', async (_name, arrange, reason) => {
+  ])('when %s: an empty answer with the reason and its note, never a keyword one', async (_name, arrange, reason) => {
     mockSearchMail.mockResolvedValue({ messages: [{ id: 'm1' }] });
     fileSearchHits = [{ site: SITE_A, drive: 'drive-1', id: 'f1' }];
     arrange();
     const answer = await evalAsk();
     expect(answer).toMatchObject({ results: [], count: 0, answeredBy: 'none', noAnswerReason: reason });
+    expect(answer.notes[0]).toMatch(/so there is no answer\./);
     expect(answer.keywordOnlyReason).toBeUndefined();
     expect(mockSearchMail).not.toHaveBeenCalled();
     expect(reads).toEqual([]);
+  });
+
+  it('while a site index is loading, says to ask again soon and names no site', async () => {
+    backend.outcome = { ok: false, fallback: 'sites_loading' };
+    const answer = await evalAsk();
+    expect(answer.notes[0]).toBe('Meaning search over sites is not ready yet, so there is no answer. Ask again in a minute or two.');
+    for (const site of [SITE_A, SITE_B]) expect(JSON.stringify(answer)).not.toContain(site);
   });
 
   describe('tags, on or off by the caller', () => {

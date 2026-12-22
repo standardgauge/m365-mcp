@@ -9,7 +9,8 @@
  *   - on: listed only to an agent key marked for the evaluation's
  *     participant, and hidden from an unmarked key, a signed-in session and a
  *     marked key that holds neither mail nor SharePoint; to anyone it isn't
- *     listed for, a call is an unknown tool;
+ *     listed for, a marked key without either service included, a call is an
+ *     unknown tool;
  *   - the static manifest never names it, since it can't say who is marked;
  *   - no request to the index carries the caller's bearer: the index is asked
  *     with this server's managed identity token alone, and neither the agent
@@ -171,9 +172,21 @@ describe('on', () => {
     expect((await call()).jsonBody).toEqual(UNKNOWN);
   });
 
-  it('is hidden from a marked key that holds neither mail nor SharePoint', async () => {
+  it('is neither listed to nor callable by a marked key that holds neither mail nor SharePoint', async () => {
     mockAuthenticateRequest.mockResolvedValue({ userId: USER, session: { ...MARKED.session, agentKey: { ...MARKED.session.agentKey, policy: { ...POLICY, services: ['calendar'] } } } });
     expect(await listedNames()).not.toContain('eval_search');
+    expect((await call()).jsonBody).toEqual(UNKNOWN);
+  });
+
+  it('is unknown to a marked key when the tenant has neither mail nor SharePoint on', async () => {
+    mockEnabled.mockResolvedValue(['calendar']);
+    expect(await listedNames()).not.toContain('eval_search');
+    expect((await call()).jsonBody).toEqual(UNKNOWN);
+  });
+
+  it('is unknown, not an error, when the settings that decide it can\'t be read', async () => {
+    mockEnabled.mockRejectedValue(new Error('table unavailable'));
+    expect((await call()).jsonBody).toEqual(UNKNOWN);
   });
 
   it('is never in the static manifest, which can\'t say who is marked', () => {
