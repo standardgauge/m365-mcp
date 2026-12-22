@@ -127,7 +127,11 @@ There are two kinds:
   the reservation over. An issue is also refused while any live credential
   from before reservations names the identity, one or several: two such rows
   stay ambiguous, and authentication refuses them, until an administrator
-  revokes them.
+  revokes them. While the reservation names a live credential, that
+  credential is the only one a token authenticates as. During a deployment the
+  revision being replaced still issues rows without a reservation, and one can
+  land after a new issue's check; it is listed and refuses further issues
+  until revoked, but it never authenticates in the holder's place.
 - **A signing secret that expires**, for anything else. Issued for 1 to 365
   days (90 by default) and shown once. Nothing stores it: it is derived from
   `MCP_SESSION_HMAC_KEY`, the credential's id and a salt on its row, so

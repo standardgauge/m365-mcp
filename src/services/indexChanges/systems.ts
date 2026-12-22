@@ -44,6 +44,12 @@ import {
  * credential is revoked, the next issue takes the reservation over under its
  * ETag, in the same transaction as its own row, so two takeovers race the
  * same way (412) and one wins.
+ *
+ * Authentication honours the reservation too: while it names a live
+ * credential, only that credential authenticates. A revision that predates
+ * reservations, still serving during a deployment, can write a row the
+ * transaction doesn't collide with; that row is listed, and refuses further
+ * issues, but never authenticates in the holder's place.
  */
 
 const TABLE = 'IndexChangeSystems';
@@ -302,8 +308,36 @@ async function liveSystemsForObjectId(tenantIdIn: string | undefined, objectId: 
   return (await listSystems(tenantIdIn)).filter((s) => s.revokedAt === null && s.auth.kind === 'entra' && s.auth.objectId === id);
 }
 
-/** The credential an Entra token's object id belongs to, or null. More than one live match is none: ambiguous. */
+/** The live credential an identity's reservation names, or null when there is none or it is revoked. */
+async function reservedHolder(tenantId: string, objectId: string): Promise<SystemCredential | null> {
+  let held: SystemEntity;
+  try {
+    held = (await (await table()).getEntity<SystemEntity>(tenantId, `${RESERVATION_PREFIX}${objectId}`)) as SystemEntity;
+  } catch (err) {
+    if (statusOf(err) === 404) return null;
+    throw err;
+  }
+  if (!isSystemId(held.systemId)) return null;
+  const holder = (await loadSystem(tenantId, held.systemId))?.system ?? null;
+  if (!holder || holder.revokedAt !== null || holder.auth.kind !== 'entra' || holder.auth.objectId !== objectId) return null;
+  return holder;
+}
+
+/**
+ * The credential an Entra token's object id belongs to, or null.
+ *
+ * When the identity's reservation names a live credential, that one and no
+ * other: a row written without the reservation can't make the identity
+ * ambiguous or take it over. That fences the revision a deployment replaces,
+ * which still issues random rows with no reservation and can land one after a
+ * new issue's check. With no live holder, only rows from before
+ * reservations can match, and more than one live match is none: ambiguous.
+ */
 export async function systemForObjectId(tenantIdIn: string | undefined, objectId: string): Promise<SystemCredential | null> {
-  const matches = await liveSystemsForObjectId(tenantIdIn, objectId);
+  const tenantId = grantTenant(tenantIdIn);
+  const id = objectId.toLowerCase();
+  const holder = await reservedHolder(tenantId, id);
+  if (holder) return holder;
+  const matches = await liveSystemsForObjectId(tenantId, id);
   return matches.length === 1 ? matches[0] : null;
 }

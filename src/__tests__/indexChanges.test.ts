@@ -65,7 +65,7 @@ import { resetChosenSitesForTests } from '../services/indexConsole/chosenSites.j
 import { adminClear } from '../services/indexConsole/consoleService.js';
 import { INDEX_CHANGES_ENV, VOLUME_ALERT_ENV } from '../services/indexChanges/config.js';
 import { NONCE_KEEP_MS, resetNoncesForTests, signRequest, sweepNonces } from '../services/indexChanges/auth.js';
-import { issueSystem, listSystems, resetSystemsForTests, revokeSystem, type SystemCredential } from '../services/indexChanges/systems.js';
+import { issueSystem, listSystems, resetSystemsForTests, revokeSystem, systemForObjectId, type SystemCredential } from '../services/indexChanges/systems.js';
 import { CAP_ALERT_MARKER, REBUILD_SPACING_MS, resetRebuildCapForTests } from '../services/indexChanges/rebuildCap.js';
 import { changeIdFor, resetChangesForTests, VOLUME_ALERT_MARKER } from '../services/indexChanges/changes.js';
 import { alertStaleAsks, ASK_CLAIM_MS, planCheckAsks, resetCheckAsksForTests, STALE_ASK_MARKER, STALE_ASK_MS, waitingCheckAsks } from '../services/indexChanges/checkAsks.js';
@@ -546,6 +546,36 @@ describe('an Entra app-only token', () => {
     expect(liveEntra(OTHER)).toHaveLength(2);
     // Authentication still refuses the ambiguous identity.
     expect((await bearer(token({ oid: OTHER, sub: OTHER }), { requestId: 'relabel-0031', action: 'check', targets: [MAILBOX] })).status).toBe(401);
+  });
+
+  it('authenticates only the reservation holder when a revision from before reservations writes a row during a deployment', async () => {
+    // The revision being replaced checked the table before this issue's
+    // transaction and writes its random row, with no reservation, after this
+    // issue's own check: neither write collides with the other.
+    const legacyId = 'sys_oldrevisionrow00000';
+    let landed = false;
+    memoryTables.beforeCreate = async (table, e) => {
+      if (table !== 'IndexChangeSystems' || landed || !e.rowKey.startsWith('sys_')) return;
+      landed = true;
+      memoryTables.table('IndexChangeSystems').set(
+        `${e.partitionKey}\u0000${legacyId}`,
+        memoryTables.stamp({ ...(e as Record<string, unknown>), partitionKey: e.partitionKey, rowKey: legacyId, systemId: legacyId, name: 'old revision' }),
+      );
+    };
+    const issued = await issueSystem({ name: 'new revision', limits: ALL, auth: { kind: 'entra', objectId: OTHER }, createdBy: 'a' });
+    memoryTables.beforeCreate = null;
+    expect(landed).toBe(true);
+    expect(issued).not.toBeNull();
+    expect(liveEntra(OTHER).map((r) => r.systemId).sort()).toEqual([issued!.system.systemId, legacyId].sort());
+    // Both rows are live, but only the reservation's holder is the identity.
+    expect((await systemForObjectId(TENANT, OTHER))?.systemId).toBe(issued!.system.systemId);
+    const res = await bearer(token({ oid: OTHER, sub: OTHER }), { requestId: 'relabel-0032', action: 'check', targets: [MAILBOX] });
+    expect([res.status, res.body.state]).toEqual([202, 'queued']);
+    // The stray row still refuses another issue until an administrator revokes it.
+    expect(await issueSystem({ name: 'third', limits: ALL, auth: { kind: 'entra', objectId: OTHER }, createdBy: 'a' })).toBeNull();
+    // With the holder revoked the stray row is the only live one, as if from before reservations.
+    await revokeSystem(TENANT, issued!.system.systemId);
+    expect((await systemForObjectId(TENANT, OTHER))?.systemId).toBe(legacyId);
   });
 
   it('writes nothing of a refused issue, and lists no reservation as a credential', async () => {
