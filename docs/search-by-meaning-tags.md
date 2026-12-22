@@ -127,8 +127,8 @@ version of the list the index holds has it.
 
 ### Describing the list to the index
 
-The index never sees a name, so the sync copy describes each version of the
-list in a form the index can compare without one:
+A list update carries no names, so the sync copy describes each version of
+the list in a form the index can compare without one:
 
 - a digest of the whole list, which names its content and not a version;
 - the number and digest of the version it replaces, the last one the index
@@ -143,6 +143,11 @@ names digest ignores case, extra spaces and the order of the names, the same
 as matching does, so a change matching can't see doesn't ask the index to
 re-read anything. The whole-list digest covers every column, so any edit is a
 new version.
+
+The names reach the index another way: each mailbox write carries the whole
+list, with every entry's number, name, other names, type and description, so
+the index can match the mail against it. The index stores only the numbers
+([index sync](index-sync.md#tags), threat model row 20.8).
 
 `describeListUpdate` in [`tagList.ts`](../src/services/tagList.ts) builds this
 from a whole read. The [sync loop](index-sync.md#tags) sends it and keeps the
