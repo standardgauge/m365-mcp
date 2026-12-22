@@ -119,7 +119,12 @@ There are two kinds:
   `MCP_INDEX_CHANGES_AUDIENCES`). The token must be signed by a key the tenant
   publishes, carry this tenant as issuer and `tid`, not be expired, and be
   app-only: no `scp`, and `oid` equal to `sub`. Its `oid` names the
-  credential. One live credential per identity.
+  credential. One live credential per identity: the table holds it, not a
+  check before the write. Each identity has a reservation row,
+  `entra_<object id>`, written in one transaction with the credential, so two
+  administrators issuing for the same identity at once get one credential and
+  the other is refused. Once that credential is revoked, the next issue takes
+  the reservation over.
 - **A signing secret that expires**, for anything else. Issued for 1 to 365
   days (90 by default) and shown once. Nothing stores it: it is derived from
   `MCP_SESSION_HMAC_KEY`, the credential's id and a salt on its row, so
@@ -333,7 +338,7 @@ table as empty, and asks wait and alert.
 
 | Table | Holds | Written by |
 |---|---|---|
-| `IndexChangeSystems` | Each credential: name, limits, kind, expiry or Entra object id, the salt its secret is derived from, who issued it, when it was revoked | Answering copy |
+| `IndexChangeSystems` | Each credential: name, limits, kind, expiry or Entra object id, the salt its secret is derived from, who issued it, when it was revoked. Beside them, one reservation row per Entra identity naming the credential that holds it | Answering copy |
 | `IndexChangeNonces` | Each signed request's nonce, for ten minutes | Answering copy |
 | `IndexChangeRequests` | Each call: system, request id, a digest of the body, the clear each target came to; and a row per accepted call under its system and hour, with that hour's alert | Answering copy |
 | `IndexRebuildCap` | Per partition: its webhook rebuilds in the last 24 hours, the slot waiting, whether it is held | Answering copy |

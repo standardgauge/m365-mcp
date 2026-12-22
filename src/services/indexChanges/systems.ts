@@ -34,12 +34,25 @@ import {
  *    invalidates every secret with it; issue new ones after a rotation.
  *
  * Revoking marks the row; a revoked credential is refused from the next call.
+ *
+ * One live credential per Entra identity is held by the table, not by a read
+ * before the write: each identity has a reservation row, `entra_<object id>`,
+ * naming the credential that holds it. The reservation and the credential are
+ * written in one entity group transaction, so two administrators issuing for
+ * the same identity at once can't both succeed; the second's create of the
+ * reservation is refused (409) and nothing of it is written. Once that
+ * credential is revoked, the next issue takes the reservation over under its
+ * ETag, in the same transaction as its own row, so two takeovers race the
+ * same way (412) and one wins.
  */
 
 const TABLE = 'IndexChangeSystems';
 const SECRET_PURPOSE = 'index-changes-system-secret';
 const OBJECT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SYSTEM_ID = /^sys_[A-Za-z0-9_-]{16,64}$/;
+const RESERVATION_PREFIX = 'entra_';
+/** How many times an issue reads a changed reservation again before giving up. */
+const RESERVE_ATTEMPTS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** At most this many people may be named on one credential. More than that, use `any`. */
@@ -185,8 +198,14 @@ export async function issueSystem(input: IssueInput): Promise<{ system: SystemCr
   let secret: string | null = null;
   if (a.kind === 'entra' && typeof a.objectId === 'string' && OBJECT_ID.test(a.objectId.toLowerCase())) {
     // One live credential per identity, so a token always names exactly one.
+    // This read only refuses early, and catches a row issued before
+    // reservations; the reservation is what holds it.
     if (await systemForObjectId(tenantId, a.objectId)) return null;
     entity = { ...base, authKind: 'entra', objectId: a.objectId.toLowerCase() };
+    if (!(await createReserved(tenantId, entity))) return null;
+    const system = viewOf(entity);
+    if (!system) throw new Error('issued credential could not be read back');
+    return { system, secret: null };
   } else if (a.kind === 'secret') {
     const days = a.days === undefined ? DEFAULT_SECRET_DAYS : a.days;
     if (typeof days !== 'number' || !Number.isSafeInteger(days) || days < 1 || days > MAX_SECRET_DAYS) return null;
@@ -200,11 +219,47 @@ export async function issueSystem(input: IssueInput): Promise<{ system: SystemCr
   return { system, secret };
 }
 
+/**
+ * Write an Entra credential with its identity's reservation, in one
+ * transaction. False when another live credential holds the identity.
+ */
+async function createReserved(tenantId: string, entity: SystemEntity): Promise<boolean> {
+  const client = await table();
+  const rowKey = `${RESERVATION_PREFIX}${entity.objectId as string}`;
+  const reservation = { partitionKey: tenantId, rowKey, systemId: entity.systemId as string };
+  for (let attempt = 0; attempt < RESERVE_ATTEMPTS; attempt++) {
+    let held: SystemEntity | null = null;
+    try {
+      held = (await client.getEntity<SystemEntity>(tenantId, rowKey)) as SystemEntity;
+    } catch (err) {
+      if (statusOf(err) !== 404) throw err;
+    }
+    if (held && typeof held.systemId === 'string') {
+      const holder = isSystemId(held.systemId) ? await loadSystem(tenantId, held.systemId) : null;
+      if (holder && holder.system.revokedAt === null) return false;
+    }
+    try {
+      await client.submitTransaction(
+        held
+          ? [['update', reservation, 'Replace', { etag: held.etag as string }], ['create', entity]]
+          : [['create', reservation], ['create', entity]],
+      );
+      return true;
+    } catch (err) {
+      // Someone else reserved or took over the identity since the read: read it again.
+      const status = statusOf(err);
+      if (status !== 409 && status !== 412) throw err;
+    }
+  }
+  return false;
+}
+
 /** Every credential for the tenant, revoked ones included, newest first. Never a secret. */
 export async function listSystems(tenantIdIn?: string): Promise<SystemCredential[]> {
   const tenantId = grantTenant(tenantIdIn);
   const out: SystemCredential[] = [];
   for await (const e of (await table()).listEntities<SystemEntity>({ queryOptions: { filter: `PartitionKey eq '${tenantId.replace(/'/g, "''")}'` } })) {
+    if (!isSystemId(e.rowKey)) continue; // a reservation
     const v = viewOf(e as SystemEntity);
     if (v) out.push(v);
   }

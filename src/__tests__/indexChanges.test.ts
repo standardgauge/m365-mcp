@@ -11,7 +11,9 @@
  *  - a target outside the credential's limits, or an action it may not ask,
  *    refuses the whole call and does nothing; the firm can't be named;
  *  - a Microsoft workload's app-only Entra token is taken, and a delegated
- *    token, another audience or another key is refused;
+ *    token, another audience or another key is refused; administrators
+ *    issuing for one identity at the same moment, fresh or over a revoked
+ *    credential, get one live credential, never two;
  *  - the rebuild cap: one rebuild a partition an hour, calls inside the hour
  *    join one later slot and hold the target, a fourth in 24 hours answers
  *    rebuild_cap and so does every later call until an administrator's
@@ -63,7 +65,7 @@ import { resetChosenSitesForTests } from '../services/indexConsole/chosenSites.j
 import { adminClear } from '../services/indexConsole/consoleService.js';
 import { INDEX_CHANGES_ENV, VOLUME_ALERT_ENV } from '../services/indexChanges/config.js';
 import { NONCE_KEEP_MS, resetNoncesForTests, signRequest, sweepNonces } from '../services/indexChanges/auth.js';
-import { issueSystem, resetSystemsForTests, revokeSystem, type SystemCredential } from '../services/indexChanges/systems.js';
+import { issueSystem, listSystems, resetSystemsForTests, revokeSystem, type SystemCredential } from '../services/indexChanges/systems.js';
 import { CAP_ALERT_MARKER, REBUILD_SPACING_MS, resetRebuildCapForTests } from '../services/indexChanges/rebuildCap.js';
 import { changeIdFor, resetChangesForTests, VOLUME_ALERT_MARKER } from '../services/indexChanges/changes.js';
 import { alertStaleAsks, ASK_CLAIM_MS, planCheckAsks, resetCheckAsksForTests, STALE_ASK_MARKER, STALE_ASK_MS, waitingCheckAsks } from '../services/indexChanges/checkAsks.js';
@@ -484,6 +486,56 @@ describe('an Entra app-only token', () => {
 
   it('can\'t be issued twice for one identity', async () => {
     expect(await issueSystem({ name: 'again', limits: ALL, auth: { kind: 'entra', objectId: WORKLOAD }, createdBy: 'a' })).toBeNull();
+  });
+
+  /**
+   * Hold every caller that reaches the credential write until `callers` have,
+   * so each has already read the table and found the identity free.
+   */
+  function holdIssuesTogether(callers: number): void {
+    let arrived = 0;
+    let release!: () => void;
+    const together = new Promise<void>((r) => (release = r));
+    memoryTables.beforeCreate = async (table, e) => {
+      if (table !== 'IndexChangeSystems' || !e.rowKey.startsWith('sys_')) return;
+      if (++arrived === callers) release();
+      if (arrived <= callers) await together;
+    };
+  }
+
+  function liveEntra(objectId: string): Array<Record<string, unknown>> {
+    return memoryTables.rows('IndexChangeSystems').filter((r) => r.authKind === 'entra' && r.objectId === objectId && r.revokedAt === '');
+  }
+
+  it('is issued once when administrators issue for one identity at the same moment', async () => {
+    const issue = (name: string) => issueSystem({ name, limits: ALL, auth: { kind: 'entra', objectId: OTHER }, createdBy: name });
+    holdIssuesTogether(2);
+    const results = await Promise.all([issue('first'), issue('second')]);
+    expect(results.filter((r) => r !== null)).toHaveLength(1);
+    expect(liveEntra(OTHER)).toHaveLength(1);
+    const token2 = token({ oid: OTHER, sub: OTHER });
+    const res = await bearer(token2, { requestId: 'relabel-0030', action: 'check', targets: [MAILBOX] });
+    expect([res.status, res.body.state]).toEqual([202, 'queued']);
+  });
+
+  it('is issued again once revoked, and only once when two issues take it over at the same moment', async () => {
+    const first = await issueSystem({ name: 'first', limits: ALL, auth: { kind: 'entra', objectId: OTHER }, createdBy: 'a' });
+    await revokeSystem(TENANT, first!.system.systemId);
+    const issue = (name: string) => issueSystem({ name, limits: ALL, auth: { kind: 'entra', objectId: OTHER }, createdBy: name });
+    holdIssuesTogether(2);
+    const results = await Promise.all([issue('second'), issue('third')]);
+    const won = results.filter((r) => r !== null);
+    expect(won).toHaveLength(1);
+    expect(liveEntra(OTHER).map((r) => r.systemId)).toEqual([won[0]!.system.systemId]);
+    expect(memoryTables.rows('IndexChangeSystems').find((r) => r.rowKey === `entra_${OTHER}`)?.systemId).toBe(won[0]!.system.systemId);
+    expect(await issue('fourth')).toBeNull();
+  });
+
+  it('writes nothing of a refused issue, and lists no reservation as a credential', async () => {
+    const before = memoryTables.rows('IndexChangeSystems').length;
+    expect(await issueSystem({ name: 'again', limits: ALL, auth: { kind: 'entra', objectId: WORKLOAD }, createdBy: 'a' })).toBeNull();
+    expect(memoryTables.rows('IndexChangeSystems')).toHaveLength(before);
+    expect((await listSystems(TENANT)).map((x) => x.name)).toEqual(['relabel job']);
   });
 
   /** A key-set fetch that waits until released, counting the times it is called. */

@@ -68,7 +68,9 @@ forward on its image alone.
   in the console, limited to named actions, to any person's mailbox or named
   people, and to named sites, and never the whole firm: an Entra workload's
   app-only token, or requests signed with HMAC-SHA256 under a secret that
-  expires. A replayed signed request, an expired secret, and a target or
+  expires. An Entra identity holds one live credential, enforced by a
+  reservation row written in the same transaction as the credential, so two
+  administrators issuing for it at once get one credential, not two. A replayed signed request, an expired secret, and a target or
   action outside the credential are refused. Rebuild and stop go through the
   console's clear path and succeed only once the index has written the entry;
   otherwise they answer an error and the request waits, held, and is retried.
