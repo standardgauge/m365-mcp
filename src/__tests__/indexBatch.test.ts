@@ -62,7 +62,7 @@ import { memoryTables } from './fixtures/memoryTables';
 import { labelledDocx, msipLabelsHeader, unlabelledDocx } from './fixtures/labelledFiles.js';
 import { MSIP_LABELS_PROPERTY_ID, MESSAGE_CLASS_PROPERTY_ID } from '../services/sensitivityLabels.js';
 import {
-  batchCheck, batchRead, IndexSyncDisabledError, INDEX_BATCH_MAX_CHARS, INDEX_BATCH_MAX_ITEMS, INDEX_ITEM_MAX_CHARS,
+  batchCheck, batchRead, indexTagColumns, IndexSyncDisabledError, TagColumnsError, INDEX_BATCH_MAX_CHARS, INDEX_BATCH_MAX_ITEMS, INDEX_ITEM_MAX_CHARS,
   INDEX_ITEM_MAX_INPUT_CHARS, type IndexBatchContext, type IndexSource, type ReadOutcome,
 } from '../services/indexBatch.js';
 
@@ -89,6 +89,8 @@ interface DriveFile {
   content: string | Buffer;
   label?: string;
   modified?: string;
+  /** The file's list item fields, by internal column name. */
+  fields?: Record<string, unknown>;
 }
 
 let folders: Map<string, { id: string; displayName: string }>;
@@ -98,6 +100,8 @@ let files: Map<string, DriveFile>;
 /** Graph status to fail a path with, for every call to it. */
 let failures: Map<string, number>;
 let calls: Array<{ path: string; select: string; expand: boolean; immutable: boolean; verb: string }>;
+/** What each list item read asked Graph to expand. */
+let listItemExpands: string[];
 
 function graphError(status: number): GraphError {
   return new GraphError(status, `status ${status}`);
@@ -145,6 +149,12 @@ function respond(path: string, select: string, expand: boolean, immutable = fals
     if (!drives.has(m[2])) throw graphError(404);
     return { id: m[2] };
   }
+  m = /^\/sites\/[^/]+\/drives\/([^/]+)\/items\/([^/]+)\/listItem$/.exec(path);
+  if (m) {
+    const f = files.get(m[2]);
+    if (!f) throw graphError(404);
+    return { id: `li-${m[2]}`, fields: { ...(f.fields ?? {}) } };
+  }
   m = /^\/sites\/[^/]+\/drives\/([^/]+)\/items\/([^/]+)$/.exec(path);
   if (m) {
     const f = files.get(m[2]);
@@ -177,8 +187,9 @@ const graph = {
         state.select = s;
         return chain;
       },
-      expand() {
+      expand(e?: string) {
         state.expand = true;
+        if (path.endsWith('/listItem')) listItemExpands.push(e ?? '');
         return chain;
       },
       async get() {
@@ -235,6 +246,8 @@ beforeEach(() => {
   ]);
   failures = new Map();
   calls = [];
+  listItemExpands = [];
+  delete process.env.INDEX_SYNC_TAG_COLUMNS;
   mockLoadLabels.mockReset().mockResolvedValue(new Set());
   mockEnabled.mockReset().mockResolvedValue(['mail', 'sharepoint']);
   mockAllowedSites.mockReset().mockResolvedValue([{ id: 'site-1', name: 'Projects' }]);
@@ -655,5 +668,81 @@ describe('an empty label answer from Graph', () => {
     // Blocking a label afterwards invalidates the token: the bytes are judged.
     mockLoadLabels.mockResolvedValue(new Set([BLOCKED]));
     expect(await batchCheck(ctx, DRIVE, ['v1'], new Map([['v1', tokenOf(read)!]]))).toEqual([{ itemId: 'v1', outcome: 'removed' }]);
+  });
+});
+
+describe('the library columns named for tags', () => {
+  const read = async (ids: string[]) => batchRead(ctx, DRIVE, ids);
+  const columnsOf = (outcomes: ReadOutcome[], id: string) => {
+    const o = outcomes.find((x) => x.itemId === id);
+    return o?.outcome === 'changed' ? o.columns : 'not changed';
+  };
+
+  beforeEach(() => {
+    files.get('f1')!.fields = { Client: '  Contoso   migration ', Deal: ['Northwind', { Label: 'Larkspur' }], Notes: 'not named' };
+    files.get('f2')!.fields = { Client: '', Deal: [] };
+  });
+
+  it('reads none when no column is named', async () => {
+    const out = await read(['f1']);
+    expect(columnsOf(out, 'f1')).toBeUndefined();
+    expect(calls.filter((c) => c.path.endsWith('/listItem'))).toEqual([]);
+  });
+
+  it('sends the text of the named columns as read, in the order named, and none where the file holds none', async () => {
+    process.env.INDEX_SYNC_TAG_COLUMNS = 'Client, Deal';
+    const out = await read(['f1', 'f2']);
+    expect(columnsOf(out, 'f1')).toEqual(['  Contoso   migration ', 'Northwind', 'Larkspur']);
+    expect(columnsOf(out, 'f2')).toBeUndefined();
+    expect(listItemExpands).toEqual(['fields($select=Client,Deal)', 'fields($select=Client,Deal)']);
+  });
+
+  it('reads no column for mail, a check, or a file sent without text', async () => {
+    process.env.INDEX_SYNC_TAG_COLUMNS = 'Client';
+    files.set('bin', { driveId: 'drive-1', name: 'photo.bin', path: '/Projects', mimeType: 'application/octet-stream', content: 'x', fields: { Client: 'Contoso' } });
+    await batchRead(ctx, INBOX, ['m1']);
+    await batchCheck(ctx, DRIVE, ['f1']);
+    expect(columnsOf(await read(['bin']), 'bin')).toBeUndefined();
+    expect(calls.filter((c) => c.path.endsWith('/listItem'))).toEqual([]);
+  });
+
+  it('reads no column for a file policy refuses', async () => {
+    process.env.INDEX_SYNC_TAG_COLUMNS = 'Client';
+    process.env.DEFAULT_SHAREPOINT_DENY_PATHS = '/Projects';
+    expect(await read(['f1'])).toEqual([{ itemId: 'f1', outcome: 'removed' }]);
+    expect(calls.filter((c) => c.path.endsWith('/listItem'))).toEqual([]);
+  });
+
+  it('holds a file back when Graph throttles the column read, and sends it without columns when Graph refuses it', async () => {
+    process.env.INDEX_SYNC_TAG_COLUMNS = 'Client';
+    failures.set('/sites/site-1/drives/drive-1/items/f1/listItem', 429);
+    expect(await read(['f1'])).toEqual([{ itemId: 'f1', outcome: 'try_again', reason: 'throttled' }]);
+    failures.set('/sites/site-1/drives/drive-1/items/f1/listItem', 400);
+    const out = await read(['f1']);
+    expect(out[0]).toMatchObject({ itemId: 'f1', outcome: 'changed' });
+    expect(columnsOf(out, 'f1')).toBeUndefined();
+  });
+
+  it('leaves out a value too long to be a name, and sends at most 20', async () => {
+    process.env.INDEX_SYNC_TAG_COLUMNS = 'Client,Deal';
+    files.get('f1')!.fields = { Client: 'x'.repeat(1025), Deal: Array.from({ length: 30 }, (_, i) => `Deal ${i}`) };
+    const columns = columnsOf(await read(['f1']), 'f1');
+    expect(columns).toHaveLength(20);
+    expect(columns).toEqual(Array.from({ length: 20 }, (_, i) => `Deal ${i}`));
+  });
+
+  it('refuses a setting that names something other than a column, or too many', () => {
+    expect(indexTagColumns({})).toEqual([]);
+    expect(indexTagColumns({ INDEX_SYNC_TAG_COLUMNS: ' Client ,Deal,Client,' })).toEqual(['Client', 'Deal']);
+    for (const bad of ['Client)', 'Deal;$expand=*', '1Client', 'a b', 'fields($select=x)']) {
+      expect(() => indexTagColumns({ INDEX_SYNC_TAG_COLUMNS: bad })).toThrow(TagColumnsError);
+    }
+    expect(() => indexTagColumns({ INDEX_SYNC_TAG_COLUMNS: Array.from({ length: 21 }, (_, i) => `C${i}`).join(',') })).toThrow(TagColumnsError);
+  });
+
+  it('reads nothing of a file while the setting is bad', async () => {
+    process.env.INDEX_SYNC_TAG_COLUMNS = 'Client)';
+    expect(await read(['f1'])).toEqual([{ itemId: 'f1', outcome: 'try_again', reason: 'policy_unavailable' }]);
+    expect(bodyReads()).toEqual([]);
   });
 });

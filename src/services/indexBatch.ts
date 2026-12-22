@@ -95,6 +95,44 @@ export function indexSyncEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
   return (env.INDEX_SYNC_ENABLED ?? '').trim().toLowerCase() === 'true';
 }
 
+export const TAG_COLUMNS_ENV = 'INDEX_SYNC_TAG_COLUMNS';
+
+/** Most library columns an administrator can name for tags. */
+export const INDEX_TAG_COLUMNS_MAX = 20;
+
+/** Most column values one file sends: the contract's ceiling. */
+export const INDEX_COLUMN_VALUES_MAX = 20;
+
+/** Longest column value sent. A longer one can't equal a tag's name, so it is left out. */
+export const INDEX_COLUMN_VALUE_MAX_CHARS = 1024;
+
+/** A library column's internal name, as Graph names it in `fields`. Nothing that could leave a `$select`. */
+const COLUMN_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,254}$/;
+
+/** INDEX_SYNC_TAG_COLUMNS names a column that can't be one, or too many. */
+export class TagColumnsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TagColumnsError';
+  }
+}
+
+/**
+ * The library columns an administrator named, in INDEX_SYNC_TAG_COLUMNS, as
+ * holding a client, deal or subject: internal names, separated by commas.
+ * Empty when unset. Throws TagColumnsError for a name that isn't an internal
+ * column name, or more than INDEX_TAG_COLUMNS_MAX. Read on every batch.
+ */
+export function indexTagColumns(env: NodeJS.ProcessEnv = process.env): string[] {
+  // eslint-disable-next-line security/detect-object-injection -- TAG_COLUMNS_ENV is a constant
+  const names = [...new Set((env[TAG_COLUMNS_ENV] ?? '').split(',').map((n) => n.trim()).filter((n) => n !== ''))];
+  for (const name of names) {
+    if (!COLUMN_NAME_RE.test(name)) throw new TagColumnsError(`${TAG_COLUMNS_ENV} names a column that is not an internal column name`);
+  }
+  if (names.length > INDEX_TAG_COLUMNS_MAX) throw new TagColumnsError(`${TAG_COLUMNS_ENV} names more than ${INDEX_TAG_COLUMNS_MAX} columns`);
+  return names;
+}
+
 /** The index sync is off on this server (INDEX_SYNC_ENABLED). */
 export class IndexSyncDisabledError extends Error {
   constructor() {
@@ -152,6 +190,12 @@ export type ReadOutcome =
        * it when a later read returns none.
        */
       labelCheck?: string;
+      /**
+       * Files only, and only when INDEX_SYNC_TAG_COLUMNS names columns: the
+       * text the file's library holds in them, as read, in the order named.
+       * Absent when it holds none.
+       */
+      columns?: string[];
     }
   | { itemId: string; outcome: 'removed' }
   | { itemId: string; outcome: 'try_again'; reason: TryAgainReason };
@@ -346,6 +390,36 @@ interface DriveMeta {
   lastModifiedDateTime?: string;
 }
 
+/** The text of one column's value: a string, a choice or several, or a managed metadata term's label. */
+function columnTexts(value: unknown): string[] {
+  if (typeof value === 'string') return [value];
+  if (Array.isArray(value)) return value.flatMap((v) => (Array.isArray(v) ? [] : columnTexts(v)));
+  if (value && typeof value === 'object' && typeof (value as { Label?: unknown }).Label === 'string') return [(value as { Label: string }).Label];
+  return [];
+}
+
+/**
+ * The text of the named columns for one file, read from its list item, or
+ * try again when Graph throttled or failed. Graph refusing the list item
+ * (a 4xx other than 429) means none: the file itself was already read and
+ * judged, its columns don't decide whether it is indexed, and an answer that
+ * won't change must not hold back the page it is on.
+ */
+async function readColumns(ctx: IndexBatchContext, path: string, names: readonly string[], throttle: () => void): Promise<string[] | TryAgain> {
+  let item: { fields?: Record<string, unknown> };
+  try {
+    item = (await ctx.graph.api(`${path}/listItem`).select('id').expand(`fields($select=${names.join(',')})`).get()) as typeof item;
+  } catch (err) {
+    const status = err instanceof GraphError ? err.statusCode : (err as { statusCode?: unknown })?.statusCode;
+    if (typeof status === 'number' && status >= 400 && status < 500 && status !== 429) return [];
+    const failure = graphFailure(err, throttle);
+    return failure.outcome === 'try_again' ? failure : tryAgain('graph_error');
+  }
+  const fields = new Map(Object.entries(item.fields ?? {}));
+  const texts = names.flatMap((name) => columnTexts(fields.get(name)));
+  return texts.filter((t) => t.trim() !== '' && t.length <= INDEX_COLUMN_VALUE_MAX_CHARS).slice(0, INDEX_COLUMN_VALUES_MAX);
+}
+
 /** `out` with the label-check token, when it is an allowed read and there is one. */
 function withLabelCheck(out: ReadOutcome, labelCheck: string | undefined): ReadOutcome {
   return out.outcome === 'changed' && labelCheck ? { ...out, labelCheck } : out;
@@ -374,6 +448,22 @@ async function driveRun(
   } catch (err) {
     return { verdict: graphFailure(err, () => undefined) };
   }
+
+  // The columns named for tags, read only for a file sent with text.
+  let columnNames: string[] = [];
+  if (mode === 'read') {
+    try {
+      columnNames = indexTagColumns();
+    } catch {
+      return { verdict: tryAgain('policy_unavailable') };
+    }
+  }
+  const withColumns = async (out: ReadOutcome, path: string, throttle: () => void): Promise<ReadOutcome> => {
+    if (out.outcome !== 'changed' || out.chunks.length === 0 || columnNames.length === 0) return out;
+    const columns = await readColumns(ctx, path, columnNames, throttle);
+    if (!Array.isArray(columns)) return { itemId: out.itemId, ...columns };
+    return columns.length > 0 ? { ...out, columns } : out;
+  };
 
   return {
     verdict: null,
@@ -456,7 +546,7 @@ async function driveRun(
         if (bytes.length > INDEX_ITEM_MAX_INPUT_CHARS) return done(tooLarge(itemId, itemDate, names));
         text = bytes.toString('utf8');
       }
-      return done(chunked(itemId, text, itemDate, names));
+      return withColumns(done(chunked(itemId, text, itemDate, names)), path, throttle);
     },
   };
 }

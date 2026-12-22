@@ -8,8 +8,8 @@
  *
  *   /sites/{site}                                   the site itself
  *   /sites/{site}/drives                            its drives
- *   /sites/{site}/drives/{drive}[/items/{id}[/content]]
- *   /drives/{drive}[/items/{id}[/content]]
+ *   /sites/{site}/drives/{drive}[/items/{id}[/content|/listItem]]
+ *   /drives/{drive}[/items/{id}[/content|/listItem]]
  *   /drives/{drive}/root/delta                      and Graph's own delta links for it
  *
  * where {drive} must be one of that site's own drives. Requests may only GET.
@@ -97,12 +97,15 @@ function segmentsOf(path: string): string[] | null {
 
 type Verdict = { ok: false } | { ok: true; labelAction: boolean };
 
-/** `items/{id}`, `items/{id}/content` or `items/{id}/extractSensitivityLabels`, after a drive. */
+/**
+ * `items/{id}`, `items/{id}/content`, `items/{id}/listItem` (the file's
+ * library columns, for tags) or `items/{id}/extractSensitivityLabels`, after a drive.
+ */
 function itemTail(tail: string[]): Verdict {
   if (tail.length === 0) return { ok: true, labelAction: false };
   if (tail[0] !== 'items' || !tail[1]) return { ok: false };
   if (tail.length === 2) return { ok: true, labelAction: false };
-  if (tail.length === 3 && tail[2] === 'content') return { ok: true, labelAction: false };
+  if (tail.length === 3 && (tail[2] === 'content' || tail[2] === 'listItem')) return { ok: true, labelAction: false };
   if (tail.length === 3 && tail[2] === LABEL_ACTION) return { ok: true, labelAction: true };
   return { ok: false };
 }

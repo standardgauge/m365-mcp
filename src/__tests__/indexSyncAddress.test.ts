@@ -66,6 +66,7 @@ describe('the settings', () => {
     const s = syncLoopSettings(loopEnv());
     expect(s.writer.url.hostname).toBe('index-writer.internal.example.net');
     expect(s.workers).toBe(1);
+    expect(() => syncLoopSettings(loopEnv({ INDEX_SYNC_TAG_COLUMNS: 'Client,Deal' }))).not.toThrow();
   });
 
   it.each([
@@ -78,6 +79,7 @@ describe('the settings', () => {
     ['too many workers', { MCP_INDEX_SYNC_WORKERS: '9' }],
     ['the answering copy', { MCP_RUN_MODE: 'answer' }],
     ['the change feed off', { MCP_CHANGE_FEED_ENABLED: 'false' }],
+    ['a tag column that is not a column name', { INDEX_SYNC_TAG_COLUMNS: 'Client,Deal)' }],
   ])('refuse %s', (_name, extra) => {
     expect(() => syncLoopSettings(loopEnv(extra))).toThrow(SyncLoopConfigError);
   });

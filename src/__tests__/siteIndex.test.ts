@@ -1026,6 +1026,8 @@ describe('the site identity\'s Graph client', () => {
     `/sites/${enc(CHOSEN)}/lists`,
     `/drives/${enc(DRIVE)}/items/f1/children`,
     `/drives/${enc(DRIVE)}/items/f1/permissions`,
+    `/drives/${enc(DRIVE)}/items/f1/listItem/versions`,
+    `/sites/${enc(CHOSEN)}/drives/${enc(DRIVE)}/items/f1/listItem/fields`,
     `/drives/${enc(DRIVE)}/items/f1/..%2F..%2Fother`,
     `https://graph.microsoft.com/beta/drives/${enc(DRIVE)}/items/f1`,
     `https://evil.example.com/v1.0/drives/${enc(DRIVE)}/items/f1`,
@@ -1052,6 +1054,11 @@ describe('the site identity\'s Graph client', () => {
     await client().api(`/drives/${enc(DRIVE)}/items/f1`).get();
     await client().api(`/sites/${enc(CHOSEN)}/drives/${enc(DRIVE)}/items/f1`).get();
     await client().api(`https://graph.microsoft.com/v1.0/drives/${enc(DRIVE)}/root/delta?token=1`).get();
+  });
+
+  it('builds a read of a file\'s own list item, for the library columns named for tags', () => {
+    expect(() => client().api(`/sites/${enc(CHOSEN)}/drives/${enc(DRIVE)}/items/f1/listItem`)).not.toThrow();
+    expect(() => client().api(`/drives/${enc(DRIVE)}/items/f1/listItem`)).not.toThrow();
   });
 });
 

@@ -240,6 +240,7 @@ function sessionFor(box: Mailbox): MailboxSession {
     },
     async readChanges(folder, cursor) {
       await read(`changes:${folder.folderId}:${cursor ?? 'start'}`);
+      if (cursor === 'expired') throw new ChangeFeedRefused('cursor-expired', 'expired');
       if (cursor && !cursor.startsWith(`h-${folder.folderId}`)) throw new ChangeFeedRefused('cursor-invalid', 'not ours');
       const ids = cursor ? [] : (box.folders.get(folder.folderId) ?? []);
       const page: ChangePage = { changes: ids.map((id) => ({ id, change: 'upsert' })), cursor: `h-${folder.folderId}-${cursor ? 2 : 1}`, complete: true, policyRevision: 3 };
@@ -774,15 +775,28 @@ describe('the full-resync cap', () => {
   it('a dead cursor walks from the start only if the cap allows it', async () => {
     const r = rig();
     const o = owner(1);
-    const box = add(r, o, { inbox: ['m1'] }, { cursors: new Map([['inbox', 'forged']]) });
+    const box = add(r, o, { inbox: ['m1'] }, { cursors: new Map([['inbox', 'expired']]) });
     r.walkVerdict.value = 'wait';
     await processWork(await dueWork(r), r.deps, newTagState());
-    expect(box.reads.filter((x) => x.startsWith('changes:'))).toEqual(['changes:inbox:forged']);
+    expect(box.reads.filter((x) => x.startsWith('changes:'))).toEqual(['changes:inbox:expired']);
     expect(r.walks).toHaveLength(1);
     r.walkVerdict.value = 'allowed';
     r.clock.now += 700_000;
     await processWork(await dueWork(r), r.deps, newTagState());
-    expect(box.reads.filter((x) => x.startsWith('changes:')).slice(1)).toEqual(['changes:inbox:forged', 'changes:inbox:start']);
+    expect(box.reads.filter((x) => x.startsWith('changes:')).slice(1)).toEqual(['changes:inbox:expired', 'changes:inbox:start']);
+  });
+
+  it('a cursor the feed did not issue for that folder is never followed and never walks it from the start', async () => {
+    const r = rig();
+    const o = owner(1);
+    const box = add(r, o, { inbox: ['m1'], archive: ['m2'] }, { cursors: new Map([['inbox', 'h-archive-1']]) });
+    await processWork(await dueWork(r), r.deps, newTagState());
+    const reads = box.reads.filter((x) => x.startsWith('changes:'));
+    expect(reads).toContain('changes:inbox:h-archive-1');
+    expect(reads).not.toContain('changes:inbox:start');
+    expect(r.walks.map((w) => w.source)).toEqual(['mail_folder:archive']);
+    const written = r.index.callsFor(o, 'write').map((w) => (w.body.source as { folderId: string }).folderId);
+    expect(written).toEqual(['archive']);
   });
 });
 

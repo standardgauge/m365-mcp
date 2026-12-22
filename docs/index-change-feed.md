@@ -131,8 +131,9 @@ cases in `searchByMeaning.test.ts` and `indexBatch.test.ts`.
 ## Cursors
 
 Graph's place in a feed is an absolute URL. The server keeps it and gives the
-index a random handle instead (`cf1_` and 43 base64url characters). The index
-never sees or supplies a URL.
+index a random handle instead: `cf2_`, 43 base64url characters of random, and
+22 of a tag, an HMAC-SHA256 keyed under the grant key over the grant, owner,
+source and the random part. The index never sees or supplies a URL.
 
 Each handle is bound to one grant and one source:
 
@@ -147,7 +148,9 @@ Each handle is bound to one grant and one source:
 
 Each of these is refused as `cursor-invalid` before any Graph request: a URL
 in place of a handle, a string shaped like a handle that was never issued, a
-handle from another grant, and a handle used against another source.
+handle from another grant, and a handle used against another source. The tag
+is checked before the table is read, so these are told apart from a handle
+this server issued for the grant and source without its row.
 
 **Before following a stored URL**, the server checks it again, and it checks
 each URL Graph returns before storing it. It must be `https`, on
@@ -170,7 +173,12 @@ stopped. Using a handle also starts the same clock on the other handles its
 predecessor produced, so a step that was repeated doesn't leave a branch
 behind forever. A handle used after its clock runs out is refused as
 `cursor-expired`, and the index walks that source again. Expired rows are
-deleted the next time the grant uses the feed. `deleteGrantCursors` deletes
+deleted the next time the grant uses the feed; a handle whose tag says it was
+issued for the grant and source and whose row is gone is refused as
+`cursor-expired` too, so an index restored from an old backup still walks the
+source again. Handles issued before they carried a tag (`cf1_` and 43
+characters) are still read; one whose row is gone can't be told from a
+forgery, so it is refused as `cursor-invalid`. `deleteGrantCursors` deletes
 all of a grant's rows; the sync copy calls it for a grant that has ended the
 next time it is asked to read for that person.
 
@@ -257,7 +265,7 @@ for its label when label blocking is on, and none otherwise.
 | Reason | What it means | What the caller does |
 |---|---|---|
 | `disabled` | The feed is off on this instance. | Nothing. |
-| `cursor-invalid` | Not a handle this grant was issued for this source. | Walk the source again with no cursor. |
+| `cursor-invalid` | Not a handle this grant was issued for this source. | Don't follow it, and don't walk the source in its place: leave the source until the index sends a cursor this server issued, or none. |
 | `cursor-expired` | The handle's clock ran out. | Walk the source again. |
 | `link-refused` | A stored or returned URL isn't this source's delta feed on Graph. | Walk the source again; report it, since Graph shouldn't do this. |
 | `source-refused` | A whole-source rule refuses it. | Stop syncing the source; the index's recheck drops what it holds. |

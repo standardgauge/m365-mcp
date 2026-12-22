@@ -8,7 +8,7 @@
  */
 
 import { isChangeFeedEnabled } from '../changeFeed/config.js';
-import { indexSyncEnabled } from '../indexBatch.js';
+import { indexSyncEnabled, indexTagColumns, TagColumnsError } from '../indexBatch.js';
 import { indexGrantsEnabled } from '../indexGrants/config.js';
 import { resolveRunMode } from '../runMode.js';
 import { privateLiteralProblem } from './privateAddress.js';
@@ -89,6 +89,13 @@ export function syncLoopSettings(env: NodeJS.ProcessEnv = process.env): SyncLoop
   const workers = rawWorkers ? Number(rawWorkers) : DEFAULT_WORKERS;
   if (!Number.isSafeInteger(workers) || workers < 1 || workers > MAX_WORKERS) {
     throw new SyncLoopConfigError(`${SYNC_WORKERS_ENV} must be a whole number from 1 to ${MAX_WORKERS}`);
+  }
+  // Read again on every batch; checked here so a bad name stops the image instead of holding back every file.
+  try {
+    indexTagColumns(env);
+  } catch (err) {
+    if (err instanceof TagColumnsError) throw new SyncLoopConfigError(err.message);
+    throw err;
   }
   return { writer: { url, audience, identityClientId }, workers };
 }
