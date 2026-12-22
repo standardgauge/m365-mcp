@@ -9,6 +9,7 @@ import { assertOpaqueId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
 import { LabelGate } from '../../services/sensitivityLabels.js';
 import { withSecurity } from '../../services/securityHeaders.js';
+import { withImmutableIds } from '../../services/immutableIds.js';
 import { readMailAttachment } from '../../services/mailAttachmentContent.js';
 
 async function getAttachmentHandler(
@@ -37,9 +38,12 @@ async function getAttachmentHandler(
     ? `/users/${mailboxId}/messages/${messageId}`
     : `/me/messages/${messageId}`;
 
+  // Either id form finds the message wherever it is now; the deny list and label gate judge that folder.
+  const mail = withImmutableIds(graph);
+
   // Check deny list via parent folder display name (deny list stores names, not IDs)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const msgMeta: any = await graph.api(basePath).select('parentFolderId').get();
+  const msgMeta: any = await mail.api(basePath).select('parentFolderId').get();
   if (msgMeta.parentFolderId) {
     const mailboxBase = mailboxId && mailboxId !== 'me' ? `/users/${mailboxId}` : '/me';
     const folderName = await resolveMailFolderName(graph, msgMeta.parentFolderId, mailboxBase);
@@ -54,22 +58,22 @@ async function getAttachmentHandler(
   // The attachment list and an attachment's content are both refused when the
   // message carries a blocked sensitivity label; the attachment's own label is checked below.
   const gate = new LabelGate({ tenantId: await getTenantId(userId), session: auth.session, subject: denySubject, operation: 'mail.get', source: 'http' });
-  await gate.assertOutlookItem(graph, basePath);
+  await gate.assertOutlookItem(mail, basePath);
 
   if (attachmentId) {
     // Fetch a specific attachment (file bytes, or raw MIME for an attached email).
     const attachmentPath = `${basePath}/attachments/${attachmentId}`;
-    const attachment = await readMailAttachment(graph, attachmentPath, (att, bytes) => gate.assertAttachment(attachmentPath, att, bytes));
+    const attachment = await readMailAttachment(mail, attachmentPath, (att, bytes) => gate.assertAttachment(attachmentPath, att, bytes));
     return { status: 200, jsonBody: attachment };
   } else {
     // List all attachments on the message
-    const result = await graph
+    const result = await mail
       .api(`${basePath}/attachments`)
       .select('id,name,contentType,size')
       .get();
 
     // An attachment whose own label is blocked or unreadable is dropped from the list.
-    const listed = await gate.filterAttachments(graph, basePath, result.value ?? []);
+    const listed = await gate.filterAttachments(mail, basePath, result.value ?? []);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const attachments = listed.map((a: any) => ({
       id: a.id,

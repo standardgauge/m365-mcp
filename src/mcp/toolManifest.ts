@@ -698,7 +698,10 @@ export const TOOLS: McpTool[] = [
       {
         name: 'messageId',
         type: 'string',
-        description: 'Message ID (from search_mail results).',
+        description:
+          'Message ID: the id search_mail or list_messages returns, or the immutable id an index ' +
+          'holds. Either finds the message in whatever folder it is in now, and the result reports ' +
+          'the immutable id.',
         required: true,
       },
       {

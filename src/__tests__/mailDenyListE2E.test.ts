@@ -76,6 +76,7 @@ const mockCreateGraphClient = jest.fn(() => ({
   api: (path: string) => {
     const builder = {
       select: () => builder,
+      header: () => builder,
       search: () => builder,
       filter: () => builder,
       top: () => builder,

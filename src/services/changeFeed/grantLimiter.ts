@@ -18,7 +18,7 @@
  * slots are the grant's whole budget.
  */
 
-import type { GraphLike } from './immutableIds.js';
+import type { GraphLike } from '../immutableIds.js';
 import type { GrantFence } from './grantLease.js';
 
 /** At most this many Graph requests in flight per grant, to leave the owner's own quota for the owner. */

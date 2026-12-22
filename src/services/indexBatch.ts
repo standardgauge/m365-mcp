@@ -59,6 +59,7 @@ import { LABEL_PROPERTIES_EXPAND, LabelGate, SensitivityLabelBlockedError, type 
 import { FileTooLargeError } from './driveFileRead.js';
 import { extractText, textExtractionLimits, textFormatOf, TextExtractionError, type TextExtractionFailure } from './textExtraction.js';
 import { assertOpaqueId, ValidationError } from './opaqueId.js';
+import { withImmutableIds } from './immutableIds.js';
 import { contentVersionOf, cutChunks, type TextChunk } from './indexChunks.js';
 import { cleanMailBody } from './indexMailText.js';
 import { isExcludedFolder, isInWindow, type MailBounds } from './mailBounds.js';
@@ -298,10 +299,12 @@ async function mailRun(ctx: IndexBatchContext, folderId: string, mode: Mode, gat
     verdict: null,
     item: async (itemId, throttle) => {
       const path = `/me/messages/${itemId}`;
+      // The ids come from the change feed, which reports immutable ones; either form is found where the message is now.
+      const mail = withImmutableIds(ctx.graph);
       // Metadata and label first; the body is read only for an item that passes.
       let meta: MailMeta;
       try {
-        const req = ctx.graph.api(path).select(bounds ? 'id,parentFolderId,receivedDateTime' : 'id,parentFolderId');
+        const req = mail.api(path).select(bounds ? 'id,parentFolderId,receivedDateTime' : 'id,parentFolderId');
         meta = (await (labelsOn ? req.expand(LABEL_PROPERTIES_EXPAND) : req).get()) as MailMeta;
       } catch (err) {
         return { itemId, ...graphFailure(err, throttle) };
@@ -315,7 +318,7 @@ async function mailRun(ctx: IndexBatchContext, folderId: string, mode: Mode, gat
 
       let message: MailBody;
       try {
-        message = (await ctx.graph.api(path).select('id,parentFolderId,subject,receivedDateTime,body').get()) as MailBody;
+        message = (await mail.api(path).select('id,parentFolderId,subject,receivedDateTime,body').get()) as MailBody;
       } catch (err) {
         return { itemId, ...graphFailure(err, throttle) };
       }

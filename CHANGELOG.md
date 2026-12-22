@@ -528,6 +528,15 @@ forward on its image alone.
 
 ### Changed
 
+- `read_message`, `get_attachments`, their REST routes, the
+  `search_by_meaning` live read and the index batch read ask Graph for
+  immutable message ids, so each takes the immutable id an index holds and
+  finds the message after it moves folder, with the deny-list and label check
+  applied to the folder it is in now. A default id still works.
+  `read_message` and `search_by_meaning` now report a message's immutable id,
+  and `search_by_meaning`'s keyword search asks for immutable ids too, so a
+  message found by both the index and keyword search is one result where it
+  was two ([immutable message ids](docs/index-change-feed.md#immutable-message-ids)).
 - The sync loop's mailbox writes carry the whole tag list for name matching,
   where they carried no entries, so mail is tagged by name. The index stores
   only entry numbers, and a question can filter only by entries the asker can

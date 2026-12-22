@@ -93,7 +93,9 @@ because the live read decides what comes back.
 6. **Answer.** Up to 8 results, no more than three from one sender, thread or
    document in the first pass, then filled in order. Each carries the ids the
    read tools take, title, date, author, and the matching passage cut from the
-   text just read. If a file changed after its partition last synced, the
+   text just read. A message's id is its immutable id, the form the index
+   holds, which `read_message` takes
+   ([immutable message ids](index-change-feed.md#immutable-message-ids)). If a file changed after its partition last synced, the
    passage is the chunk sharing most words with the question, marked
    `changedSinceIndexed`.
 
@@ -156,7 +158,8 @@ A call the server won't answer at all is an error that starts
 ## The live read, and what a refused hit does
 
 Every hit is read the way the matching read tool reads it: a message from the
-caller's own mailbox with its folder checked against the deny-list, a file
+caller's own mailbox, by its immutable id, with the folder it is in now checked
+against the deny-list, a file
 through its site and drive with its path checked, and both through the
 sensitivity label gate, fail-closed. A refused hit is never returned, never
 mentioned and never counted. Each refusal has a code, and the code decides

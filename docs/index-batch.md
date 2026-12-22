@@ -54,6 +54,10 @@ The allow-list is read more strictly than on the live path. A read tool treats
 an empty allow-list as every site. Here a site has to be on the list, so
 removing the last site empties the index instead of widening it.
 
+Message ids are the immutable ids the [change feed](index-change-feed.md#immutable-message-ids)
+reports, and every message read here asks Graph for immutable ids, so a
+message the feed named is found after it moves. A default id works too.
+
 An item also has to be in the source the batch names: a message whose folder
 isn't that folder, a file from another drive, a folder rather than a file, or
 an item that is gone, is `removed`. A message is checked again after its body

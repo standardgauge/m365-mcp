@@ -96,6 +96,38 @@ Every Graph request the feed makes asks for immutable ids
 between folders and the index doesn't orphan an entry on every move. The
 label checks run on the same ids. Drive ids are already stable.
 
+So the ids an index holds are immutable ids, and every read that takes one
+message by id asks Graph for immutable ids too. Graph promises to accept an
+immutable id only on a request that carries the header, and a message's
+default id changes when it moves, so a read without it could miss a message
+the index still holds. These reads take either form:
+
+| Read | Takes | Reports |
+|---|---|---|
+| `read_message`, and `GET /api/mail/messages/{id}` | A default id or an immutable id | The immutable id, as `id` |
+| `get_attachments`, and `GET /api/mail/messages/{id}/attachments` | A default id or an immutable id | Attachment ids, which the same message id form reads back |
+| The `search_by_meaning` live read | The index's immutable ids, and the ids its own keyword search reports | The immutable id, as `messageId` |
+| The [batch read and check](index-batch.md) | The ids the feed reported | The id it was given, as `itemId` |
+
+An immutable id finds the message in whatever folder it is in now, and every
+one of these reads applies the folder deny-list and the label check to that
+folder, not to the folder the index saw it in. A default id from before a move
+finds nothing, as it always has. An immutable id changes only when a message
+leaves the mailbox: moved to an archive mailbox, or exported and imported
+again. `search_by_meaning` asks its keyword search for immutable ids as well,
+so a message found by both the index and keyword search is one result.
+
+The list and search tools (`list_messages`, `search_mail`) still report
+default ids, and the write tools (`move_message`, `update_message`, the reply
+verbs) send no id preference. Graph's documentation says an immutable id is
+accepted with the header and says nothing either way about a request without
+it, so a write given the immutable id `read_message` reports relies on Graph
+resolving it there too. The tests here use a scripted Graph; they show what
+each read sends and how it judges the folder, not what a live tenant answers.
+The tests are
+`src/__tests__/mailReadImmutableIds.test.ts` and the "immutable message ids"
+cases in `searchByMeaning.test.ts` and `indexBatch.test.ts`.
+
 ## Cursors
 
 Graph's place in a feed is an absolute URL. The server keeps it and gives the

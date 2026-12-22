@@ -72,6 +72,7 @@ import { collectPage } from '../../services/graphPaging.js';
 import { readMailAttachment } from '../../services/mailAttachmentContent.js';
 import { extractText, textFormatOf, unsupportedFormatError } from '../../services/textExtraction.js';
 import { LabelGate } from '../../services/sensitivityLabels.js';
+import { withImmutableIds } from '../../services/immutableIds.js';
 import { searchByMeaning, searchByMeaningEnabled, type MeaningArgs } from '../../services/meaningSearch.js';
 import { configuredBackend, MAX_SITES_PER_QUESTION, QUESTION_MAX_CHARS } from '../../services/meaningBackend.js';
 import { MAX_FILTER_TAGS, tagSettings, tagsEnabled } from '../../services/tagList.js';
@@ -338,6 +339,11 @@ const OPAQUE_ID_PARAMS: ReadonlySet<string> = new Set([
  * blocked labels apply, as for the deny list: the caller, plus the owner of a
  * delegated mailbox.
  */
+/** The id forms read_message and get_attachments take (docs/index-change-feed.md, "Immutable message ids"). */
+const MESSAGE_ID_FORMS =
+  'Message ID: the id a search or list returns, or the immutable id an index holds. Either finds the message ' +
+  'in whatever folder it is in now, and read_message reports the immutable id.';
+
 function labelGate(session: UserSession, operation: string, subject: DenySubject = session.userId): LabelGate {
   return new LabelGate({ tenantId: getTenantIdFromSession(session), session, subject, operation, source: 'mcp' });
 }
@@ -1259,7 +1265,7 @@ const tools: ToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        messageId: prop('string', 'Message ID'),
+        messageId: prop('string', MESSAGE_ID_FORMS),
         mailboxId: prop('string', 'Mailbox (default: me)'),
         includeHeaders: prop('boolean', 'When true, add internetMessageHeaders: every { name, value } header Graph returns for the message, in order. Graph has headers only for messages that came in over SMTP, so a draft or a message you sent returns an empty list. Default false.'),
       },
@@ -1270,19 +1276,21 @@ const tools: ToolDef[] = [
       const graph = createGraphClient(token);
       const base = args.mailboxId && args.mailboxId !== 'me' ? `/users/${args.mailboxId}` : '/me';
       const denySubject = await resolveDenySubject(graph, session.userId, args.mailboxId);
+      // Either id form finds the message wherever it is now; the deny list and label gate judge that folder.
+      const mail = withImmutableIds(graph);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const msg: any = await graph.api(`${base}/messages/${args.messageId}`).get();
+      const msg: any = await mail.api(`${base}/messages/${args.messageId}`).get();
       if (msg.parentFolderId) {
         const tenantId = getTenantIdFromSession(session);
         const folderName = await resolveMailFolderName(graph, msg.parentFolderId, base);
         if (folderName && await isPathDenied(tenantId, denySubject, 'mail', folderName)) throw new ToolCallError('Access restricted by deny list');
       }
-      await labelGate(session, 'read_message', denySubject).assertOutlookItem(graph, `${base}/messages/${args.messageId}`);
+      await labelGate(session, 'read_message', denySubject).assertOutlookItem(mail, `${base}/messages/${args.messageId}`);
       // Graph leaves internetMessageHeaders out of a message's default properties, so ask for
       // them on their own, and only once the deny list and label gate have passed.
       if (args.includeHeaders !== true) return msg;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const withHeaders: any = await graph.api(`${base}/messages/${args.messageId}`).select('internetMessageHeaders').get();
+      const withHeaders: any = await mail.api(`${base}/messages/${args.messageId}`).select('internetMessageHeaders').get();
       return { ...msg, internetMessageHeaders: withHeaders.internetMessageHeaders ?? [] };
     },
   },
@@ -1291,7 +1299,7 @@ const tools: ToolDef[] = [
     description: "List attachments on an email, or download a specific attachment's content. A file attachment returns its bytes; an attached email (a forwarded message, contentType message/rfc822) returns its raw MIME, including the headers, body and any nested attachments. With attachmentId, set format to \"text\" for readable text from a Word, PowerPoint, Excel or PDF attachment instead of base64.",
     inputSchema: {
       type: 'object',
-      properties: { messageId: prop('string', 'Message ID'), attachmentId: prop('string', 'Attachment ID to download (omit to list)'), mailboxId: prop('string', 'Mailbox (default: me)'), format: FORMAT_PROP },
+      properties: { messageId: prop('string', MESSAGE_ID_FORMS), attachmentId: prop('string', 'Attachment ID to download (omit to list)'), mailboxId: prop('string', 'Mailbox (default: me)'), format: FORMAT_PROP },
       required: ['messageId'],
     },
     handler: async (args, session) => {
@@ -1301,9 +1309,11 @@ const tools: ToolDef[] = [
       const graph = createGraphClient(token);
       const base = args.mailboxId && args.mailboxId !== 'me' ? `/users/${args.mailboxId}` : '/me';
       const denySubject = await resolveDenySubject(graph, session.userId, args.mailboxId);
+      // Either id form finds the message wherever it is now; the deny list and label gate judge that folder.
+      const mail = withImmutableIds(graph);
       // Check deny list via parent folder of the message
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const msgMeta: any = await graph.api(`${base}/messages/${args.messageId}`).select('parentFolderId').get();
+      const msgMeta: any = await mail.api(`${base}/messages/${args.messageId}`).select('parentFolderId').get();
       if (msgMeta.parentFolderId) {
         const tenantId = getTenantIdFromSession(session);
         const folderName = await resolveMailFolderName(graph, msgMeta.parentFolderId, base);
@@ -1311,14 +1321,14 @@ const tools: ToolDef[] = [
       }
       // Content and the list both need the message's label; the attachment's own label is checked below.
       const gate = labelGate(session, 'get_attachments', denySubject);
-      await gate.assertOutlookItem(graph, `${base}/messages/${args.messageId}`);
+      await gate.assertOutlookItem(mail, `${base}/messages/${args.messageId}`);
       if (args.attachmentId) {
         const attachmentPath = `${base}/messages/${args.messageId}/attachments/${args.attachmentId}`;
-        return readMailAttachment(graph, attachmentPath, (att, bytes) => gate.assertAttachment(attachmentPath, att, bytes), { asText });
+        return readMailAttachment(mail, attachmentPath, (att, bytes) => gate.assertAttachment(attachmentPath, att, bytes), { asText });
       }
-      const result = await graph.api(`${base}/messages/${args.messageId}/attachments`).select('id,name,contentType,size').get();
+      const result = await mail.api(`${base}/messages/${args.messageId}/attachments`).select('id,name,contentType,size').get();
       // An attachment whose own label is blocked or unreadable is dropped from the list.
-      const listed = await gate.filterAttachments(graph, `${base}/messages/${args.messageId}`, result.value ?? []);
+      const listed = await gate.filterAttachments(mail, `${base}/messages/${args.messageId}`, result.value ?? []);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const mapped = listed.map((a: any) => ({ id: a.id, name: a.name, contentType: a.contentType, size: a.size }));
       // List mode is a Graph collection GET like every other list verb: surface
