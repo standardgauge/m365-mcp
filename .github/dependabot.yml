@@ -9,6 +9,10 @@
 # updates are not subject to the cooldown. Actions in .github/workflows/ are
 # pinned to full commit SHAs with a `# vX.Y.Z` comment; Dependabot bumps both.
 #
+# Patch and minor updates merge on their own once every check is green
+# (.github/workflows/dependabot-auto-merge.yml); majors always wait for a
+# person. docs/dependabot.md has the rule.
+#
 # Snyk () is not configured here — it requires SNYK_TOKEN
 # in repo secrets. Add the workflow once that secret is provisioned.
 
@@ -28,6 +32,16 @@ updates:
       - "dependencies"
       - "security"
     groups:
+      # React and its type packages move together: a react bump without the
+      # matching @types/react (or the other way round) fails the admin UI's
+      # type check. Listed first, since a dependency goes to the first group
+      # it matches.
+      react:
+        patterns:
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
       production-deps:
         dependency-type: "production"
         update-types:
@@ -38,6 +52,21 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # Majors of these are migrations, not bumps: TypeScript 5 to 7 and React
+      # 18 to 19 each need code changes and are tracked as their own work.
+      # Dependabot's major PRs for them were closed unmerged every time. Take
+      # them deliberately, as with the Node major below.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "react"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "react-dom"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/react"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/react-dom"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "docker"
     directory: "/"

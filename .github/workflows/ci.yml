@@ -145,6 +145,8 @@ jobs:
   # whose trailer names someone other than the author. Merge commits are checked
   # like any other (`git merge --signoff` signs one), and only a real trailer
   # counts. It refuses a shallow range outright (exit 2), hence the full fetch.
+  # DCO_PR_AUTHOR lets Dependabot's own commits through on the bot's sign-off
+  # (the comment at the top of dco-check.sh has the exact conditions).
   dco:
     name: DCO Sign-off
     runs-on: ubuntu-latest
@@ -162,7 +164,21 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DCO_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: bash scripts/dco-check.sh "$BASE_SHA" "$HEAD_SHA"
+
+  # ── Dependabot merge policy ────────────────────────────────────────────────
+  # dependabot-auto-merge.yml runs from main and only after a change has
+  # landed, so the policy script is tested here, before it does.
+  dependabot-policy:
+    name: Dependabot Merge Policy
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: The policy merges and holds what it should
+        run: bash scripts/test-dependabot-merge-policy.sh
 
   codeql:
     name: CodeQL SAST

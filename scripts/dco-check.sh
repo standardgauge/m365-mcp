@@ -10,7 +10,21 @@
 # The sign-off address must match the commit author: a trailer naming someone
 # else certifies nothing about the person who wrote the commit.
 #
+# One author is let through on a sign-off that does not match it: Dependabot.
+# GitHub writes its commits as `dependabot[bot]
+# <49699333+dependabot[bot]@users.noreply.github.com>` and signs them off as
+# `dependabot[bot] <support@github.com>`, so the address check refuses every
+# one of them, and no amount of rebasing changes it. A version bump written by
+# the bot carries no contributor's lines to certify. The exemption is narrow:
+# it applies only when DCO_PR_AUTHOR is `dependabot[bot]` (CI sets it from the
+# login that opened the pull request, which a contributor cannot choose), only
+# to commits with Dependabot's author address, GitHub's committer address and
+# the support@github.com sign-off. A pull request from anyone else that sets its
+# author to Dependabot's address is checked like any other commit, and a commit
+# a person pushes on top of a Dependabot branch still needs its own sign-off.
+#
 # Usage: scripts/dco-check.sh <base> [head]   (head defaults to HEAD)
+#        DCO_PR_AUTHOR=<login> scripts/dco-check.sh ...  (CI, see above)
 # Exit 0 clean, 1 when a commit is unsigned or its sign-off does not match the
 # author, 2 when the range cannot be walked in full: a ref that does not
 # resolve, no merge-base between the two, or a shallow clone whose cut falls
@@ -23,6 +37,11 @@ set -euo pipefail
 
 BASE="${1:?usage: dco-check.sh <base> [head]}"
 HEAD_REF="${2:-HEAD}"
+PR_AUTHOR="${DCO_PR_AUTHOR:-}"
+BOT_LOGIN='dependabot[bot]'
+BOT_AUTHOR='49699333+dependabot[bot]@users.noreply.github.com'
+BOT_COMMITTER='noreply@github.com'
+BOT_SIGNOFF='support@github.com'
 
 # Resolve the range before walking it. A loop fed by process substitution never
 # sees rev-list's exit status, so an unresolvable ref (an unfetched origin/main,
@@ -83,6 +102,12 @@ while read -r sha; do
   if [ -z "${signoffs}" ]; then
     echo "${sha:0:12} ${subject}: no Signed-off-by trailer" >&2
     fail=1
+    continue
+  fi
+
+  if [ "${PR_AUTHOR}" = "${BOT_LOGIN}" ] && [ "${author}" = "${BOT_AUTHOR}" ] \
+     && [ "$(git show -s --format='%ce' "${sha}" | tr '[:upper:]' '[:lower:]')" = "${BOT_COMMITTER}" ] \
+     && grep -qxF "${BOT_SIGNOFF}" <<< "${signoffs}"; then
     continue
   fi
 

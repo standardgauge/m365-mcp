@@ -89,6 +89,9 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   identity that the answering app never carries, and the checks that hold it
 - [Supply chain](supply-chain.md) — the SBOM and signed provenance on each
   release, the provenance on each deployed image, and how to verify both
+- [Dependabot](dependabot.md) — which dependency updates merge on their own
+  (patch and minor, every check green, never a major), what that rests on, the
+  merge token it needs, and the DCO exemption for Dependabot's own commits
 - [Installer release gates](installer-release-gates.md) — the three checks the
   public install routes pass on every pull request, against the source and the
   built image, and how to run them against a deployment
