@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import FolderBrowser from './components/FolderBrowser';
 import MailFolderBrowser from './components/MailFolderBrowser';
 import DenyListManager from './components/DenyListManager';

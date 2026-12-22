@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import CollapsibleSection from './CollapsibleSection';
 
 // Mirrors services/indexConsole/consoleService.ts. The console shows nothing

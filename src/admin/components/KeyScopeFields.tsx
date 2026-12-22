@@ -1,4 +1,3 @@
-import React from 'react';
 
 // A Map, not an object: service names arrive from the API, and a name like
 // "constructor" must not resolve through the prototype chain.

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 
 const ALL_SERVICES: { key: string; label: string; description: string; implemented: boolean }[] = [
   { key: 'mail', label: 'Mail', description: 'Read and manage mailbox folders', implemented: true },

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 // Mirrors SettingsIntegrity in src/services/settingsIntegrity.ts.
 interface MissingSetting {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import DenyListManager from './DenyListManager';
 import CollapsibleSection from './CollapsibleSection';
 import FolderBrowser from './FolderBrowser';
