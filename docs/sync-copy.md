@@ -13,7 +13,9 @@ routes, same tools, same template output.
 
 Its one piece of work so far is the [index sync loop](index-sync.md), off
 unless `MCP_INDEX_SYNC_LOOP_ENABLED=true`, which fills an outside index from
-opted-in mail through index grants. Nothing yet runs the site entry points.
+opted-in mail through index grants and, with `MCP_SITE_INDEX_ENABLED` on as
+well, from chosen sites through the site entry points, inside a sync cycle
+([a chosen site's work](index-sync.md#a-chosen-sites-work)).
 This page covers the mode, the deployment and the checks. What the sync copy
 reads is on two other pages: people's mail through [index
 grants](index-grants.md), and shared sites an administrator picks, through
