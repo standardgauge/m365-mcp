@@ -591,7 +591,10 @@ C7.
   may run code there.
 
 The result stays changes needed first. C3 to C12 are built under their own
-tickets.
+tickets, except one part of C7: the sync copy checks the stop record before
+every mailbox read, but a site's reads don't check its holds, so a clear
+covering a site doesn't stop them while it waits for the index (tracked
+separately). A stop still ends them, since it removes the site's chosen row.
 
 ## Threat model
 
