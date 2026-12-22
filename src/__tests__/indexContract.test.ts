@@ -280,9 +280,11 @@ async function makeSide(fixture: Fixture): Promise<McpSide> {
         .map((a) => ({
           partition: a.partition,
           items: a.items,
+          claim: async () => a.state === 'waiting',
           settle: async (outcome: AskSettlement) => {
             a.state = outcome.state;
           },
+          release: async () => undefined,
         })),
     liveGrant: async (partition) => {
       const g = tenant.grants.get(grantKey(partition));

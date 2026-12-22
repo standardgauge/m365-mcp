@@ -387,7 +387,11 @@ none for the whole partition.
 At the start of each step, before it asks what is due, the loop sends up to
 20 waiting asks, only while `MCP_INDEX_CHANGES_ENABLED` and
 `MCP_INDEX_GRANTS_ENABLED` are on in the sync copy. Off, it reads no asks and
-sends none, and it looks at the settings again before each ask. One for a partition without a live grant here is settled
+sends none, and it looks at the settings again before each ask. Each ask is
+claimed before it is sent, so of all the workers and replicas that read it one
+sends it and only that one settles it; a claim left by a worker that died goes
+stale after five minutes and the ask is taken over
+([one sender per ask](index-changes.md#check)). One for a partition without a live grant here is settled
 `skipped` and nothing is sent. Taken, it is `marked`; refused for good,
 `dropped`; refused as try again or unanswered, it stays and goes again, the
 same request, at the start of the next step. The table is read every step

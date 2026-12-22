@@ -20,6 +20,11 @@
  *    otherwise they answer an error and the request stays waiting and held;
  *  - check keeps asks the sync copy sends as check_now, and alerts when they
  *    aren't sent;
+ *  - one sender per ask: sync workers and replicas that read the same
+ *    waiting ask send it once, only the sender holding the claim settles it,
+ *    and a claim left by a sender that died is taken over;
+ *  - a check whose asks were only partly kept answers not_queued_yet, never
+ *    queued or sent, until a retry keeps the rest;
  *  - unusual volume alerts, once, and a concurrent burst over the threshold
  *    is counted in full and alerts once;
  *  - a request that proves no credential is refused without an audit row,
@@ -61,7 +66,7 @@ import { NONCE_KEEP_MS, resetNoncesForTests, signRequest, sweepNonces } from '..
 import { issueSystem, resetSystemsForTests, revokeSystem, type SystemCredential } from '../services/indexChanges/systems.js';
 import { CAP_ALERT_MARKER, REBUILD_SPACING_MS, resetRebuildCapForTests } from '../services/indexChanges/rebuildCap.js';
 import { changeIdFor, resetChangesForTests, VOLUME_ALERT_MARKER } from '../services/indexChanges/changes.js';
-import { alertStaleAsks, planCheckAsks, resetCheckAsksForTests, STALE_ASK_MARKER, STALE_ASK_MS, waitingCheckAsks } from '../services/indexChanges/checkAsks.js';
+import { alertStaleAsks, ASK_CLAIM_MS, planCheckAsks, resetCheckAsksForTests, STALE_ASK_MARKER, STALE_ASK_MS, waitingCheckAsks } from '../services/indexChanges/checkAsks.js';
 import { setKeySetFetchForTests } from '../services/indexChanges/entraToken.js';
 import { sendCheckAsks, tableCheckAskQueue } from '../services/indexSync/checkNow.js';
 import { productionDeps } from '../services/indexSync/loop.js';
@@ -1396,6 +1401,159 @@ describe('check', () => {
     expect(await alertStaleAsks(TENANT, Date.now() + STALE_ASK_MS + 1000)).toBe(1);
     expect(await alertStaleAsks(TENANT, Date.now() + STALE_ASK_MS + 2000)).toBe(0);
     expect(errorsLogged(errors, STALE_ASK_MARKER)).toBe(1);
+  });
+});
+
+// ── Check asks: one sender each, and the whole set ──
+
+describe('check asks across sync workers', () => {
+  /** A writer whose check_now answers are given out in turn, recording each call. */
+  function answeringWriter(answers: Array<() => Promise<Record<string, unknown>>>): { writer: WriterClient; calls: Array<Record<string, unknown>> } {
+    const calls: Array<Record<string, unknown>> = [];
+    const writer = new WriterClient(async (_call, body) => {
+      calls.push(body);
+      const next = answers.shift();
+      if (!next) throw new Error('more check_now calls than expected');
+      return { contract: INDEX_PROTOCOL_VERSION, ...(await next()) };
+    });
+    return { writer, calls };
+  }
+
+  /** Hold every read of the waiting asks until `n` senders hold one, then let them all go: each reads the row before any claims it. */
+  function lockstepReads(n: number): () => number {
+    let waiting: Array<() => void> = [];
+    let rounds = 0;
+    memoryTables.beforeList = async (t, filter) => {
+      if (t !== 'IndexCheckAsks' || !filter?.includes("state eq 'waiting'")) return;
+      await new Promise<void>((resolve) => {
+        waiting.push(resolve);
+        if (waiting.length < n) return;
+        const go = waiting;
+        waiting = [];
+        rounds++;
+        for (const g of go) g();
+      });
+    };
+    return () => rounds;
+  }
+
+  afterEach(() => {
+    memoryTables.beforeList = null;
+  });
+
+  it('two workers of one replica and a second replica, reading the same waiting ask, send it once and settle it once', async () => {
+    const s = await issue(ALL);
+    const res = await post(s, { requestId: 'relabel-0070', action: 'check', targets: [MAILBOX] });
+    expect(res.body.state).toBe('queued');
+    // A duplicate would answer differently: the first caller marks 7, a second would see 0 or try again.
+    const { writer, calls } = answeringWriter([async () => ({ ok: true, marked: 7 }), async () => ({ ok: true, marked: 0 }), async () => ({ ok: false, refusal: { code: 'unavailable', kind: 'try_again' } })]);
+    const rounds = lockstepReads(3);
+    const replicaA = tableCheckAskQueue();
+    const replicaB = tableCheckAskQueue();
+    const live = async () => true;
+    const taken = await Promise.all([
+      sendCheckAsks({ ...replicaA, liveGrant: live }, writer, () => false),
+      sendCheckAsks({ ...replicaA, liveGrant: live }, writer, () => false),
+      sendCheckAsks({ ...replicaB, liveGrant: live }, writer, () => false),
+    ]);
+    expect(rounds()).toBe(1);
+    expect(taken.sort()).toEqual([0, 0, 1]);
+    expect(calls).toHaveLength(1);
+    const [row] = memoryTables.rows('IndexCheckAsks');
+    expect(row).toEqual(expect.objectContaining({ state: 'marked', marked: '7', tries: '1', claimToken: '' }));
+    const seen = await look(s, res.body.changeId as string);
+    expect(seen.body).toEqual(expect.objectContaining({ state: 'sent', checks: [expect.objectContaining({ state: 'marked', marked: 7 })] }));
+  });
+
+  it('a sender whose claim was taken over settles nothing, so the outcome of the sender that holds it stands', async () => {
+    const s = await issue(ALL);
+    const res = await post(s, { requestId: 'relabel-0071', action: 'check', targets: [MAILBOX] });
+    const t0 = Date.now();
+    let answerSlow!: () => void;
+    const slow = new Promise<void>((resolve) => (answerSlow = resolve));
+    // The first sender's call hangs past its claim, then answers try again.
+    const first = answeringWriter([
+      async () => {
+        await slow;
+        return { ok: false, refusal: { code: 'unavailable', kind: 'try_again' } };
+      },
+    ]);
+    const sending = sendCheckAsks({ ...tableCheckAskQueue(() => t0), liveGrant: async () => true }, first.writer, () => false);
+    while (first.calls.length === 0) await new Promise((r) => setImmediate(r));
+
+    // While the claim is live, another sender sends nothing.
+    const idle = answeringWriter([]);
+    expect(await sendCheckAsks({ ...tableCheckAskQueue(() => t0 + ASK_CLAIM_MS - 1), liveGrant: async () => true }, idle.writer, () => false)).toBe(0);
+    expect(idle.calls).toHaveLength(0);
+
+    // Once it is stale, the next sender takes it over, and the index takes it.
+    const second = answeringWriter([async () => ({ ok: true, marked: 4 })]);
+    expect(await sendCheckAsks({ ...tableCheckAskQueue(() => t0 + ASK_CLAIM_MS + 1), liveGrant: async () => true }, second.writer, () => false)).toBe(1);
+    expect(second.calls).toHaveLength(1);
+
+    // The first sender's late try again writes nothing over it.
+    answerSlow();
+    expect(await sending).toBe(1);
+    const [row] = memoryTables.rows('IndexCheckAsks');
+    expect(row).toEqual(expect.objectContaining({ state: 'marked', marked: '4', tries: '1' }));
+    expect((await look(s, res.body.changeId as string)).body).toEqual(expect.objectContaining({ state: 'sent' }));
+  });
+
+  it('a sender that can\'t read the grant lets the ask go, uncounted, for the next step', async () => {
+    const s = await issue(ALL);
+    await post(s, { requestId: 'relabel-0072', action: 'check', targets: [MAILBOX] });
+    const queue = tableCheckAskQueue();
+    const none = answeringWriter([]);
+    await sendCheckAsks({ ...queue, liveGrant: async () => Promise.reject(new Error('grant store down')) }, none.writer, () => false);
+    expect(memoryTables.rows('IndexCheckAsks')).toEqual([expect.objectContaining({ state: 'waiting', tries: '0', claimToken: '' })]);
+    const ok = answeringWriter([async () => ({ ok: true, marked: 1 })]);
+    expect(await sendCheckAsks({ ...queue, liveGrant: async () => true }, ok.writer, () => false)).toBe(1);
+    expect(ok.calls).toHaveLength(1);
+  });
+
+  it('a check kept only in part answers not_queued_yet, even once the part kept is sent, until a retry keeps the rest', async () => {
+    const s = await issue(ALL);
+    const targets = [MAILBOX, { kind: 'site', site: SITE }];
+    // The second ask's write fails once, after the first is kept.
+    let failed = false;
+    memoryTables.beforeCreate = (t, e) => {
+      if (t === 'IndexCheckAsks' && e.rowKey.endsWith('_001') && !failed) {
+        failed = true;
+        throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
+      }
+    };
+    const res = await post(s, { requestId: 'relabel-0073', action: 'check', targets });
+    expect([res.status, res.body.error]).toEqual([503, 'unavailable']);
+    const changeId = changeIdFor(s.id, 'relabel-0073');
+    expect(memoryTables.rows('IndexCheckAsks')).toHaveLength(1);
+    expect(memoryTables.rows('IndexChangeRequests').find((r) => r.rowKey === changeId)).toEqual(expect.objectContaining({ asksPlanned: '2', state: 'retry' }));
+
+    // The part kept is sent, and the lookup still won't call it sent.
+    const one = answeringWriter([async () => ({ ok: true, marked: 3 })]);
+    await sendCheckAsks({ ...tableCheckAskQueue(), liveGrant: async () => true }, one.writer, () => false);
+    const partial = await look(s, changeId);
+    expect([partial.status, partial.body.state]).toEqual([200, 'not_queued_yet']);
+    expect(partial.body.checks).toEqual([expect.objectContaining({ state: 'marked', marked: 3 })]);
+
+    // A retry with the same request id keeps the rest; the first ask is not kept twice.
+    const retried = await post(s, { requestId: 'relabel-0073', action: 'check', targets });
+    expect([retried.status, retried.body.state]).toEqual([202, 'queued']);
+    expect(retried.body.checks).toEqual([expect.objectContaining({ state: 'marked' }), expect.objectContaining({ state: 'waiting' })]);
+    expect(memoryTables.rows('IndexCheckAsks')).toHaveLength(2);
+  });
+
+  it('a check whose asks are all there but whose call was never recorded kept is not reported queued', async () => {
+    const s = await issue(ALL);
+    // Every ask is kept, then the write marking the call kept fails.
+    memoryTables.beforeWrite = (t, op, e) => {
+      if (t === 'IndexChangeRequests' && op === 'update' && (e as Record<string, unknown>).state === 'kept') throw Object.assign(new Error('ServerBusy'), { statusCode: 503 });
+    };
+    const res = await post(s, { requestId: 'relabel-0074', action: 'check', targets: [MAILBOX] });
+    expect(res.status).toBe(503);
+    memoryTables.beforeWrite = null;
+    expect(memoryTables.rows('IndexCheckAsks')).toHaveLength(1);
+    expect((await look(s, changeIdFor(s.id, 'relabel-0074'))).body.state).toBe('not_queued_yet');
+    expect((await post(s, { requestId: 'relabel-0074', action: 'check', targets: [MAILBOX] })).body.state).toBe('queued');
   });
 });
 

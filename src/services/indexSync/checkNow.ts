@@ -14,6 +14,12 @@
  *  - refused as try again, or no usable answer: it stays waiting and is sent
  *    again, the same request, at the start of the next step.
  *
+ * Every worker of every replica reads the same table, so each ask is claimed
+ * before anything is done with it, and only the sender holding the claim
+ * sends and settles it (checkAsks.ts, claimCheckAsk). A worker that loses
+ * the claim leaves the ask alone. A claim left by a sender that died goes
+ * stale and the ask is taken over.
+ *
  * Only while the webhook is on in the sync copy too: its own
  * MCP_INDEX_CHANGES_ENABLED, with index grants, read before the table and
  * again before each ask. Off, the table isn't read, no ask is settled and
@@ -28,7 +34,7 @@ import { grantTenant } from '../indexGrants/config.js';
 import { describeGrant, grantExpiresAtMs } from '../indexGrants/grantStore.js';
 import { coveringStop, readStops } from '../indexGrants/stopRecord.js';
 import { listChosenSites, siteExpired } from '../indexConsole/chosenSites.js';
-import { settleCheckAsk, waitingCheckAsks, type AskSettlement } from '../indexChanges/checkAsks.js';
+import { claimCheckAsk, newAskClaimToken, releaseCheckAsk, settleCheckAsk, waitingCheckAsks, type AskSettlement } from '../indexChanges/checkAsks.js';
 import { indexChangesEnabled } from '../indexChanges/config.js';
 import type { ItemRef, PartitionRef, WriterClient } from './writer.js';
 
@@ -40,8 +46,16 @@ export const ASK_POLL_MS = 30_000;
 export interface PendingAsk {
   partition: PartitionRef;
   items: ItemRef[] | null;
-  /** Record what happened. Never throws to the caller. */
+  /**
+   * Take the ask for this sender. True when it alone may now send and settle
+   * it; false when another sender has it or it was settled since it was read,
+   * and nothing is to be done with it. Never throws: unknown is false.
+   */
+  claim(): Promise<boolean>;
+  /** Record what happened, only while this sender holds the claim, and let it go. Never throws to the caller. */
   settle(outcome: AskSettlement): Promise<void>;
+  /** Let the claim go without sending or counting a try. Never throws to the caller. */
+  release(): Promise<void>;
 }
 
 export interface CheckAskQueue {
@@ -55,6 +69,7 @@ export interface CheckAskQueue {
 
 /**
  * Send what is waiting, once each, and answer how many asks were taken up.
+ * An ask another sender claimed first is not sent here and not counted.
  * Never throws: an ask that can't be sent or settled waits for the next step.
  */
 export async function sendCheckAsks(queue: CheckAskQueue, writer: WriterClient, stopped: () => boolean): Promise<number> {
@@ -70,12 +85,15 @@ export async function sendCheckAsks(queue: CheckAskQueue, writer: WriterClient, 
   for (const ask of asks.slice(0, ASKS_PER_STEP)) {
     // Switched off part way through: what is left stays waiting, unread by the index.
     if (stopped() || !queue.enabled()) return taken;
+    // Claimed before the grant is read, so a skip is settled by its one sender too.
+    if (!(await ask.claim())) continue;
     taken++;
     let live: boolean;
     try {
       live = await queue.liveGrant(ask.partition);
     } catch {
       // Unknown: send nothing, and look again next step.
+      await ask.release();
       continue;
     }
     if (!live) {
@@ -118,24 +136,43 @@ export function tableCheckAskQueue(now: () => number = Date.now, enabled: () => 
       const tenantId = grantTenant();
       let rows: Awaited<ReturnType<typeof waitingCheckAsks>>;
       try {
-        rows = await waitingCheckAsks(tenantId, ASKS_PER_STEP);
+        rows = await waitingCheckAsks(tenantId, ASKS_PER_STEP, now());
       } catch (err) {
         // No table yet: an install whose template predates the webhook, which can't have asks.
         if ((err as { statusCode?: number } | null)?.statusCode !== 404) throw err;
         rows = [];
       }
       nextLook = rows.length === 0 ? now() + ASK_POLL_MS : 0;
-      return rows.map((row) => ({
-        partition: row.partition,
-        items: row.items,
-        settle: async (outcome: AskSettlement) => {
-          try {
-            await settleCheckAsk(tenantId, row, outcome);
-          } catch (err) {
-            console.warn('[indexSync] an ask to check now could not be settled:', err instanceof Error ? err.name : 'error');
-          }
-        },
-      }));
+      return rows.map((row) => {
+        const token = newAskClaimToken();
+        return {
+          partition: row.partition,
+          items: row.items,
+          claim: async () => {
+            try {
+              return await claimCheckAsk(tenantId, row, token, now());
+            } catch (err) {
+              console.warn('[indexSync] an ask to check now could not be claimed:', err instanceof Error ? err.name : 'error');
+              return false;
+            }
+          },
+          settle: async (outcome: AskSettlement) => {
+            try {
+              // False when the claim was taken over: the sender that holds it now settles it.
+              await settleCheckAsk(tenantId, row.askId, token, outcome);
+            } catch (err) {
+              console.warn('[indexSync] an ask to check now could not be settled:', err instanceof Error ? err.name : 'error');
+            }
+          },
+          release: async () => {
+            try {
+              await releaseCheckAsk(tenantId, row.askId, token);
+            } catch {
+              // Left claimed: it goes stale and is taken up then.
+            }
+          },
+        };
+      });
     },
     liveGrant: (partition) => hasLiveGrant(partition),
   };

@@ -4,7 +4,7 @@ import { logAccess } from '../auditLog.js';
 import { GrantRefused, grantTenant } from '../indexGrants/config.js';
 import type { OptInTarget } from '../indexConsole/indexCalls.js';
 import { clearView, getRequest, newClearRequestId, requestClear, toView, type ClearView } from '../indexConsole/requests.js';
-import { checkAsksFor, keepCheckAsks, planCheckAsks, type CheckAsk, type CheckTarget, type PartitionRef, type SourceRef } from './checkAsks.js';
+import { askIdFor, checkAsksFor, keepCheckAsks, planCheckAsks, type CheckAsk, type CheckTarget, type PartitionRef, type SourceRef } from './checkAsks.js';
 import { ChangeRefused, isChangeAction, MAX_CLEAR_TARGETS, MAX_TARGETS, volumeAlertPerHour, type ChangeAction } from './config.js';
 import { abandonSlot, claimRebuild } from './rebuildCap.js';
 import type { SystemCredential } from './systems.js';
@@ -32,7 +32,10 @@ import type { SystemCredential } from './systems.js';
  *   a slot under the rebuild cap (rebuildCap.ts) and may join a later one.
  * - `check` keeps asks for the sync copy to send as check_now
  *   (checkAsks.ts, indexSync/checkNow.ts). It hides nothing; the live read
- *   already refuses anything newly blocked.
+ *   already refuses anything newly blocked. The call's row notes how many
+ *   asks it planned before any is kept, and is `kept` only once every one
+ *   is; until both hold it answers `not_queued_yet`, never `queued` or
+ *   `sent` for the part that happened to be kept.
  *
  * The same request id from the same system is the same request: it does the
  * work once and answers what that work's state is now. A different body
@@ -85,10 +88,11 @@ export interface ChangeView {
    * The call as a whole. For `rebuild` and `stop`: `rebuild_cap` when any
    * target is capped, `not_cleared_yet` when any is still waiting for the
    * index, `joined` when any waits for a later slot, otherwise `under_way`
-   * until every count is zero and then `done`. For `check`: `queued` while
+   * until every count is zero and then `done`. For `check`:
+   * `not_queued_yet` until every ask it planned is kept, then `queued` while
    * any ask waits for the sync copy, then `sent`.
    */
-  state: 'rebuild_cap' | 'not_cleared_yet' | 'joined' | 'under_way' | 'done' | 'queued' | 'sent';
+  state: 'rebuild_cap' | 'not_cleared_yet' | 'joined' | 'under_way' | 'done' | 'not_queued_yet' | 'queued' | 'sent';
   clears?: ClearTargetView[];
   checks?: CheckAskView[];
 }
@@ -492,6 +496,8 @@ async function doChange(
 
   if (call.action === 'check') {
     const asks = planCheckAsks(call.targets.map((t): CheckTarget => (t.kind === 'item' ? t : { kind: 'partition', partition: t })));
+    // The whole planned set, noted before any ask is kept, so a status read can tell part from all.
+    await owner.write({ asksPlanned: String(asks.length) });
     try {
       await keepCheckAsks(tenantId, changeId, asks, now);
     } catch {
@@ -589,6 +595,11 @@ export async function viewChange(system: SystemCredential, changeId: string, now
   if (action === 'check') {
     const asks = await checkAsksFor(tenantId, changeId);
     const checks = asks.map((a) => ({ partition: a.partition, items: a.items === null ? null : a.items.length, state: a.state, marked: a.marked }));
+    // Queued or sent only for the whole set: the call kept, and every ask it planned there and readable.
+    const planned = Number(row.asksPlanned);
+    const complete =
+      row.state === 'kept' && Number.isSafeInteger(planned) && planned >= 1 && asks.length === planned && asks.every((a, i) => a.askId === askIdFor(changeId, i));
+    if (!complete) return { ...base, state: 'not_queued_yet', checks };
     return { ...base, state: asks.some((a) => a.state === 'waiting') ? 'queued' : 'sent', checks };
   }
 
