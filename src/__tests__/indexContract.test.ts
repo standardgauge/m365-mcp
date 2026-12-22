@@ -33,8 +33,8 @@ import type { ChangePage, FeedChange } from '../services/changeFeed/changeFeed.j
 import { ChangeFeedRefused } from '../services/changeFeed/config.js';
 import { GrantRefused } from '../services/indexGrants/config.js';
 import type { CheckOutcome, ReadOutcome } from '../services/indexBatch.js';
-import { SyncLoop, type LoopHooks } from '../services/indexSync/loop.js';
-import { describeRead, newTagState, type TagState } from '../services/indexSync/tags.js';
+import { newLoopState, SyncLoop, type LoopHooks, type LoopState } from '../services/indexSync/loop.js';
+import { describeRead } from '../services/indexSync/tags.js';
 import type { MailboxSession, SyncDeps } from '../services/indexSync/work.js';
 import { WRITER_LIMITS, WriterClient, type SyncCall } from '../services/indexSync/writer.js';
 import { INDEX_PROTOCOL_VERSION } from '../services/meaningBackend.js';
@@ -265,7 +265,7 @@ const CALLS: ReadonlySet<string> = new Set<SyncCall>(['due', 'sources', 'write',
 
 async function makeSide(fixture: Fixture): Promise<McpSide> {
   const tenant = new Tenant(fixture);
-  let tagState: TagState = newTagState();
+  let loopState: LoopState = newLoopState();
   let loopNow = HELD_UNTIL - LIMITS.holdSeconds * 1000;
 
   const deps = (index: Caller<IndexOp>): SyncDeps => ({
@@ -364,7 +364,7 @@ async function makeSide(fixture: Fixture): Promise<McpSide> {
       if (ref.kind === 'mailbox') tenant.addFolders(ref.owner, count);
     },
     restart: async () => {
-      tagState = newTagState();
+      loopState = newLoopState();
     },
     advanceClock: async (seconds) => {
       tenant.now += seconds * 1000;
@@ -375,7 +375,7 @@ async function makeSide(fixture: Fixture): Promise<McpSide> {
     syncStep: async (index) => {
       // Every step is a new hold: the scripted index hands each work out until HELD_UNTIL.
       loopNow = HELD_UNTIL - LIMITS.holdSeconds * 1000;
-      await new SyncLoop(deps(index), 1, hooks, tagState).once();
+      await new SyncLoop(deps(index), 1, hooks, loopState).once();
     },
     showOptIn: () => Promise.reject(new Error('the opt-in screen is the answering copy\'s console, not the sync loop')),
     harness,
@@ -389,7 +389,6 @@ async function makeSide(fixture: Fixture): Promise<McpSide> {
 const SITES = 'this build reads no site: a site\'s work is dropped (docs/index-sync.md, "Not built")';
 const NO_ENTRIES = 'a mailbox write carries no tag entries until it is decided how to learn which entries a person can open';
 const NOT_YET: ReadonlyMap<string, string> = new Map<string, string>([
-  ['sends its policy revision, asks what is due, and sends nothing more when nothing is', 'the loop makes no policy_revision call: the revision travels on due and every call after it'],
   ['sends a raised revision first and on everything after, walks past what the rule blocks, and checks it as removed', SITES],
   // The mailbox half passes; the case goes on to a site.
   ['answers one result per item it was handed, in order, and never confirms an id under a folder or drive it is not in', SITES],

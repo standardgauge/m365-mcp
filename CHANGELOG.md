@@ -90,6 +90,13 @@ forward on its image alone.
   and that have text, as `presence` under the work's lease. The listing never
   reads ids or times of mail received before the grant's window. A pick it couldn't make whole isn't sent, so the check stays
   due ([docs/index-sync.md](docs/index-sync.md#the-weekly-presence-check)).
+- The index sync loop sends the policy revision as a `policy_revision` call
+  before it asks what is due, whenever the revision has risen past the last
+  one the index acknowledged from this process. A refused or unanswered call,
+  or one answered with a lower revision, doesn't hold up the ask, since `due` carries the revision too, and is sent
+  again before the next one. A stop or the switch turning off while that call
+  is out means `due` isn't asked, and workers asking together send it once
+  between them ([docs/index-sync.md](docs/index-sync.md#before-each-ask)).
 - Tags for `search_by_meaning` ([docs/search-by-meaning-tags.md](docs/search-by-meaning-tags.md)),
   off unless `SEARCH_BY_MEANING_TAGS_ENABLED=true`. A firm keeps a SharePoint
   list of deal, client and subject names, each with a number
