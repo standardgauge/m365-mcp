@@ -85,6 +85,7 @@ const OWN_LABEL = 'fa781fdf-68c8-43ec-ae08-c4813deb2144';
 const SITE_A = 'fabrikam.sharepoint.com,aaaa,1111';
 const SITE_B = 'fabrikam.sharepoint.com,bbbb,2222';
 const SITE_C = 'fabrikam.sharepoint.com,cccc,3333';
+const SITE_D = 'fabrikam.sharepoint.com,dddd,4444';
 
 // ── Scripted Graph ──
 
@@ -914,7 +915,10 @@ describe('blending and reading', () => {
       partitionsNotSearched: 0,
       oldestSync: '2026-12-17T11:00:00Z',
       mailbox: { searched: true, lastSuccess: '2026-12-17T11:30:00Z', stale: false, coverage: 87, firstPass: 'finished' },
-      staleSites: [],
+      sites: [
+        { site: SITE_A, searched: true, lastSuccess: '2026-12-17T11:00:00Z', stale: false },
+        { site: SITE_B, searched: true, lastSuccess: '2026-12-17T11:00:00Z', stale: false },
+      ],
     });
     expect(answer.notes).toEqual([]);
   });
@@ -958,7 +962,10 @@ describe('blending and reading', () => {
     const answer = await ask();
     expect(ids(answer)).toEqual(['m1']);
     expect(answer.index?.mailbox?.stale).toBe(true);
-    expect(answer.index?.staleSites).toEqual([SITE_A]);
+    expect(answer.index?.sites).toEqual([
+      { site: SITE_A, searched: true, lastSuccess: '2026-12-17T08:00:00Z', stale: true },
+      { site: SITE_B, searched: true, lastSuccess: '2026-12-17T09:00:00Z', stale: false },
+    ]);
     expect(answer.notes).toEqual(['Some of what was searched last synced more than three hours ago, so recent changes there may be missing.']);
   });
 
@@ -972,8 +979,36 @@ describe('blending and reading', () => {
     });
     const answer = await ask();
     expect(answer.index?.mailbox?.stale).toBe(false);
-    expect(answer.index?.staleSites).toEqual([]);
+    expect(answer.index?.sites.map((x) => x.stale)).toEqual([false, false]);
     expect(answer.notes).not.toContain('Some of what was searched last synced more than three hours ago, so recent changes there may be missing.');
+  });
+
+  it('gives each site asked about its own age: fresh, stale, not searched and never synced, and no coverage', async () => {
+    enrolledSites = [SITE_A, SITE_B, SITE_C, SITE_D];
+    const allowed = [SITE_A, SITE_B, SITE_C, SITE_D].map((id, i) => ({ id, name: String(i) }));
+    const reported = new Map<string, { searched: boolean; lastSuccess: string | null }>([
+      [SITE_A, { searched: true, lastSuccess: '2026-12-17T11:00:00Z' }],
+      [SITE_B, { searched: true, lastSuccess: '2026-12-17T06:00:00Z' }],
+      [SITE_C, { searched: false, lastSuccess: '2026-12-01T00:00:00Z' }],
+      [SITE_D, { searched: true, lastSuccess: null }],
+    ]);
+    backend.outcome = (input) => ({
+      ok: true,
+      candidates: [],
+      partitions: input.partitions.map((p) => (p.kind === 'mailbox'
+        ? { partition: p, searched: true, lastSuccess: '2026-12-17T11:30:00Z', coverage: 87, firstPass: 'finished' as const }
+        : { partition: p, ...reported.get(p.site)! })),
+    });
+    const answer = await ask({}, { tenantAllowedSites: allowed });
+    expect(backend.finds[0].partitions).toEqual([MAILBOX, siteP(SITE_A), siteP(SITE_B), siteP(SITE_C), siteP(SITE_D)]);
+    expect(answer.index?.sites).toEqual([
+      { site: SITE_A, searched: true, lastSuccess: '2026-12-17T11:00:00Z', stale: false },
+      { site: SITE_B, searched: true, lastSuccess: '2026-12-17T06:00:00Z', stale: true },
+      { site: SITE_C, searched: false, lastSuccess: '2026-12-01T00:00:00Z', stale: false },
+      { site: SITE_D, searched: true, lastSuccess: null, stale: false },
+    ]);
+    for (const site of answer.index?.sites ?? []) expect(Object.keys(site).sort()).toEqual(['lastSuccess', 'searched', 'site', 'stale']);
+    expect(answer.notes).toEqual(['Some of what was searched last synced more than three hours ago, so recent changes there may be missing.']);
   });
 
   it('asks the index for nothing but find to fill the answer: never a site\'s coverage', async () => {

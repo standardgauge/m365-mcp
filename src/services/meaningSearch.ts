@@ -245,6 +245,15 @@ export interface MailboxReport {
   firstPass: FirstPass;
 }
 
+/** A site as find reported it: whether it was searched and its last success, to the hour. Never its coverage. */
+export interface SiteReport {
+  site: string;
+  searched: boolean;
+  lastSuccess: string | null;
+  /** Searched, and its last success more than STALE_AFTER_MS before the question. */
+  stale: boolean;
+}
+
 export interface MeaningIndexReport {
   partitionsSearched: number;
   partitionsNotSearched: number;
@@ -252,11 +261,11 @@ export interface MeaningIndexReport {
   /** Only when the caller's mailbox was in the question. */
   mailbox?: MailboxReport;
   /**
-   * Sites searched whose last success, as find gave it to the hour, is more
-   * than STALE_AFTER_MS old. Their age and nothing else: a site's coverage
-   * goes only to an administrator, through the console.
+   * Each site asked about, in the order asked, as find reported it. Its age
+   * and nothing else: a site's coverage goes only to an administrator,
+   * through the console.
    */
-  staleSites: string[];
+  sites: SiteReport[];
 }
 
 export interface MeaningAnswer {
@@ -298,13 +307,14 @@ const INCOMPLETE_NOTE = 'Some items could not be checked just now, so this answe
 
 /**
  * What the answer says about the partitions find searched, from find's own
- * report and nothing fetched for it. Staleness is worked out from the last
+ * report and nothing fetched for it. Each site asked about gets its own age;
+ * one find didn't report on has no age to give and is left out. Staleness is worked out from the last
  * success as given: a site's is rounded down to the hour, so a site can be
  * named stale up to an hour early, never late. A partition that has never
  * synced has no age to judge and isn't named stale; its null last success
  * says so.
  */
-function indexReport(reports: readonly PartitionReport[], now: number): MeaningIndexReport {
+function indexReport(reports: readonly PartitionReport[], asked: readonly Partition[], now: number): MeaningIndexReport {
   const searched = reports.filter((r) => r.searched);
   const times = searched.map((r) => r.lastSuccess).filter((t): t is string => t !== null).sort();
   const stale = (r: PartitionReport): boolean => r.searched && r.lastSuccess !== null && now - Date.parse(r.lastSuccess) > STALE_AFTER_MS;
@@ -312,7 +322,11 @@ function indexReport(reports: readonly PartitionReport[], now: number): MeaningI
     partitionsSearched: searched.length,
     partitionsNotSearched: reports.length - searched.length,
     oldestSync: searched.some((r) => r.lastSuccess === null) ? null : (times[0] ?? null),
-    staleSites: reports.flatMap((r) => (r.partition.kind === 'site' && stale(r) ? [r.partition.site] : [])),
+    sites: asked.flatMap((p) => {
+      if (p.kind !== 'site') return [];
+      const r = reports.find((x) => x.partition.kind === 'site' && x.partition.site === p.site);
+      return r ? [{ site: p.site, searched: r.searched, lastSuccess: r.lastSuccess, stale: stale(r) }] : [];
+    }),
   };
   const own = reports.find((r) => r.partition.kind === 'mailbox');
   if (own) {
@@ -775,8 +789,8 @@ export async function searchByMeaning(args: MeaningArgs, ctx: MeaningContext): P
     answer.keywordOnlyReason = found.fallback;
     notes.push(KEYWORD_NOTES.get(found.fallback) ?? '');
   } else {
-    answer.index = indexReport(reports, now);
-    if (answer.index.mailbox?.stale || answer.index.staleSites.length > 0) notes.push(STALE_NOTE);
+    answer.index = indexReport(reports, partitions, now);
+    if (answer.index.mailbox?.stale || answer.index.sites.some((s) => s.stale)) notes.push(STALE_NOTE);
     if (answer.index.mailbox?.searched && answer.index.mailbox.firstPass === 'running') notes.push(FIRST_PASS_NOTE);
   }
   if (tagList) {
