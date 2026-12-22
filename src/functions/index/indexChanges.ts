@@ -50,15 +50,17 @@ function refused(err: ChangeRefused): HttpResponseInit {
 /**
  * The answer to a call, by its state. A rebuild or stop succeeds only once
  * the index has written every entry; a rebuild joined to a later slot is
- * 202, which isn't success; anything still waiting for the index is an error
- * the caller retries with the same request id.
+ * 202, which isn't success; anything still waiting for the index, and a
+ * check whose asks aren't all kept, is an error the caller retries with the
+ * same request id.
  */
 function answer(view: ChangeView): HttpResponseInit {
   switch (view.state) {
     case 'rebuild_cap':
       return { status: 429, jsonBody: { error: 'rebuild_cap', ...view }, headers: NO_STORE };
     case 'not_cleared_yet':
-      return { status: 503, jsonBody: { error: 'not_cleared_yet', ...view }, headers: { ...NO_STORE, 'Retry-After': '60' } };
+    case 'not_queued_yet':
+      return { status: 503, jsonBody: { error: view.state, ...view }, headers: { ...NO_STORE, 'Retry-After': '60' } };
     case 'joined':
     case 'queued':
     case 'sent':
