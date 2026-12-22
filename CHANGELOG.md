@@ -63,7 +63,8 @@ forward on its image alone.
   only in the sync copy and only with `MCP_SITE_INDEX_ENABLED=true` there as
   well as the loop's own settings. A site's work opens the site in a sync
   cycle, which runs the tripwire and the permission alert checks, under the
-  opt-in number on its chosen row, sends the site's drives as the source list
+  opt-in number on its chosen row, checked again before every operation so a
+  renewal refuses the stale work's next read, sends the site's drives as the source list
   and their files as clean chunks, and names chosen sites whose lifetime ran
   out with the ended grants. Every worker shares one cycle; one that can't
   start is tried again after five minutes. A site's presence check stays due,

@@ -13,9 +13,10 @@
  * not something the next work would see differently.
  *
  * Before the site is opened its chosen row has to carry the opt-in number the
- * index named, as a grant's does. The cycle then checks the site is chosen,
- * within its lifetime, on the allow-list and granted, and checks again before
- * every operation (siteUse.ts). A refusal that is about the cycle rather than
+ * index named, as a grant's does. The cycle then checks the site is chosen
+ * under that number, within its lifetime, on the allow-list and granted, and
+ * checks all of it again before every operation (siteUse.ts), so a renewal
+ * while the work runs refuses its next read as `opt-in-mismatch`. A refusal that is about the cycle rather than
  * one site (the switch, the copy, the tripwire, the label proof, the cycle's
  * age) drops the cycle, so the next work starts a new one.
  */
@@ -109,7 +110,7 @@ export class SiteCycles {
     if (chosen !== optInNumber) throw new SiteRefused('opt-in-mismatch', 'the site is chosen under another opt-in number');
     let session: SiteSession;
     try {
-      session = await cycle.openSite(siteId);
+      session = await cycle.openSite(siteId, optInNumber);
     } catch (err) {
       this.judge(err, held);
       throw err;

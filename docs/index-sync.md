@@ -405,7 +405,9 @@ of the person's folders, read with the sync copy's own site identity
   chosen, within its lifetime, under the number the index named; otherwise
   nothing is read and nothing is sent. The cycle then checks the allow-list
   and that the site is granted, lists its drives in full, and checks all of it
-  again before every operation.
+  again before every operation, the number included. A site renewed while a
+  work is open refuses that work's next read as `opt-in-mismatch`; only work
+  the index names under the new number reads it.
 - **The source list** is the site's drives, as Graph lists them to the
   identity. The check pass answers an item named under a mail folder, or a
   drive that isn't the site's own, as removed, unread.

@@ -20,13 +20,14 @@
  * label support.
  *
  * A cycle opens one chosen site at a time. The site must be on the chosen
- * list within its lifetime and on the allow-list, and Graph must let the
+ * list within its lifetime, under the opt-in number the index named, and on
+ * the allow-list, and Graph must let the
  * identity list its drives, every page of them; the audit row naming the
  * site is written before that list is asked for. Its session offers three operations, each on one
  * of the site's own drives: the change feed, the batch read and the batch
  * check. Before each one it checks that chosen sites are still on and this is
  * still the sync copy, then the cycle, the tripwire record and the chosen list
- * again, and writes its audit row naming the site; any of those
+ * again, under the opt-in number the site was opened with, and writes its audit row naming the site; any of those
  * failing refuses it. Each runs through a Graph client that reads only that
  * site's drives (siteGraph.ts), never through what the index sent, and under
  * the same allow-list, deny-list and blocked labels as every other read. The
@@ -78,7 +79,12 @@ export interface SiteSession {
 export interface SiteCycle {
   readonly startedAt: number;
   readonly endsAt: number;
-  openSite(siteId: string): Promise<SiteSession>;
+  /**
+   * Open a chosen site for one work, under the opt-in number the index named.
+   * The site's chosen row must carry that number at the open and before every
+   * operation, so a renewal while the work runs refuses its next read.
+   */
+  openSite(siteId: string, optInNumber: number): Promise<SiteSession>;
 }
 
 /** The id the change feed keys a site's cursors and lease on. Not a grant: nothing is stored under it but cursors. */
@@ -151,8 +157,13 @@ async function siteDrives(raw: GraphLike, siteId: string): Promise<Set<string>> 
   throw incomplete(`still paging after ${MAX_DRIVE_PAGES} pages`);
 }
 
-async function requireChosenAndAllowed(tenantId: string, siteId: string, now: number): Promise<void> {
-  if (!(await activeChosenSite(siteId, now, tenantId))) throw new SiteRefused('site-not-chosen', 'the site is not chosen, or its lifetime has run out');
+/** The site is chosen and within its lifetime, under `optInNumber` when given, and on the allow-list. */
+async function requireChosenAndAllowed(tenantId: string, siteId: string, now: number, optInNumber?: number): Promise<void> {
+  const chosen = await activeChosenSite(siteId, now, tenantId);
+  if (!chosen) throw new SiteRefused('site-not-chosen', 'the site is not chosen, or its lifetime has run out');
+  if (optInNumber !== undefined && chosen.optInNumber !== optInNumber) {
+    throw new SiteRefused('opt-in-mismatch', `the work was named under opt-in ${optInNumber}, the site is chosen under ${chosen.optInNumber}`);
+  }
   let allowed: Array<{ id: string }>;
   try {
     allowed = await getAllowedSites(tenantId);
@@ -236,9 +247,10 @@ export async function startSiteCycle(input: { tenantId?: string; now?: () => num
   return Object.freeze({
     startedAt,
     endsAt,
-    async openSite(siteId: string): Promise<SiteSession> {
+    async openSite(siteId: string, optInNumber: number): Promise<SiteSession> {
       if (typeof siteId !== 'string' || !siteId) throw new SiteRefused('site-not-chosen', 'name a chosen site');
-      await requireChosenAndAllowed(tenantId, siteId, await live());
+      if (!Number.isSafeInteger(optInNumber)) throw new SiteRefused('opt-in-mismatch', 'name the opt-in number the site is chosen under');
+      await requireChosenAndAllowed(tenantId, siteId, await live(), optInNumber);
       // Listing the drives is the first read of the site, so the row comes first.
       await audit(tenantId, 'index.site_open', `site:${siteId}`);
       const drives = await siteDrives(raw, siteId);
@@ -247,7 +259,7 @@ export async function startSiteCycle(input: { tenantId?: string; now?: () => num
       const before = async (operation: string, drive: SiteDrive): Promise<string> => {
         const driveId = drive?.driveId;
         if (typeof driveId !== 'string' || !drives.has(driveId)) throw new SiteRefused('drive-refused', 'the drive is not one of the chosen site\'s own');
-        await requireChosenAndAllowed(tenantId, siteId, await live());
+        await requireChosenAndAllowed(tenantId, siteId, await live(), optInNumber);
         await audit(tenantId, operation, `site:${siteId}/drive:${driveId}`);
         return driveId;
       };
