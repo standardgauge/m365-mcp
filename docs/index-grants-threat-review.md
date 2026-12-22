@@ -10,7 +10,13 @@ section 18). For C10, the image refuses to start as a sync copy while
 that creates and ends grants is built, with C8's suspend and end-all switches and C9's per-person
 count of reads ([search index console](index-console.md), threat model section 19). Turning the
 feature off stops the sync copy and ends every grant and chosen site here, as C8 asks; end all
-also asks the index to empty and stop everything. The site identity, C4, and the sync loop that uses grants are not built.
+also asks the index to empty and stop everything. The site identity, its grants and C4's check that
+the permission alerts are live are built ([chosen sites](index-sites.md), threat model section 21),
+and so is the sync loop, which reads opted-in mail through grants and chosen sites through the site
+identity ([index sync loop](index-sync.md), threat model section 20). Still open: the row 6.2
+decisions on who may run code as the sync copy and which identity holds the Graph app role or any
+Exchange RBAC for Applications assignment, and holding a site's reads while a clear covering it
+waits for the index (tracked separately).
 
 **Result: not a pass.** The current design is much smaller than the one this
 review first looked at. This server now makes every call: nothing outside it
@@ -589,9 +595,10 @@ tickets.
 
 ## Threat model
 
-The [threat model](threat-model.md) describes the code on `main`. The sync
-copy's shell is there already, as asset A15 and section 16. The rest of this is
-not built, so those tables don't change yet. The model lists this review under
-proposals, with the assets, boundary and rows a build would add, including the
-change to row 16.5 once the sync copy holds the grant store and the site
-grants, and still no person's session.
+The [threat model](threat-model.md) describes the code on `main`. What this
+review covers is built and in its tables: the sync copy's shell (A15, section
+16), the mail grants (section 18), the console and its switches (section 19),
+the sync loop (section 20) and the chosen sites (section 21). The model still
+lists this review under proposals for the part that isn't decided: the rows in
+6.2 naming who may run code as the sync copy and which identity holds the Graph
+app role or any Exchange RBAC for Applications assignment.
