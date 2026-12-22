@@ -302,7 +302,7 @@ const PartitionReportFields = obj(
     /**
      * The partition's last successful sync, for age in every answer. A
      * mailbox's as it was recorded; a site's rounded down to the hour, since
-     * how long a site's pass ran says how many files it has (7.10).
+     * how long a site's pass ran says how many files it has.
      */
     lastSuccess: nullable(Time),
   },
@@ -312,7 +312,7 @@ const PartitionReportFields = obj(
      * rounded down, null before anything readable has been sent. Never the
      * counts behind it. On every mailbox, and never on a site, whoever asks:
      * anything counted over a site's files goes only to an administrator,
-     * through status (7.10). Null on a mailbox that wasn't searched.
+     * through status. Null on a mailbox that wasn't searched.
      */
     coverage: nullable(int({ min: 0, max: 100 })),
     /** On exactly the partitions coverage goes on. `running` on a mailbox that wasn't searched. */
@@ -883,10 +883,9 @@ export type PolicyRevisionResult = Infer<typeof PolicyRevisionResult>;
 
 /**
  * Check these now: another system the firm runs changed labels or
- * permissions, and asked m365-mcp to look at the items again (7.9, "Clearing
- * when something else changes"). Named items in one partition, or the whole
- * partition when `items` is null; never more than one partition, and never
- * the firm.
+ * permissions, and asked m365-mcp to look at the items again. Named items in
+ * one partition, or the whole partition when `items` is null; never more than
+ * one partition, and never the firm.
  *
  * It only marks. Each item named that the index holds under the source named,
  * or every item the partition holds, becomes due for checking: the next `due`
