@@ -25,6 +25,9 @@
  *  - a request that proves no credential is refused without an audit row,
  *    both routes share one per-address limiter, and a concurrent burst of
  *    bearer tokens on a cold key cache fetches Entra's key set once;
+ *  - every status lookup, accepted or refused, is in the audit log, and a
+ *    refused call, unavailable included, names its system once the
+ *    credential is proved, even when authentication itself refuses it;
  *  - with the feature off, both routes answer 404 and nothing is written;
  *    and the sync copy, which reads the setting itself, neither reads nor
  *    settles an ask already waiting and sends the index nothing.
@@ -180,9 +183,9 @@ async function post(s: Signer, payload: unknown, opts: { at?: number; nonce?: st
   return invoke('indexChanges', request('POST', '/api/index/changes', signedHeaders(s, 'POST', '/api/index/changes', body, opts), body));
 }
 
-async function look(s: Signer, changeId: string): Promise<Call> {
+async function look(s: Signer, changeId: string, opts: { at?: number; nonce?: string } = {}): Promise<Call> {
   const path = `/api/index/changes/${changeId}`;
-  return invoke('indexChangesStatus', request('GET', path, signedHeaders(s, 'GET', path, ''), ''));
+  return invoke('indexChangesStatus', request('GET', path, signedHeaders(s, 'GET', path, '', opts), ''));
 }
 
 async function issue(limits: unknown, days = 30, now?: number): Promise<Signer & { system: SystemCredential }> {
@@ -350,6 +353,80 @@ describe('a credential\'s limits', () => {
   });
 });
 
+describe('the audit log', () => {
+  const settle = () => new Promise((r) => setImmediate(r));
+  const rows = (operation: string) => memoryTables.rows('auditLog').filter((r) => r.operation === operation).map((r) => [r.userId, r.result, r.resource, r.reason]);
+
+  it('records every status lookup, accepted or refused, with the system that made it', async () => {
+    const a = await issue(ALL);
+    const b = await issue(ALL);
+    const res = await post(a, { requestId: 'leaver-0016', action: 'stop', targets: [MAILBOX] });
+    const changeId = res.body.changeId as string;
+    expect((await look(a, changeId)).status).toBe(200);
+    expect((await look(b, changeId)).status).toBe(404);
+    expect((await look(a, 'not-a-change')).status).toBe(404);
+    const path = `/api/index/changes/${changeId}`;
+    const unsigned = await invoke('indexChangesStatus', request('GET', path, { ...signedHeaders(a, 'GET', path, ''), 'x-index-signature': `v1=${'A'.repeat(43)}` }, ''));
+    expect(unsigned.status).toBe(401);
+    await settle();
+    expect(rows('index.change_status')).toEqual(expect.arrayContaining([
+      [a.id, 'allowed', `change ${changeId}`, 'request leaver-0016, system offboarding'],
+      [b.id, 'denied', `change ${changeId}`, 'not_found, system offboarding'],
+      [a.id, 'denied', 'change not-a-change', 'not_found, system offboarding'],
+    ]));
+    // The unsigned lookup proved nothing, so it wrote nothing.
+    expect(rows('index.change_status')).toHaveLength(3);
+  });
+
+  it('names the system on a call it refuses once the credential is proved', async () => {
+    const s = await issue({ actions: ['check'], mailboxes: 'any', sites: [] });
+    expect((await post(s, { requestId: 'reorg-0017', action: 'rebuild', targets: [MAILBOX] })).status).toBe(403);
+    await settle();
+    expect(rows('index.change')).toEqual([[s.id, 'denied', 'index changes', 'action_not_allowed, system offboarding']]);
+  });
+
+  it('names the system on a refusal that comes after its signature is proved: expired, replayed or unrecorded, but not stale', async () => {
+    const expired = await issue(ALL, 30, Date.now() - 31 * DAY);
+    const s = await issue(ALL);
+    expect([(await look(expired, 'chg-1')).body.error, (await post(expired, { requestId: 'leaver-0018', action: 'stop', targets: [MAILBOX] })).body.error])
+      .toEqual(['secret_expired', 'secret_expired']);
+    expect((await look(s, 'chg-2', { at: Date.now() - 6 * 60_000 })).status).toBe(401);
+    const nonce = randomBytes(16).toString('base64url');
+    expect((await look(s, 'chg-3', { nonce })).status).toBe(404);
+    expect([(await look(s, 'chg-3', { nonce })).body.error]).toEqual(['replayed']);
+    memoryTables.beforeWrite = (table, op) => {
+      if (table === 'IndexChangeNonces' && op === 'create') throw Object.assign(new Error('down'), { statusCode: 503 });
+    };
+    expect([(await look(s, 'chg-4')).status, (await post(s, { requestId: 'leaver-0019', action: 'stop', targets: [MAILBOX] })).status]).toEqual([503, 503]);
+    memoryTables.beforeWrite = null;
+    await settle();
+    expect(rows('index.change_status')).toEqual(expect.arrayContaining([
+      [expired.id, 'denied', 'change chg-1', 'secret_expired, system offboarding'],
+      [s.id, 'denied', 'change chg-3', 'replayed, system offboarding'],
+      [s.id, 'denied', 'change chg-4', 'unavailable, system offboarding'],
+    ]));
+    expect(rows('index.change')).toEqual(expect.arrayContaining([
+      [expired.id, 'denied', 'index changes', 'secret_expired, system offboarding'],
+      [s.id, 'denied', 'index changes', 'unavailable, system offboarding'],
+    ]));
+    expect(rows('index.change_status').filter((r) => r[0] === 'system')).toEqual([]);
+    // A stale timestamp is what a captured request looks like sent again by
+    // anyone, long after its nonce expired, so it writes nothing.
+    expect(rows('index.change_status').filter((r) => r[2] === 'change chg-2')).toEqual([]);
+  });
+
+  it('records a call refused as unavailable after it was authenticated', async () => {
+    const s = await issue(ALL);
+    memoryTables.beforeWrite = (table, op) => {
+      if (table === 'IndexRequests' && op === 'create') throw Object.assign(new Error('down'), { statusCode: 503 });
+    };
+    expect((await post(s, { requestId: 'reorg-0020', action: 'rebuild', targets: [MAILBOX] })).status).toBe(503);
+    memoryTables.beforeWrite = null;
+    await settle();
+    expect(rows('index.change')).toEqual([[s.id, 'denied', 'index changes', 'unavailable, system offboarding']]);
+  });
+});
+
 // ── Entra ──
 
 describe('an Entra app-only token', () => {
@@ -485,7 +562,7 @@ describe('a request that proves no credential', () => {
     const outside = await post(s, { requestId: 'leaver-0071', action: 'stop', targets: [{ kind: 'mailbox', owner: OTHER }] });
     expect([outside.status, outside.body.error]).toEqual([403, 'outside_limits']);
     expect(audit).toHaveBeenCalledTimes(1);
-    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ operation: 'index.change', result: 'denied', reason: 'outside_limits' }));
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ operation: 'index.change', result: 'denied', userId: s.id, reason: 'outside_limits, system offboarding' }));
   });
 
   it('counts against one per-address limit shared by both routes, and the limit answers 429 before any work', async () => {
