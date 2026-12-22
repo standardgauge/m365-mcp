@@ -25,6 +25,7 @@ export const CALL_REFUSAL_CODES = [
   'person_limit',
   'firm_busy',
   'deadline',
+  'sites_loading',
   // opt_in, stop, clear
   'stopped_since_seen',
   'firm_clearing',
@@ -59,6 +60,7 @@ export const CALL_REFUSALS: ReadonlyMap<CallRefusalCode, CallRefusalRule> = new 
   ['person_limit', { kind: 'try_again', meaning: 'The person has asked LIMITS.findsPerPersonWindow questions in the window, or LIMITS.findsPerPersonDay in the day. Answer by keyword and say so.' }],
   ['firm_busy', { kind: 'try_again', meaning: 'Too many questions running at once, firm-wide. Answer by keyword and say so.' }],
   ['deadline', { kind: 'try_again', meaning: 'The question ran past LIMITS.findSeconds and was cancelled. Answer by keyword and say so.' }],
+  ['sites_loading', { kind: 'try_again', meaning: 'The question searches a site while a site index is still being read into the database\'s memory, after a restart, a failover or a new build; read from disk it would run past LIMITS.findSeconds. Said whichever sites the question names. Answer by keyword and say so.' }],
   ['stopped_since_seen', { kind: 'refused', meaning: 'A stop covering the target was added after the record number the person saw. Refused for good; ask the person again.' }],
   ['firm_clearing', { kind: 'try_again', meaning: 'A whole-firm clear is under way. Nothing can be turned on until it finishes.' }],
   ['not_found', { kind: 'refused', meaning: 'No clear has this id, or no subject run waits for this tag number.' }],

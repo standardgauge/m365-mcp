@@ -176,7 +176,12 @@ today, and their clears.
 For an administrator: every site in full (age, coverage, first pass, last
 error, length and end), every opted-in mailbox by age and last error only, the
 index's health signals, every clear, and the switches. An administrator never
-sees a mailbox's coverage: that would say how much mail someone has.
+sees a mailbox's coverage: that would say how much mail someone has. A site
+whose index the index hasn't read into memory yet, after a restart, a failover
+or a new build, shows "index loading" beside its age, from the `indexLoading`
+the index puts on that site's report on `status`. Until every site's index is
+loaded, a question over sites is answered by keyword (see [search by
+meaning](search-by-meaning.md#when-the-answer-is-by-keyword)).
 
 When the index can't be asked, the console says so instead of showing old
 figures.
@@ -267,6 +272,6 @@ grants](index-grants.md#the-stop-record)).
 ## The index's calls
 
 The console uses five of the index's calls, over the same transport, identity
-and protocol version (`7.1.0`) as `find`: `status`, `opt_in`, `stop`, `clear`
+and protocol version (`8.0.0`) as `find`: `status`, `opt_in`, `stop`, `clear`
 and `clear_status`. Every answer is checked field by field, and one that
 doesn't fit is treated as the index being unavailable.

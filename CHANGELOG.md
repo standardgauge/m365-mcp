@@ -16,13 +16,11 @@ forward on its image alone.
 
 ### Upgrade notes
 
-- This release speaks index contract `7.1.0`. Move the index to contract
-  7.1 with it or before it: an index at an older major refuses every call
+- This release speaks index contract `8.0.0`. Move the index to contract
+  8.0 with it or before it: an index at an older major refuses every call
   from this server, and this server reads its answers as unavailable, so
   `search_by_meaning` answers by keyword, the console can't reach the index,
-  and the sync loop backs off until both speak major 7. An index at 7.0
-  refuses `check_now`, so the webhook's `check` asks wait and alert until it
-  is at 7.1.
+  and the sync loop backs off until both speak major 8.
 - A deployment that runs the sync copy (`syncCopy=true`) and turns on the
   index changes webhook reapplies its template, which creates
   `IndexCheckAsks` and gives the sync copy's storage identity Contributor on
@@ -58,6 +56,17 @@ forward on its image alone.
   the sync copy has nothing to do.
 
 ### Added
+
+- While the index is still reading a site index into memory, after a
+  restart, a failover or a new build, its `find` refuses a question that
+  names a site with `sites_loading` (index contract 8.0.0).
+  `search_by_meaning` then answers by keyword with the reason
+  `sites_loading` and a note asking the person to ask again in a minute or
+  two, naming no site. The console's site list shows such a site as "index
+  loading" beside its age, from the `indexLoading` the index puts on a
+  site's report on `status` for an administrator. A `status` answer carrying
+  `indexLoading` on a mailbox, or as anything but `true`, is read as
+  unavailable ([docs/search-by-meaning.md](docs/search-by-meaning.md#when-the-answer-is-by-keyword)).
 
 - `search_by_meaning` shows the caller's own mailbox's coverage and
   first-pass state beside its age, as the index's `find` reports them under

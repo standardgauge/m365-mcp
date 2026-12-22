@@ -234,6 +234,8 @@ export interface AdminView {
     lastError: string | null;
     coverage: number | null;
     firstPass: 'running' | 'finished' | null;
+    /** The index hasn't read this site's index into memory yet, so a question over sites is answered by keyword. */
+    indexLoading: boolean;
   }>;
   /** Sites on the allow-list not yet chosen. */
   pickable: Array<{ id: string; name: string }>;
@@ -280,6 +282,7 @@ export async function adminView(session: UserSession): Promise<AdminView> {
         lastError: p?.lastError ?? null,
         coverage: p?.coverage ?? null,
         firstPass: p?.firstPass ?? null,
+        indexLoading: p?.indexLoading === true,
       };
     }),
     pickable: allowed.filter((s) => !chosenIds.has(s.id)),

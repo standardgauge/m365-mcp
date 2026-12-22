@@ -167,7 +167,7 @@ const questionAbout = (marker) => `What do we have about ${marker}?`;
  * src/services/meaningBackend.ts). Anything else is not printed, so a
  * malformed answer cannot put tenant text into the report.
  */
-const KEYWORD_ONLY_REASONS = new Set(['unavailable', 'person_limit', 'busy', 'deadline', 'nothing_indexed']);
+const KEYWORD_ONLY_REASONS = new Set(['unavailable', 'person_limit', 'busy', 'deadline', 'sites_loading', 'nothing_indexed']);
 
 /**
  * Why `answer` does not show that the meaning path ran, or null when it does:

@@ -290,6 +290,7 @@ const KEYWORD_NOTES: ReadonlyMap<KeywordOnlyReason, string> = new Map([
   ['person_limit', 'You have reached the limit on meaning questions for now, so this is a keyword answer.'],
   ['busy', 'Meaning search is busy right now, so this is a keyword answer.'],
   ['deadline', 'Meaning search took too long, so this is a keyword answer.'],
+  ['sites_loading', 'Meaning search over sites is not ready yet, so this is a keyword answer. Ask again in a minute or two.'],
   ['nothing_indexed', 'Nothing you can search is in the meaning index yet, so this is a keyword answer.'],
 ]);
 

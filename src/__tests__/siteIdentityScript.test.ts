@@ -508,7 +508,7 @@ describe('a present next link must lead somewhere', () => {
 describe('the command line', () => {
   it('reads the search index console\'s administrator view with each pick\'s lifetime', () => {
     const expiresAt = '2027-01-19T12:00:00.000Z';
-    const site = { reminderAt: null, lastSuccess: null, lastError: null, coverage: null, firstPass: null };
+    const site = { reminderAt: null, lastSuccess: null, lastError: null, coverage: null, firstPass: null, indexLoading: false };
     // Typed as the console's own view (consoleService.adminView), so a change to its shape fails here.
     const sites: AdminView['sites'] = [
       { siteId: SITE_A, name: 'A', lifetime: '30d', expiresAt, expired: false, ...site },

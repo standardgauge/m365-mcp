@@ -65,6 +65,17 @@ describe('IndexConsole', () => {
     }
   });
 
+  it('shows a site whose index is loading as index loading, beside its age', async () => {
+    const site = { siteId: 'site-1', name: 'Deals', lifetime: '90d', expiresAt: null, expired: false, lastSuccess: null, lastError: null, coverage: 40, firstPass: 'finished' };
+    stubFetch(({ url, method }) => (url === '/api/manage/index/admin' && method === 'GET'
+      ? { body: { ...ADMIN_VIEW, pickable: [], sites: [{ ...site, indexLoading: true }, { ...site, siteId: 'site-2', name: 'Board', indexLoading: false }] } }
+      : undefined));
+    render(<IndexAdmin userId="a" />);
+    expect(await screen.findByText(/Last synced .*, index loading\./)).toBeInTheDocument();
+    expect(screen.getAllByText(/Last synced/)).toHaveLength(2);
+    expect(screen.getAllByText(/index loading/)).toHaveLength(1);
+  });
+
   it('adds a site only once the administrator has acknowledged that everything in it is indexed', async () => {
     const calls = stubFetch(({ method, url }) => {
       if (url === '/api/manage/index/admin' && method === 'GET') return { body: ADMIN_VIEW };
