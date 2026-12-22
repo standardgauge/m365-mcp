@@ -605,9 +605,9 @@ describe('the partition list comes from the session', () => {
         { partition: { kind: 'site', site: SITE_C }, source: { kind: 'drive', driveId: 'drive-1' }, itemId: 'elsewhere', chunk: 0, rank: 2 },
         { partition: MAILBOX, source: { kind: 'mail_folder', folderId: 'inbox' }, itemId: 'm1', chunk: 0, rank: 3 },
       ],
-      partitions: [{ partition: MAILBOX, searched: true, lastSuccess: null }],
+      partitions: [{ partition: MAILBOX, searched: true, lastSuccess: null, coverage: null, firstPass: 'running' }],
     }, [MAILBOX]);
-    expect(answer).toEqual({ ok: true, candidates: [mailHit('m1', 3)], partitions: [{ partition: MAILBOX, searched: true, lastSuccess: null }] });
+    expect(answer).toEqual({ ok: true, candidates: [mailHit('m1', 3)], partitions: [{ partition: MAILBOX, searched: true, lastSuccess: null, coverage: null, firstPass: 'running' }] });
   });
 
   it('caches whether a site opens, for five minutes', async () => {
@@ -897,7 +897,99 @@ describe('blending and reading', () => {
       partitions: input.partitions.map((p, i) => ({ partition: p, searched: i < 2, lastSuccess: i === 0 ? '2026-12-17T08:00:00Z' : '2026-12-16T08:00:00Z' })),
     });
     const answer = await ask();
-    expect(answer.index).toEqual({ partitionsSearched: 2, partitionsNotSearched: 1, oldestSync: '2026-12-16T08:00:00Z' });
+    expect(answer.index).toEqual(expect.objectContaining({ partitionsSearched: 2, partitionsNotSearched: 1, oldestSync: '2026-12-16T08:00:00Z' }));
+  });
+
+  it('shows the mailbox\'s coverage and first pass beside its age, and a site\'s age alone', async () => {
+    backend.outcome = (input) => ({
+      ok: true,
+      candidates: [],
+      partitions: input.partitions.map((p) => (p.kind === 'mailbox'
+        ? { partition: p, searched: true, lastSuccess: '2026-12-17T11:30:00Z', coverage: 87, firstPass: 'finished' as const }
+        : { partition: p, searched: true, lastSuccess: '2026-12-17T11:00:00Z' })),
+    });
+    const answer = await ask();
+    expect(answer.index).toEqual({
+      partitionsSearched: 3,
+      partitionsNotSearched: 0,
+      oldestSync: '2026-12-17T11:00:00Z',
+      mailbox: { searched: true, lastSuccess: '2026-12-17T11:30:00Z', stale: false, coverage: 87, firstPass: 'finished' },
+      staleSites: [],
+    });
+    expect(answer.notes).toEqual([]);
+  });
+
+  it('shows the first pass running wherever coverage is shown, and says the mailbox is still being indexed', async () => {
+    backend.outcome = (input) => ({
+      ok: true,
+      candidates: [],
+      partitions: input.partitions.map((p) => (p.kind === 'mailbox'
+        ? { partition: p, searched: true, lastSuccess: '2026-12-17T11:30:00Z', coverage: 40, firstPass: 'running' as const }
+        : { partition: p, searched: true, lastSuccess: '2026-12-17T11:00:00Z' })),
+    });
+    const answer = await ask();
+    expect(answer.index?.mailbox).toEqual({ searched: true, lastSuccess: '2026-12-17T11:30:00Z', stale: false, coverage: 40, firstPass: 'running' });
+    expect(answer.notes).toEqual(['Your mailbox is still being indexed for the first time, so search by meaning may miss some of it.']);
+  });
+
+  it('reports a mailbox that wasn\'t searched as covering nothing, with no first-pass note', async () => {
+    backend.outcome = (input) => ({
+      ok: true,
+      candidates: [],
+      partitions: input.partitions.map((p) => (p.kind === 'mailbox'
+        ? { partition: p, searched: false, lastSuccess: '2026-12-10T00:00:00Z', coverage: null, firstPass: 'running' as const }
+        : { partition: p, searched: true, lastSuccess: '2026-12-17T11:00:00Z' })),
+    });
+    const answer = await ask();
+    expect(answer.index?.mailbox).toEqual({ searched: false, lastSuccess: '2026-12-10T00:00:00Z', stale: false, coverage: null, firstPass: 'running' });
+    expect(answer.notes).toEqual([]);
+  });
+
+  it('names a partition more than three hours old as stale, from the last success find gave, and still answers', async () => {
+    backend.outcome = (input) => ({
+      ok: true,
+      candidates: [mailHit('m1', 1)],
+      partitions: input.partitions.map((p) => {
+        if (p.kind === 'mailbox') return { partition: p, searched: true, lastSuccess: '2026-12-17T08:59:59Z', coverage: 100, firstPass: 'finished' as const };
+        // A site's age is to the hour: 09:00 is exactly three hours before the question, so not yet stale.
+        return { partition: p, searched: true, lastSuccess: p.site === SITE_A ? '2026-12-17T08:00:00Z' : '2026-12-17T09:00:00Z' };
+      }),
+    });
+    const answer = await ask();
+    expect(ids(answer)).toEqual(['m1']);
+    expect(answer.index?.mailbox?.stale).toBe(true);
+    expect(answer.index?.staleSites).toEqual([SITE_A]);
+    expect(answer.notes).toEqual(['Some of what was searched last synced more than three hours ago, so recent changes there may be missing.']);
+  });
+
+  it('never names a partition that wasn\'t searched, or has never synced, as stale', async () => {
+    backend.outcome = (input) => ({
+      ok: true,
+      candidates: [],
+      partitions: input.partitions.map((p) => (p.kind === 'mailbox'
+        ? { partition: p, searched: true, lastSuccess: null, coverage: null, firstPass: 'running' as const }
+        : { partition: p, searched: p.site === SITE_A, lastSuccess: p.site === SITE_A ? null : '2026-12-01T00:00:00Z' })),
+    });
+    const answer = await ask();
+    expect(answer.index?.mailbox?.stale).toBe(false);
+    expect(answer.index?.staleSites).toEqual([]);
+    expect(answer.notes).not.toContain('Some of what was searched last synced more than three hours ago, so recent changes there may be missing.');
+  });
+
+  it('asks the index for nothing but find to fill the answer: never a site\'s coverage', async () => {
+    const calls: string[] = [];
+    const transport: IndexTransport = async (call, body) => {
+      calls.push(call);
+      if (call !== 'find') return { contract: INDEX_PROTOCOL_VERSION, ok: true, forgotten: 0 };
+      const partitions = (body.partitions as Partition[]).map((p) => (p.kind === 'mailbox'
+        ? { partition: p, searched: true, lastSuccess: '2026-12-17T11:30:00Z', coverage: 87, firstPass: 'finished' }
+        : { partition: p, searched: true, lastSuccess: '2026-12-17T11:00:00Z' }));
+      return { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [], partitions };
+    };
+    const answer = await ask({}, { backend: new IndexBackend(transport) });
+    expect(calls).toEqual(['find']);
+    expect(answer.index?.mailbox).toEqual({ searched: true, lastSuccess: '2026-12-17T11:30:00Z', stale: false, coverage: 87, firstPass: 'finished' });
+    expect(JSON.stringify(answer.index)).not.toMatch(/"site[^"]*":\{[^}]*coverage/);
   });
 
   it('keeps items outside the dates out, and sends the dates to the backend', async () => {
@@ -934,7 +1026,7 @@ describe('the index wire format', () => {
     const transport: IndexTransport = async (call, body) => {
       sent.push([call, body]);
       return call === 'find'
-        ? { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [mailHit('gone-1', 1)], partitions: [{ partition: MAILBOX, searched: true, lastSuccess: '2026-12-16T10:00:00Z' }] }
+        ? { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [mailHit('gone-1', 1)], partitions: [{ partition: MAILBOX, searched: true, lastSuccess: '2026-12-16T10:00:00Z', coverage: 90, firstPass: 'finished' }] }
         : { contract: INDEX_PROTOCOL_VERSION, ok: true, forgotten: 1 };
     };
     await ask({ since: '2026-12-01' }, { backend: new IndexBackend(transport), tenantAllowedSites: [] });
@@ -953,6 +1045,14 @@ describe('the index wire format', () => {
     ['a candidate missing its source', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [{ partition: MAILBOX, itemId: 'm1', chunk: 0, rank: 1 }], partitions: [] }],
     ['a site partition holding a mail folder', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [{ partition: siteP(SITE_A), source: { kind: 'mail_folder', folderId: 'x' }, itemId: 'm1', chunk: 0, rank: 1 }], partitions: [] }],
     ['too many candidates', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: Array.from({ length: 51 }, (_, i) => mailHit(`m${i}`, i + 1)), partitions: [] }],
+    ['a mailbox without its coverage', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [], partitions: [{ partition: MAILBOX, searched: true, lastSuccess: null, firstPass: 'running' }] }],
+    ['a mailbox without its first-pass state', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [], partitions: [{ partition: MAILBOX, searched: true, lastSuccess: null, coverage: null }] }],
+    ['a mailbox covering over 100%', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [], partitions: [{ partition: MAILBOX, searched: true, lastSuccess: null, coverage: 101, firstPass: 'finished' }] }],
+    ['a mailbox covering a fraction', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [], partitions: [{ partition: MAILBOX, searched: true, lastSuccess: null, coverage: 50.5, firstPass: 'finished' }] }],
+    ['an unknown first-pass state', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [], partitions: [{ partition: MAILBOX, searched: true, lastSuccess: null, coverage: 10, firstPass: 'done' }] }],
+    ['a site carrying coverage', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [], partitions: [{ partition: siteP(SITE_A), searched: true, lastSuccess: null, coverage: 40 }] }],
+    ['a site carrying a first-pass state', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [], partitions: [{ partition: siteP(SITE_A), searched: true, lastSuccess: null, firstPass: 'running' }] }],
+    ['a site\'s last success off the hour', { contract: INDEX_PROTOCOL_VERSION, ok: true, candidates: [], partitions: [{ partition: siteP(SITE_A), searched: true, lastSuccess: '2026-12-17T10:00:01Z' }] }],
     ['an unknown refusal', { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'something_new', kind: 'refused' } }],
     ['not an object', 'ok'],
   ])('reads %s as unavailable', (_name, answer) => {
@@ -966,6 +1066,28 @@ describe('the index wire format', () => {
       const read = readFindAnswer({ contract, ok: true, candidates: [hit], partitions: [] }, [MAILBOX]);
       expect(read).toEqual(expect.objectContaining({ ok: true, candidates: [expect.objectContaining({ itemId: 'm1' })] }));
     }
+  });
+
+  it('reads a mailbox\'s coverage and first pass, and a site\'s age to the hour with nothing else', () => {
+    const read = readFindAnswer({
+      contract: INDEX_PROTOCOL_VERSION,
+      ok: true,
+      candidates: [],
+      partitions: [
+        { partition: MAILBOX, searched: true, lastSuccess: '2026-12-17T11:42:07.123Z', coverage: 0, firstPass: 'running' },
+        { partition: siteP(SITE_A), searched: true, lastSuccess: '2026-12-17T11:00:00Z' },
+        { partition: siteP(SITE_B), searched: false, lastSuccess: null },
+      ],
+    }, [MAILBOX, siteP(SITE_A), siteP(SITE_B)]);
+    expect(read).toEqual({
+      ok: true,
+      candidates: [],
+      partitions: [
+        { partition: MAILBOX, searched: true, lastSuccess: '2026-12-17T11:42:07.123Z', coverage: 0, firstPass: 'running' },
+        { partition: siteP(SITE_A), searched: true, lastSuccess: '2026-12-17T11:00:00Z' },
+        { partition: siteP(SITE_B), searched: false, lastSuccess: null },
+      ],
+    });
   });
 
   it.each([
