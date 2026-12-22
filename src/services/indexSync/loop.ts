@@ -27,6 +27,7 @@ import { getPolicyRevision } from '../changeFeed/policyRevision.js';
 import { endedGrantOwners, noteGrantSyncSucceeded, recordIndexStop } from '../indexGrants/grantStore.js';
 import { openGrantForSync } from '../indexGrants/grantUse.js';
 import { tableCheckAskQueue, sendCheckAsks } from './checkNow.js';
+import { endedChosenSites, SiteCycles } from './sites.js';
 import { claimFullWalk, readSwitch } from './control.js';
 import { syncLoopEnabled, type SyncLoopSettings } from './config.js';
 import { newTagState, readSyncTagList, type TagState } from './tags.js';
@@ -112,8 +113,13 @@ export class SyncLoop {
     if (this.ended && now - this.ended.at < ENDED_REFRESH_MS) return this.ended.list;
     try {
       const owners = await this.deps.endedOwners();
-      if (owners.length > WRITER_LIMITS.endedGrants) console.warn(`[indexSync] ${owners.length} ended grants; sending the first ${WRITER_LIMITS.endedGrants}`);
-      const list: PartitionRef[] = owners.slice(0, WRITER_LIMITS.endedGrants).map((owner) => ({ kind: 'mailbox', owner }));
+      const sites = this.deps.endedSites ? await this.deps.endedSites() : [];
+      const all: PartitionRef[] = [
+        ...owners.map((owner): PartitionRef => ({ kind: 'mailbox', owner })),
+        ...sites.map((site): PartitionRef => ({ kind: 'site', site })),
+      ];
+      if (all.length > WRITER_LIMITS.endedGrants) console.warn(`[indexSync] ${all.length} ended grants; sending the first ${WRITER_LIMITS.endedGrants}`);
+      const list = all.slice(0, WRITER_LIMITS.endedGrants);
       this.ended = { at: now, list };
       return list;
     } catch {
@@ -232,11 +238,14 @@ export class SyncLoop {
   }
 }
 
-/** The loop with this server's own storage, grants and Graph behind it. */
+/** The loop with this server's own storage, grants, chosen sites and Graph behind it. */
 export function productionDeps(settings: SyncLoopSettings): SyncDeps {
+  const sites = new SiteCycles();
   return {
     writer: new WriterClient(httpsWriterTransport(settings.writer)),
     openGrant: (ownerId, optInNumber) => openGrantForSync({ ownerId, optInNumber }),
+    openSite: (siteId, optInNumber, until) => sites.open(siteId, optInNumber, until),
+    endedSites: () => endedChosenSites(),
     noteSucceeded: (ownerId, grantId) => noteGrantSyncSucceeded(undefined, ownerId, grantId),
     recordIndexStop: async (ownerId, recordNumber) => {
       await recordIndexStop(undefined, ownerId, recordNumber);

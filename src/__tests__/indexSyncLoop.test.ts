@@ -385,7 +385,7 @@ describe('one work', () => {
     expect(writes.every((w) => w.body.more === false)).toBe(true);
   });
 
-  it('a site\'s work is not read', async () => {
+  it('a site\'s work is not read without a site reader', async () => {
     const r = rig();
     const site: Work = { partition: { kind: 'site', site: 'contoso.sharepoint.com,1,2' }, epoch: 1, optInRecord: 1, cursors: [], check: [], pinned: null, presenceCheck: false, lease: 'l', heldUntil: new Date(T0 + 600_000).toISOString() };
     let opened = false;

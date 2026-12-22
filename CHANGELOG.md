@@ -69,6 +69,18 @@ forward on its image alone.
   report lacks either field, or whose site report carries one, is read as
   unavailable
   ([docs/search-by-meaning.md](docs/search-by-meaning.md)).
+
+- The sync loop reads chosen sites ([docs/index-sync.md](docs/index-sync.md#a-chosen-sites-work)),
+  only in the sync copy and only with `MCP_SITE_INDEX_ENABLED=true` there as
+  well as the loop's own settings. A site's work opens the site in a sync
+  cycle, which runs the tripwire and the permission alert checks, under the
+  opt-in number on its chosen row, checked again before every operation so a
+  renewal refuses the stale work's next read, sends the site's drives as the source list
+  and their files as clean chunks, and names chosen sites whose lifetime ran
+  out with the ended grants. Every worker shares one cycle; one that can't
+  start is tried again after five minutes. A site's presence check stays due,
+  and its writes carry no tag entries or library columns yet.
+
 - The index changes webhook ([docs/index-changes.md](docs/index-changes.md)),
   off unless `MCP_INDEX_GRANTS_ENABLED=true` and
   `MCP_INDEX_CHANGES_ENABLED=true`. Another system the firm runs, such as an
@@ -522,6 +534,18 @@ forward on its image alone.
   no session store key. The feed has no caller yet, so no stored cursor is
   affected. The change feed and the batch read take a grant's own bounds (its
   window and excluded folders) when a grant hands them over.
+- Built with TypeScript 6.0 instead of 5.9. The server compiles with
+  `module` and `moduleResolution` set to `nodenext`, since TypeScript 6
+  deprecates the `node10` resolution it used and 7 removes it. The output is
+  still CommonJS and is the same apart from one lazy `import()` in
+  `policyEnforcement`, which now stays a real dynamic import instead of being
+  rewritten to `require`. Every tsconfig and the Jest transform name their
+  `types`, which TypeScript 6 no longer picks up on its own. TypeScript 7 waits
+  for the tools that load the compiler: `typescript-eslint` 8.77 accepts
+  TypeScript below 6.1 and `ts-jest` 29.4 below 7, and 7.x ships no JavaScript
+  compiler API for them or for the `ts.transpileModule` calls in
+  `src/__tests__/fixtures/textExtractionChild.ts` and
+  `dev/two-replica-check.js`.
 
 ### Fixed
 

@@ -30,8 +30,8 @@
     "applicationinsights": "^3.16.0",
     "isomorphic-fetch": "^3.0.0",
     "pdfjs-dist": "^6.5.438",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@eslint-react/eslint-plugin": "^5.30.9",
@@ -41,8 +41,8 @@
     "@testing-library/user-event": "^14.6.15",
     "@types/jest": "^30.0.0",
     "@types/node": "^22.18.0",
-    "@types/react": "^18.3.12",
-    "@types/react-dom": "^18.3.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "@typescript-eslint/eslint-plugin": "^8.75.0",
     "@typescript-eslint/parser": "^8.75.0",
     "@vitejs/plugin-react": "^4.3.4",
@@ -56,7 +56,7 @@
     "jsdom": "^30.1.2",
     "rimraf": "^6.1.5",
     "ts-jest": "^29.4.15",
-    "typescript": "^5.7.2",
+    "typescript": "^6.0.3",
     "vite": "^6.4.6",
     "vitest": "^5.1.2"
   },
@@ -76,7 +76,11 @@
           "useESM": true,
           "tsconfig": {
             "module": "ESNext",
-            "moduleResolution": "bundler"
+            "moduleResolution": "bundler",
+            "types": [
+              "node",
+              "jest"
+            ]
           }
         }
       ]
