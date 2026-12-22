@@ -69,10 +69,12 @@ const realHooks: LoopHooks = {
 export interface LoopState extends TagState {
   /** The highest policy revision the index acknowledged from this process, or null before the first. */
   revisionAcked: number | null;
+  /** The policy_revision call one worker has out, which the others wait on rather than sending their own. */
+  revisionSending: { revision: number; done: Promise<unknown> } | null;
 }
 
 export function newLoopState(): LoopState {
-  return { ...newTagState(), revisionAcked: null };
+  return { ...newTagState(), revisionAcked: null, revisionSending: null };
 }
 
 export class SyncLoop {
@@ -164,18 +166,36 @@ export class SyncLoop {
 
   /**
    * Send the revision when it rose past the last one the index acknowledged. Due carries it whatever comes of this.
-   * Says whether a call went out, so the caller knows time passed since the switch was read.
+   * Says whether a call went out or was waited on, so the caller knows time passed since the switch was read.
+   *
+   * Workers share the acknowledged revision, so only one sends at a time: a worker that finds a call out for this
+   * revision or a higher one waits for it instead of sending the same one again. A call that was refused or went
+   * unanswered is sent again before the next ask, as when one worker runs.
    */
   private async sendRevision(revision: number): Promise<boolean> {
+    let waited = false;
+    for (let out = this.state.revisionSending; out; out = this.state.revisionSending) {
+      await out.done.catch(() => undefined);
+      waited = true;
+      if (out.revision >= revision) return true;
+    }
     const acked = this.state.revisionAcked;
-    if (acked !== null && revision <= acked) return false;
-    const sent = await this.deps.writer.policyRevision(revision);
+    if (acked !== null && revision <= acked) return waited;
+    const done = this.deps.writer.policyRevision(revision);
+    const out = { revision, done };
+    this.state.revisionSending = out;
+    let sent: Awaited<typeof done>;
+    try {
+      sent = await done;
+    } finally {
+      if (this.state.revisionSending === out) this.state.revisionSending = null;
+    }
     if (!sent.ok) {
       console.warn(`[indexSync] policy_revision ${'refusal' in sent ? `refused: ${sent.refusal.code}` : 'unavailable'}; due carries it`);
       return true;
     }
     // The answer names the highest the index has been sent: never below this one, and never lower what's remembered.
-    this.state.revisionAcked = Math.max(acked ?? 0, revision, sent.result.revision);
+    this.state.revisionAcked = Math.max(this.state.revisionAcked ?? 0, revision, sent.result.revision);
     return true;
   }
 

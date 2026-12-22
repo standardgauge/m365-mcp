@@ -624,6 +624,69 @@ describe('the policy revision', () => {
     expect(r.index.calls.map((c) => c.call)).toEqual(['policy_revision', 'due', 'policy_revision', 'due', 'due']);
   });
 
+  describe('with workers asking together while the call is out', () => {
+    // Holds every policy_revision answer until released, so the workers' asks overlap it.
+    function held(r: Rig, answer?: object): { release: () => void; out: () => number } {
+      let release!: () => void;
+      const gate = new Promise<void>((res) => (release = res));
+      let out = 0;
+      r.index.intercept = (c, body) => {
+        if (c !== 'policy_revision') return undefined;
+        out++;
+        const revision = (body as { revision: number }).revision;
+        return gate.then(() => answer ?? { contract: INDEX_PROTOCOL_VERSION, ok: true, revision });
+      };
+      return { release, out: () => out };
+    }
+    async function together(asks: Promise<unknown>[], h: { release: () => void; out: () => number }): Promise<void> {
+      while (h.out() === 0) await new Promise((res) => setImmediate(res));
+      // Let every other ask reach the call before it is answered.
+      for (let i = 0; i < 20; i++) await new Promise((res) => setImmediate(res));
+      h.release();
+      await Promise.all(asks);
+    }
+
+    it('it is sent once at startup', async () => {
+      const { r, loop } = revisionRig();
+      const h = held(r);
+      await together([loop.once(), loop.once(), loop.once(), loop.once()], h);
+      const calls = r.index.calls.map((c) => c.call);
+      expect(calls.filter((c) => c === 'policy_revision')).toHaveLength(1);
+      expect(calls.filter((c) => c === 'due')).toHaveLength(4);
+    });
+
+    it('it is sent once after it rises', async () => {
+      const { r, revision, loop } = revisionRig();
+      await loop.once();
+      revision.value = 4;
+      const h = held(r);
+      await together([loop.once(), loop.once(), loop.once(), loop.once()], h);
+      const sent = r.index.calls.filter((c) => c.call === 'policy_revision');
+      expect(sent.map((c) => c.body)).toEqual([expect.objectContaining({ revision: 3 }), expect.objectContaining({ revision: 4 })]);
+    });
+
+    it('a refusal is sent again once before the next asks, not once per worker', async () => {
+      const { r, loop } = revisionRig();
+      const h = held(r, { contract: INDEX_PROTOCOL_VERSION, ok: false, refusal: { code: 'unavailable', kind: 'try_again' } });
+      await together([loop.once(), loop.once(), loop.once()], h);
+      r.index.intercept = undefined;
+      await Promise.all([loop.once(), loop.once(), loop.once()]);
+      expect(r.index.calls.filter((c) => c.call === 'policy_revision')).toHaveLength(2);
+    });
+
+    it('a stop that lands while another worker\'s call is out is not followed by due', async () => {
+      const { r, loop } = revisionRig();
+      const h = held(r);
+      const asks = [loop.once(), loop.once()];
+      while (h.out() === 0) await new Promise((res) => setImmediate(res));
+      for (let i = 0; i < 20; i++) await new Promise((res) => setImmediate(res));
+      r.switchState.value = 'stopped';
+      h.release();
+      expect(await Promise.all(asks)).toEqual([SWITCHED_OFF_WAIT_MS, SWITCHED_OFF_WAIT_MS]);
+      expect(r.index.calls.map((c) => c.call)).toEqual(['policy_revision']);
+    });
+  });
+
   it('held open while the loop stops, it is not followed by due', async () => {
     const { r } = revisionRig();
     add(r, owner(1));

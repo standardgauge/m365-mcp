@@ -36,6 +36,11 @@ The loop reads the setting and the switch again after the call comes back.
 A stop or a switched-off switch that lands while the call is with the writer
 means `due` isn't asked: the call is the last thing sent.
 
+The workers of one copy share what the index acknowledged, so only one of
+them sends the call at a time. A worker that finds the call already out for
+the same revision or a higher one waits for its answer instead of sending its
+own, then reads the setting and the switch again like the worker that sent it.
+
 ## What one work does
 
 The index hands out one partition at a time and holds it for that caller for
