@@ -30,7 +30,9 @@ risen past the last one the index acknowledged from this process, and not
 otherwise. It remembers that one in memory only, so after a restart its first
 ask sends the revision again. `due` and every message under a work carry the
 revision too, so when the call is refused or goes unanswered the loop asks
-anyway, and sends the call again before its next ask.
+anyway, and sends the call again before its next ask. An answer naming a
+revision below the one sent counts as unanswered: it hasn't acknowledged
+that one.
 
 The loop reads the setting and the switch again after the call comes back.
 A stop or a switched-off switch that lands while the call is with the writer
