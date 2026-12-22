@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 type Mode = 'allow' | 'internal' | 'block';
 type Channel = 'calendarInvites' | 'eventResponses' | 'teamsMessages';

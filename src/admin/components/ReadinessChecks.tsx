@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 
 // Mirrors ReadinessReport in src/services/readiness.ts.
 interface ReadinessCheck {
