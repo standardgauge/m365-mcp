@@ -36,6 +36,7 @@ for the figure and for what two replicas do to the per-address rate limits.
 | `environmentName` | `<appName>-env` | Name of the environment. Changed only for the move. |
 | `containerAppName` | `<appName>` | Name of the Container App, its image repository in the registry, and its container. Changed only for the move. |
 | `companionSubnets` | `false` | Adds four subnets for a companion service, with security rules ([below](#subnets-for-a-companion-service)). Needs `zoneRedundant`. |
+| `companionEvaluationSubnet` | `false` | Adds one subnet for a short-lived evaluation machine, with security rules ([below](#a-subnet-for-an-evaluation-machine)). Needs `zoneRedundant`. |
 
 With `zoneRedundant` true, `minReplicas` of 1 becomes 2; 2 and 3 are kept as
 given. Pass `minReplicas=3` to keep one replica per zone in a three-zone region.
@@ -84,9 +85,10 @@ Expected: `zoneRedundant` true, a subnet ID ending in
 | `10.40.3.0/24` | `companion-private-endpoints`, with `companionSubnets` only; free otherwise |
 | `10.40.4.0/23` | `companion-apps`, with `companionSubnets` only; free otherwise |
 | `10.40.6.0/27` | `companion-backup-check`, with `companionSubnets` only; free otherwise |
+| `10.40.6.32/27` | `companion-evaluation`, with `companionEvaluationSubnet` only; free otherwise |
 | the rest of the `/16` | Free |
 
-Without `companionSubnets` the templates create the first row only. They build
+Without `companionSubnets` or `companionEvaluationSubnet` the templates create the first row only. They build
 no database and no private endpoint either way.
 
 **A subnet added later belongs in the template.** A virtual network's
@@ -95,7 +97,7 @@ network that has gained a subnet they do not declare tries to remove it: Azure
 refuses if something uses the subnet, and deletes it if nothing does. A subnet
 something else needs is added to the `vnet` resource in both templates, behind
 its own parameter that defaults to off, rather than created beside them.
-`companionSubnets` is the first of those.
+`companionSubnets` is the first of those, `companionEvaluationSubnet` the second.
 
 ## Subnets for a companion service
 
@@ -264,6 +266,100 @@ one exactly, outputs included. `infra/snapshots/companion-subnets` evaluates the
 module on its own, because a template's snapshot does not carry a module's
 outputs, and the test checks its security group is the one the templates
 deploy and its outputs are the subnet and group ids.
+
+## A subnet for an evaluation machine
+
+**For a short-lived evaluation machine only.** An outside index's evaluation
+runs a throwaway copy of the index on a virtual machine in the firm's
+subscription, one per participant, deleted when the evaluation ends. This
+subnet is where that machine goes. A lasting index is a companion service and
+goes in the [companion subnets](#subnets-for-a-companion-service), in a
+Container Apps environment with its own database, not on a virtual machine
+here. Turn the option off again once the evaluation's machines are deleted.
+
+The machine has to be in this server's network. The sync loop calls an index
+writer at a private address only ([index sync: where the index is](index-sync.md#where-the-index-is)),
+and the managed identity that reads chosen sites works only inside Azure. A
+virtual machine can't go on the companion's environment subnet, which is
+delegated to `Microsoft.App/environments`, and the machine can't get a subnet
+of its own beside the templates, for [the reason above](#network-layout). So
+the templates declare one, undelegated, behind its own option.
+
+It is off by default and independent of `companionSubnets`: either can be on
+without the other. With it off, the templates deploy and output exactly what
+they did before it existed (`infra/snapshots/`, [below](#how-the-evaluation-subnet-is-tested)).
+
+The security group and the subnet id are in `infra/evaluation-subnet.bicep`, a
+module both templates deploy, as the deployment `<appName>-evaluation-subnet`,
+only with the option on. The subnet itself stays in the templates' `vnet`
+resource.
+
+| Parameter | Default | What it does |
+|---|---|---|
+| `companionEvaluationSubnet` | `false` | Adds the subnet and its security group. Needs `zoneRedundant=true`, because the network exists only then; asking for it without fails the deployment with a message saying so. |
+| `companionEvaluationSubnetPrefix` | `10.40.6.32/27` | The machine's subnet. Not delegated. A `/27` holds a machine per participant with room to spare. |
+| `companionEvaluationPort` | `443` | The one port this server reaches the machine on: the port its index writer listens on. |
+
+The module deployment outputs `subnetId` and `networkSecurityGroupId`. The
+machine's own template takes the subnet id and creates no subnet or security
+rule:
+
+```bash
+az deployment group show -g "$RG" -n m365-mcp-evaluation-subnet \
+  --query properties.outputs.subnetId.value -o tsv
+```
+
+### The evaluation machine's rules
+
+A network security group, `<appName>-companion-evaluation-nsg`, on the
+`companion-evaluation` subnet.
+
+| Direction | Priority | Rule |
+|---|---|---|
+| In | 100 | Allow TCP `companionEvaluationPort` from this server's subnet. The sync copy runs in the same environment, so its calls come from there too. |
+| In | 4096 | Deny everything else: no SSH, no RDP, nothing from the internet, the companion's subnets or another machine in this one. |
+| Out | 100 | Deny anything to `VirtualNetwork`: this server's private address, the companion's subnets, the other machines. It comes first, so no later rule can open a route into the network. |
+| Out | 110 | Allow TCP 80 and 443 to `Internet`: the agent's model, this server's public address, Entra, and the operating system's package mirrors, some of which serve over HTTP. |
+| Out | 120 | Allow port 53 to `168.63.129.16`, Azure DNS. |
+| Out | 4096 | Deny everything else. |
+
+The machine reaches this server at its public address, through its ingress,
+like any other client; the deny on the network holds it off the private one.
+Replies to this server's calls go back on the same connection, which the
+group allows without a rule.
+
+There is no inbound rule for administration. Reach the machine through the
+Azure control plane (`az vm run-command`, serial console), which no security
+rule governs. The machine's managed identity token comes from the instance
+metadata endpoint, which no security rule governs either.
+
+The companion's environment and the backup-age check can't reach the machine
+from their side either: their groups let out nothing to this subnet.
+
+### What only a real deployment proves
+
+The templates are checked offline; none of this has run in Azure yet.
+
+- That the sync copy reaches the machine's writer on the port from its subnet
+  addresses, and nothing else does.
+- That the machine reaches its model, this server's public address and Entra
+  over the rules above, and that its managed identity token arrives.
+- That re-running the templates with the option on, with machines on the
+  subnet, changes nothing, and that turning it off fails while a machine is
+  still on it.
+
+### How the evaluation subnet is tested
+
+`infra/snapshots/main.evaluation-subnet` and `container-app.evaluation-subnet`
+evaluate the templates with `zoneRedundant` and `companionEvaluationSubnet`,
+and `infra/snapshots/evaluation-subnet` evaluates the module on its own, for
+its outputs. Every other snapshot leaves the option off and did not change
+when it was added. `src/__tests__/companionSubnetsInvariant.test.ts` reads
+them: taking the option's security group and subnet back out of the "on"
+snapshot leaves the `zone-redundant` one exactly, outputs included; the
+subnet is undelegated, in a free range and clear of every companion subnet;
+the rules are exactly the table above; every flow in it is allowed or denied
+as the table says; and the module outputs the subnet and group ids.
 
 ## Moving an existing install
 

@@ -66,6 +66,17 @@ param companionPrivateEndpointSubnetPrefix string = '10.40.3.0/24'
 @description('The companion service\'s backup-age check environment subnet, inside vnetAddressPrefix. Used only when companionSubnets is true. Delegated to Microsoft.App/environments for a workload profiles environment, which needs a /27 or larger.')
 param companionBackupCheckSubnetPrefix string = '10.40.6.0/27'
 
+@description('Add one undelegated subnet for a short-lived evaluation machine: a virtual machine that stands in for an index during an evaluation and is deleted at the end. Its security group lets in companionEvaluationPort from this server\'s subnet only, and lets out HTTP and HTTPS to the internet and Azure DNS, nothing in the network. Off by default; not for a lasting index. Needs zoneRedundant, because the virtual network exists only then. The machine\'s template takes the subnet id the <appName>-evaluation-subnet deployment outputs (docs/zone-redundancy.md, A subnet for an evaluation machine).')
+param companionEvaluationSubnet bool = false
+
+@description('The evaluation machine\'s subnet, inside vnetAddressPrefix. Used only when companionEvaluationSubnet is true.')
+param companionEvaluationSubnetPrefix string = '10.40.6.32/27'
+
+@description('The one port the evaluation machine is reached on from this server\'s subnet: the port its index writer listens on. Used only when companionEvaluationSubnet is true.')
+@minValue(1)
+@maxValue(65535)
+param companionEvaluationPort int = 443
+
 @description('Also deploy the sync-only copy: the same image as a second Container App with MCP_RUN_MODE=sync, no address, only the index grant settings, and managed identities of its own, which this app never gets (docs/sync-copy.md). Off by default; with it off nothing here changes.')
 param syncCopy bool = false
 
@@ -131,6 +142,11 @@ var companionPrivateEndpointSubnetName = 'companion-private-endpoints'
 var companionBackupCheckSubnetName = 'companion-backup-check'
 var companionNsgName = '${appName}-companion-nsg'
 var companionBackupCheckNsgName = '${appName}-companion-backup-check-nsg'
+// The evaluation subnet lives in the virtual network too, and stands apart from
+// companionSubnets: neither needs the other.
+var companionEvaluationSubnetActive = companionEvaluationSubnet ? (zoneRedundant ? true : fail('companionEvaluationSubnet needs zoneRedundant=true: the subnet goes in the virtual network that option creates')) : false
+var companionEvaluationSubnetName = 'companion-evaluation'
+var companionEvaluationNsgName = '${appName}-companion-evaluation-nsg'
 
 // Startup, readiness and liveness probes against GET /health on the container
 // port. Kept in probes.json rather than inline because the deploy workflow
@@ -380,11 +396,45 @@ var companionSubnetList = companionSubnetsActive ? [
   }
 ] : []
 
+// ── Evaluation machine subnet (companionEvaluationSubnet option only) ─────────
+// The security group and the subnet id are in evaluation-subnet.bicep, a
+// module deployed only with the option on, so with it off this template's
+// resources and outputs are what they were before the option existed. The id
+// is that deployment's output: az deployment group show -n
+// <appName>-evaluation-subnet (docs/zone-redundancy.md).
+module evaluationNetwork 'evaluation-subnet.bicep' = if (companionEvaluationSubnetActive) {
+  name: '${appName}-evaluation-subnet'
+  params: {
+    location: location
+    nsgName: companionEvaluationNsgName
+    vnetName: vnetName
+    serverSubnetPrefix: infrastructureSubnetPrefix
+    subnetName: companionEvaluationSubnetName
+    subnetPrefix: companionEvaluationSubnetPrefix
+    port: companionEvaluationPort
+  }
+}
+
+// Empty unless companionEvaluationSubnet is on. Not delegated: a virtual
+// machine can't go on a subnet delegated to Microsoft.App/environments.
+var companionEvaluationSubnetList = companionEvaluationSubnetActive ? [
+  {
+    name: companionEvaluationSubnetName
+    properties: {
+      addressPrefix: companionEvaluationSubnetPrefix
+      networkSecurityGroup: {
+        id: resourceId('Microsoft.Network/networkSecurityGroups', companionEvaluationNsgName)
+      }
+    }
+  }
+] : []
+
 // ── Virtual network (zone-redundant option only) ──────────────────────────────
 // Created only when zoneRedundant is true: Azure allows a zone-redundant
 // environment only inside a virtual network. The environment takes one /23
 // (Consumption-only environments need that much). With companionSubnets the
-// network also carries a companion service's four subnets, declared above
+// network also carries a companion service's four subnets, and with
+// companionEvaluationSubnet an evaluation machine's, declared above
 // (docs/zone-redundancy.md, Network layout). Declare any subnet here, not
 // beside the template: a re-run of this template sends the network's whole
 // subnet list and would try to remove one it does not know about.
@@ -406,10 +456,11 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = if (zoneRedundant
           addressPrefix: infrastructureSubnetPrefix
         }
       }
-    ], companionSubnetList)
+    ], companionSubnetList, companionEvaluationSubnetList)
   }
   dependsOn: [
     companionNetwork
+    evaluationNetwork
   ]
 }
 

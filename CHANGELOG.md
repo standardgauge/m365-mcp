@@ -57,6 +57,18 @@ forward on its image alone.
 
 ### Added
 
+- A `companionEvaluationSubnet` parameter on `infra/main.bicep` and
+  `infra/container-app.bicep`, default off, for a short-lived evaluation
+  machine only: a virtual machine that stands in for an index during an
+  evaluation and is deleted at the end. On, with `zoneRedundant`, it adds one
+  undelegated subnet, `companion-evaluation` (`10.40.6.32/27`), and a
+  security group that lets in one port (`companionEvaluationPort`, default
+  443) from this server's subnet and nothing else, and lets out HTTP and
+  HTTPS to the internet and Azure DNS, with nothing in the network. The
+  subnet id comes from a new module, `infra/evaluation-subnet.bicep`,
+  deployed as `<appName>-evaluation-subnet` only with the option on. Off
+  deploys and outputs exactly what the templates did before
+  ([docs/zone-redundancy.md](docs/zone-redundancy.md#a-subnet-for-an-evaluation-machine)).
 - While the index is still reading a site index into memory, after a
   restart, a failover or a new build, its `find` refuses a question that
   names a site with `sites_loading` (index contract 8.0.0).

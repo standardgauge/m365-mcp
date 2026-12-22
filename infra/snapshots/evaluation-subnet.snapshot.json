@@ -1,0 +1,101 @@
+{
+  "diagnostics": [],
+  "outputs": {
+    "networkSecurityGroupId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Network/networkSecurityGroups/m365-mcp-companion-evaluation-nsg",
+    "subnetId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Network/virtualNetworks/m365-mcp-vnet/subnets/companion-evaluation"
+  },
+  "predictedResources": [
+    {
+      "apiVersion": "2024-05-01",
+      "id": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-example/providers/Microsoft.Network/networkSecurityGroups/m365-mcp-companion-evaluation-nsg",
+      "location": "westus3",
+      "name": "m365-mcp-companion-evaluation-nsg",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "AllowServerSubnetInbound",
+            "properties": {
+              "access": "Allow",
+              "destinationAddressPrefix": "10.40.6.32/27",
+              "destinationPortRange": "443",
+              "direction": "Inbound",
+              "priority": 100,
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "10.40.0.0/23",
+              "sourcePortRange": "*"
+            }
+          },
+          {
+            "name": "DenyAllInbound",
+            "properties": {
+              "access": "Deny",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "*",
+              "direction": "Inbound",
+              "priority": 4096,
+              "protocol": "*",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*"
+            }
+          },
+          {
+            "name": "DenyVirtualNetworkOutbound",
+            "properties": {
+              "access": "Deny",
+              "destinationAddressPrefix": "VirtualNetwork",
+              "destinationPortRange": "*",
+              "direction": "Outbound",
+              "priority": 100,
+              "protocol": "*",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*"
+            }
+          },
+          {
+            "name": "AllowInternetOutbound",
+            "properties": {
+              "access": "Allow",
+              "destinationAddressPrefix": "Internet",
+              "destinationPortRanges": [
+                "80",
+                "443"
+              ],
+              "direction": "Outbound",
+              "priority": 110,
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "10.40.6.32/27",
+              "sourcePortRange": "*"
+            }
+          },
+          {
+            "name": "AllowAzureDnsOutbound",
+            "properties": {
+              "access": "Allow",
+              "destinationAddressPrefix": "168.63.129.16",
+              "destinationPortRange": "53",
+              "direction": "Outbound",
+              "priority": 120,
+              "protocol": "*",
+              "sourceAddressPrefix": "10.40.6.32/27",
+              "sourcePortRange": "*"
+            }
+          },
+          {
+            "name": "DenyAllOutbound",
+            "properties": {
+              "access": "Deny",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "*",
+              "direction": "Outbound",
+              "priority": 4096,
+              "protocol": "*",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*"
+            }
+          }
+        ]
+      },
+      "type": "Microsoft.Network/networkSecurityGroups"
+    }
+  ]
+}

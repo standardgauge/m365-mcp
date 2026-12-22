@@ -12,6 +12,10 @@
  * templates deploy only with the option on. Off by default, and off must deploy
  * and output exactly what the templates did before the option existed.
  *
+ * A second option, `companionEvaluationSubnet`, adds one undelegated subnet
+ * for a short-lived evaluation machine, from its own module,
+ * evaluation-subnet.bicep. It is held to the same rule.
+ *
  * The test reads what the templates would deploy, not their source: the
  * snapshots under infra/snapshots/ are the templates evaluated offline by
  * `bicep snapshot`, and CI's Template Snapshots job fails when a template no
@@ -516,6 +520,165 @@ describe('companion subnets invariant', () => {
       const outbound: Flow = { direction: 'Outbound', protocol: 'Tcp', from: envIp, to: checkIp, port: 443 };
       expect(decide(envRules, vnetSpace, inbound)).toMatch(/^Deny /);
       expect(decide(envRules, vnetSpace, outbound)).toMatch(/^Deny /);
+    });
+  });
+
+  // ── The evaluation machine's subnet (companionEvaluationSubnet) ──────────────
+  // A separate option and a separate module, evaluation-subnet.bicep, deployed
+  // as <appName>-evaluation-subnet. The "off" cases are every snapshot above:
+  // none of them sets the option, and none of them changed when it arrived.
+  const EVAL_MODULE = 'evaluation-subnet';
+
+  it.each(templates)('%s.bicep takes companionEvaluationSubnet as a parameter defaulting to false', (t) => {
+    const src = read(`infra/${t}.bicep`);
+    expect(src).toMatch(/^param companionEvaluationSubnet bool = false$/m);
+    expect(src).toMatch(/^param companionEvaluationPort int = 443$/m);
+    expect(src).toMatch(
+      /^module evaluationNetwork 'evaluation-subnet\.bicep' = if \(companionEvaluationSubnetActive\) \{$/m,
+    );
+    expect(src).toMatch(
+      /^var companionEvaluationSubnetActive = companionEvaluationSubnet \? \(zoneRedundant \? true : fail\('[^']+'\)\) : false$/m,
+    );
+  });
+
+  it.each(templates)('the %s snapshots leave companionEvaluationSubnet off everywhere but its own case', (t) => {
+    for (const off of ['default', 'zone-redundant', 'companion-subnets', 'sync-copy']) {
+      expect(read(`infra/snapshots/${t}.${off}.bicepparam`)).not.toMatch(/companionEvaluation/);
+    }
+    const on = read(`infra/snapshots/${t}.evaluation-subnet.bicepparam`);
+    expect(on).toMatch(/^param companionEvaluationSubnet = true$/m);
+    expect(on).not.toMatch(/companionSubnets/);
+  });
+
+  describe.each(templates)('%s.bicep with the evaluation subnet on', (t) => {
+    const s = snapshot(`${t}.evaluation-subnet`);
+    const off = snapshot(`${t}.zone-redundant`);
+    const vnetSpace = (byType(s, VNET)[0].properties as { addressSpace: { addressPrefixes: string[] } })
+      .addressSpace.addressPrefixes[0];
+    const evalSubnet = subnet(s, 'companion-evaluation');
+    const evalNsg = named(s, NSG, 'm365-mcp-companion-evaluation-nsg');
+    const rules = (evalNsg.properties as { securityRules: Rule[] }).securityRules;
+
+    it('adds nothing but its security group and one subnet, and no output', () => {
+      const stripped = s.predictedResources
+        .filter((r) => r.type !== NSG)
+        .map((r) =>
+          r.type === VNET
+            ? {
+                ...r,
+                properties: {
+                  ...r.properties,
+                  subnets: subnetsOf(s).filter((x) => x.name !== 'companion-evaluation'),
+                },
+              }
+            : r,
+        );
+      expect(stripped).toEqual(off.predictedResources);
+      expect(byType(s, NSG)).toEqual([evalNsg]);
+      expect(s.outputs).toEqual(off.outputs);
+    });
+
+    it('places the subnet in a free range of the network, clear of every companion subnet', () => {
+      const prefix = evalSubnet.properties.addressPrefix;
+      expect(prefix).toBe('10.40.6.32/27');
+      expect(inside(prefix, vnetSpace)).toBe(true);
+      for (const other of subnetsOf(snapshot(`${t}.companion-subnets`))) {
+        expect(overlaps(prefix, other.properties.addressPrefix)).toBe(false);
+      }
+    });
+
+    it('leaves the subnet undelegated, so a virtual machine can go on it, behind its own security group', () => {
+      expect(evalSubnet.properties.delegations).toBeUndefined();
+      expect(evalSubnet.properties.networkSecurityGroup?.id).toBe(evalNsg.id);
+    });
+
+    it('deploys the module as its own snapshot evaluates it, and the module outputs the ids', () => {
+      const m = snapshot(EVAL_MODULE);
+      expect(byType(m, NSG)).toEqual(byType(s, NSG));
+      const vnetId = byType(s, VNET)[0].id as string;
+      expect(m.outputs).toEqual({
+        subnetId: `${vnetId}/subnets/companion-evaluation`,
+        networkSecurityGroupId: evalNsg.id,
+      });
+    });
+
+    it('declares exactly these rules', () => {
+      const table = rules.map((r) => {
+        const p = r.properties;
+        return [p.direction, p.priority, p.access, p.protocol, p.sourceAddressPrefix,
+          p.destinationAddressPrefix, p.destinationPortRanges?.join(',') ?? p.destinationPortRange].join(' ');
+      });
+      expect(table).toEqual([
+        'Inbound 100 Allow Tcp 10.40.0.0/23 10.40.6.32/27 443',
+        'Inbound 4096 Deny * * * *',
+        'Outbound 100 Deny * * VirtualNetwork *',
+        'Outbound 110 Allow Tcp 10.40.6.32/27 Internet 80,443',
+        'Outbound 120 Allow * 10.40.6.32/27 168.63.129.16 53',
+        'Outbound 4096 Deny * * * *',
+      ]);
+    });
+
+    const evalIp = '10.40.6.40';
+    const evalIp2 = '10.40.6.50';
+    const serverIp = '10.40.1.10';
+    const envIp = '10.40.4.20';
+    const dbIp = '10.40.2.4';
+    const peIp = '10.40.3.4';
+    const checkIp = '10.40.6.10';
+    const elsewhereInVnet = '10.40.200.1';
+
+    const flows: [string, Flow, 'Allow' | 'Deny'][] = [
+      // In: the one port, from this server's subnet.
+      ['this server to the machine on the port', { direction: 'Inbound', protocol: 'Tcp', from: serverIp, to: evalIp, port: 443 }, 'Allow'],
+      ['this server to the machine on 22', { direction: 'Inbound', protocol: 'Tcp', from: serverIp, to: evalIp, port: 22 }, 'Deny'],
+      ['this server to the machine on 80', { direction: 'Inbound', protocol: 'Tcp', from: serverIp, to: evalIp, port: 80 }, 'Deny'],
+      ['this server to the machine over UDP', { direction: 'Inbound', protocol: 'Udp', from: serverIp, to: evalIp, port: 443 }, 'Deny'],
+      ['the companion\'s environment to the machine', { direction: 'Inbound', protocol: 'Tcp', from: envIp, to: evalIp, port: 443 }, 'Deny'],
+      ['the backup-age check to the machine', { direction: 'Inbound', protocol: 'Tcp', from: checkIp, to: evalIp, port: 443 }, 'Deny'],
+      ['another machine in the subnet', { direction: 'Inbound', protocol: 'Tcp', from: evalIp2, to: evalIp, port: 443 }, 'Deny'],
+      ['elsewhere in the network to the machine', { direction: 'Inbound', protocol: 'Tcp', from: elsewhereInVnet, to: evalIp, port: 443 }, 'Deny'],
+      ['the internet to the machine on 443', { direction: 'Inbound', protocol: 'Tcp', from: 'Internet', to: evalIp, port: 443 }, 'Deny'],
+      ['the internet to the machine on 22', { direction: 'Inbound', protocol: 'Tcp', from: 'Internet', to: evalIp, port: 22 }, 'Deny'],
+      ['the platform load balancer to the machine', { direction: 'Inbound', protocol: 'Tcp', from: 'AzureLoadBalancer', to: evalIp, port: 30001 }, 'Deny'],
+      // Out: the internet, on 443 and 80, and Azure DNS.
+      ['the machine to the internet on 443', { direction: 'Outbound', protocol: 'Tcp', from: evalIp, to: 'Internet', port: 443 }, 'Allow'],
+      ['the machine to the internet on 80', { direction: 'Outbound', protocol: 'Tcp', from: evalIp, to: 'Internet', port: 80 }, 'Allow'],
+      ['the machine to Azure DNS', { direction: 'Outbound', protocol: 'Udp', from: evalIp, to: '168.63.129.16', port: 53 }, 'Allow'],
+      ['the machine to the internet on 22', { direction: 'Outbound', protocol: 'Tcp', from: evalIp, to: 'Internet', port: 22 }, 'Deny'],
+      ['the machine to the internet over UDP', { direction: 'Outbound', protocol: 'Udp', from: evalIp, to: 'Internet', port: 443 }, 'Deny'],
+      // Out: nothing in the network.
+      ['the machine to this server\'s private address on 443', { direction: 'Outbound', protocol: 'Tcp', from: evalIp, to: serverIp, port: 443 }, 'Deny'],
+      ['the machine to the companion\'s environment', { direction: 'Outbound', protocol: 'Tcp', from: evalIp, to: envIp, port: 443 }, 'Deny'],
+      ['the machine to the companion\'s database', { direction: 'Outbound', protocol: 'Tcp', from: evalIp, to: dbIp, port: 5432 }, 'Deny'],
+      ['the machine to a private endpoint', { direction: 'Outbound', protocol: 'Tcp', from: evalIp, to: peIp, port: 443 }, 'Deny'],
+      ['the machine to another machine in the subnet', { direction: 'Outbound', protocol: 'Tcp', from: evalIp, to: evalIp2, port: 443 }, 'Deny'],
+      ['the machine to elsewhere in the network', { direction: 'Outbound', protocol: 'Tcp', from: evalIp, to: elsewhereInVnet, port: 443 }, 'Deny'],
+    ];
+
+    it.each(flows)('%s', (_label, flow, expected) => {
+      expect(decide(rules, vnetSpace, flow)).toMatch(new RegExp(`^${expected} `));
+    });
+
+    it('keeps the companion\'s environment and the backup-age check off the machine from their side too', () => {
+      const c = snapshot(`${t}.companion-subnets`);
+      const cSpace = (byType(c, VNET)[0].properties as { addressSpace: { addressPrefixes: string[] } })
+        .addressSpace.addressPrefixes[0];
+      for (const [name, from] of [
+        ['m365-mcp-companion-nsg', envIp],
+        ['m365-mcp-companion-backup-check-nsg', checkIp],
+      ]) {
+        const groupRules = (named(c, NSG, name).properties as { securityRules: Rule[] }).securityRules;
+        const flow: Flow = { direction: 'Outbound', protocol: 'Tcp', from, to: evalIp, port: 443 };
+        expect(decide(groupRules, cSpace, flow)).toMatch(/^Deny /);
+      }
+    });
+
+    it('denies the network before any allow can match', () => {
+      const outbound = rules.filter((r) => r.properties.direction === 'Outbound');
+      const deny = outbound.filter((r) => r.properties.destinationAddressPrefix === 'VirtualNetwork');
+      expect(deny).toHaveLength(1);
+      expect(deny[0].properties.access).toBe('Deny');
+      expect(deny[0].properties.priority).toBe(Math.min(...outbound.map((r) => r.properties.priority)));
     });
   });
 
