@@ -76,7 +76,9 @@ forward on its image alone.
   partition: calls inside the hour join one later slot and hold the target,
   and a fourth answers `rebuild_cap` until an administrator's console rebuild
   releases it. `check` is passed to the sync copy, which sends it to the
-  index as `check_now`. Unusual volume, a capped partition and an ask the
+  index as `check_now`; a `check` is `queued` or `sent` only once every ask
+  it was split into is kept, and answers `not_queued_yet` until then.
+  Unusual volume, a capped partition and an ask the
   sync copy hasn't sent each alert. `GET /api/index/changes/{changeId}` looks
   a call up. Both routes share a per-address limit,
   `RATE_LIMIT_INDEX_CHANGES_PER_MINUTE` (60 by default); a request that
@@ -86,7 +88,10 @@ forward on its image alone.
 - The sync loop sends other systems' asks to check items now as `check_now`
   before it asks what is due, only for a partition it holds a live grant for
   and only while `MCP_INDEX_CHANGES_ENABLED` is on in the sync copy
-  ([docs/index-sync.md](docs/index-sync.md#checking-now)).
+  ([docs/index-sync.md](docs/index-sync.md#checking-now)). Each ask is
+  claimed by one sender across every worker and replica, sent once and
+  settled only by that sender; a claim left by a sender that died is taken
+  over after five minutes.
 
 - The index sync loop ([docs/index-sync.md](docs/index-sync.md)), off unless
   `MCP_INDEX_SYNC_LOOP_ENABLED=true`, and only ever in the sync-only copy. It

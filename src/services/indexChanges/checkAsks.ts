@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import { getTableClient } from '../storageClient.js';
 
 /**
@@ -18,7 +19,19 @@ import { getTableClient } from '../storageClient.js';
  *  - `skipped`: no live grant for the partition, so nothing was sent.
  *
  * A row refused as try again stays waiting and is sent again, the same
- * request, before the sync copy next asks what is due. The answering copy
+ * request, before the sync copy next asks what is due.
+ *
+ * One sender at a time. Every sync worker, in every replica of the sync
+ * copy, reads the same waiting rows, so a sender claims a row before it
+ * calls check_now (claimCheckAsk): it writes its own token and a claim
+ * expiry against the ETag it read the row with, and of two senders that
+ * read the same row one claim lands and the other is refused 412 and sends
+ * nothing. A sender settles only a row that still carries its own token
+ * (settleCheckAsk), so a sender whose claim was taken over writes nothing.
+ * A claim past ASK_CLAIM_MS is stale, its sender taken to have died, and the
+ * next sender may take the row over.
+ *
+ * The answering copy
  * alerts the operator once when a row has waited longer than
  * STALE_ASK_MS (alertStaleAsks), since that means the sync copy isn't
  * draining them.
@@ -35,6 +48,14 @@ export interface ItemRef { source: SourceRef; itemId: string }
 export const CHECK_ASK_TABLE = 'IndexCheckAsks';
 /** Most items one row, and one check_now call, names: the contract's LIMITS.checkNowItems. */
 export const CHECK_NOW_ITEMS = 200;
+/**
+ * How long a sender's claim on a row holds. Well past one check_now call,
+ * which the sync copy gives up on after 30 seconds, so a live sender never
+ * loses its row; a claim older than this was left by a sender that died.
+ */
+export const ASK_CLAIM_MS = 5 * 60_000;
+/** How many times a claimed row's write, lost to another write, is read and tried again. */
+const WRITE_ATTEMPTS = 3;
 /** A row waiting longer than this alerts the operator. */
 export const STALE_ASK_MS = 15 * 60_000;
 export const STALE_ASK_MARKER = 'ALERT index check not sent';
@@ -54,6 +75,10 @@ export interface CheckAsk {
   lastCode: string | null;
   tries: number;
   alertedAt: string | null;
+  /** The sender holding the row and until when, or null when none has claimed it. */
+  claim: { token: string; until: number } | null;
+  /** The ETag the row was read with: a claim lands only against it. */
+  etag: string;
 }
 
 /** One target a `check` names: an item, or a whole mailbox or site. */
@@ -182,6 +207,7 @@ function viewOf(e: AskEntity): CheckAsk | null {
   const state = e.state === 'marked' || e.state === 'dropped' || e.state === 'skipped' ? e.state : e.state === 'waiting' ? 'waiting' : null;
   if (!state) return null;
   const marked = Number(e.marked);
+  const until = Date.parse(String(e.claimedUntil ?? ''));
   return {
     askId: e.rowKey,
     changeId: e.changeId,
@@ -193,7 +219,14 @@ function viewOf(e: AskEntity): CheckAsk | null {
     lastCode: typeof e.lastCode === 'string' && e.lastCode !== '' ? e.lastCode : null,
     tries: Number.isSafeInteger(Number(e.tries)) ? Number(e.tries) : 0,
     alertedAt: typeof e.alertedAt === 'string' && e.alertedAt !== '' ? e.alertedAt : null,
+    claim: typeof e.claimToken === 'string' && e.claimToken !== '' && Number.isFinite(until) ? { token: e.claimToken, until } : null,
+    etag: String(e.etag ?? ''),
   };
+}
+
+/** The row id of a change's ask `index`: in the order planCheckAsks gave them. */
+export function askIdFor(changeId: string, index: number): string {
+  return `${changeId}_${String(index).padStart(3, '0')}`;
 }
 
 /** Keep a change's asks, each as one waiting row. Answering copy. Throws when one can't be kept. */
@@ -203,7 +236,7 @@ export async function keepCheckAsks(tenantId: string, changeId: string, asks: Re
   for (const [i, ask] of asks.entries()) {
     const entity: AskEntity = {
       partitionKey: tenantId,
-      rowKey: `${changeId}_${String(i).padStart(3, '0')}`,
+      rowKey: askIdFor(changeId, i),
       changeId,
       partition: JSON.stringify(ask.partition),
       ...splitItems(ask.items),
@@ -230,24 +263,99 @@ export async function checkAsksFor(tenantId: string, changeId: string): Promise<
   return out.sort((a, b) => a.askId.localeCompare(b.askId));
 }
 
-/** Every waiting ask, oldest first, at most `limit`. A row this build can't read is left out. */
-export async function waitingCheckAsks(tenantId: string, limit: number): Promise<CheckAsk[]> {
+/**
+ * Every waiting ask, oldest first, at most `limit`. A row this build can't
+ * read is left out. With `sendableAt`, a row another sender holds a live
+ * claim on at that time is left out too.
+ */
+export async function waitingCheckAsks(tenantId: string, limit: number, sendableAt?: number): Promise<CheckAsk[]> {
   const out: CheckAsk[] = [];
   for await (const e of (await table()).listEntities<AskEntity>({ queryOptions: { filter: `PartitionKey eq ${quote(tenantId)} and state eq 'waiting'` } })) {
     const v = viewOf(e as AskEntity);
-    if (v) out.push(v);
+    if (v && (sendableAt === undefined || !claimLive(v, sendableAt))) out.push(v);
   }
   return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.askId.localeCompare(b.askId)).slice(0, limit);
 }
 
+function claimLive(ask: CheckAsk, now: number): boolean {
+  return ask.claim !== null && now < ask.claim.until;
+}
+
+export function newAskClaimToken(): string {
+  return randomBytes(16).toString('base64url');
+}
+
+/**
+ * Claim a waiting ask for one sender, against the ETag it was read with.
+ * True when this sender now holds it and alone may send and settle it.
+ * False when it was settled or claimed since it was read, or another
+ * sender's claim is still live: nothing is to be sent then. A stale claim
+ * is taken over. Throws when the row can't be written for another reason.
+ */
+export async function claimCheckAsk(tenantId: string, ask: CheckAsk, token: string, now: number = Date.now()): Promise<boolean> {
+  if (ask.state !== 'waiting' || claimLive(ask, now)) return false;
+  try {
+    await (await table()).updateEntity(
+      { partitionKey: tenantId, rowKey: ask.askId, claimToken: token, claimedUntil: new Date(now + ASK_CLAIM_MS).toISOString() },
+      'Merge',
+      { etag: ask.etag },
+    );
+    return true;
+  } catch (err) {
+    // Written since it was read: another sender claimed or settled it. Gone: nothing to send.
+    if (statusOf(err) === 412 || statusOf(err) === 404) return false;
+    throw err;
+  }
+}
+
+/**
+ * Merge `fields` into an ask while `token` still holds it, clearing the claim.
+ * True when it landed; false when the row is gone, settled, or held by
+ * another sender, and nothing was written.
+ */
+async function writeOwned(tenantId: string, askId: string, token: string, fields: (row: CheckAsk) => Record<string, unknown>): Promise<boolean> {
+  const client = await table();
+  for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt++) {
+    let row: CheckAsk | null;
+    try {
+      row = viewOf((await client.getEntity<AskEntity>(tenantId, askId)) as AskEntity);
+    } catch (err) {
+      if (statusOf(err) === 404) return false;
+      throw err;
+    }
+    if (!row || row.state !== 'waiting' || row.claim?.token !== token) return false;
+    try {
+      await client.updateEntity({ partitionKey: tenantId, rowKey: askId, ...fields(row), claimToken: '', claimedUntil: '' }, 'Merge', { etag: row.etag });
+      return true;
+    } catch (err) {
+      // Written since it was read (an alert noted, or the claim taken over): read it again.
+      if (statusOf(err) === 412) continue;
+      throw err;
+    }
+  }
+  return false;
+}
+
 export type AskSettlement = { state: 'marked'; marked: number } | { state: 'dropped'; code: string } | { state: 'skipped' } | { state: 'waiting'; code: string };
 
-/** Record what the sync copy did with an ask. `waiting` counts a try and keeps it. */
-export async function settleCheckAsk(tenantId: string, ask: CheckAsk, outcome: AskSettlement): Promise<void> {
-  const fields: Record<string, unknown> = { partitionKey: tenantId, rowKey: ask.askId, state: outcome.state, tries: String(ask.tries + 1) };
-  if (outcome.state === 'marked') fields.marked = String(outcome.marked);
-  if (outcome.state === 'dropped' || outcome.state === 'waiting') fields.lastCode = outcome.code;
-  await (await table()).updateEntity(fields as AskEntity, 'Merge');
+/**
+ * Record what the sync copy did with an ask it holds the claim on, and let
+ * the claim go. `waiting` counts a try and keeps it for the next sender.
+ * True when it was recorded; false, writing nothing, when the claim is no
+ * longer this sender's.
+ */
+export async function settleCheckAsk(tenantId: string, askId: string, token: string, outcome: AskSettlement): Promise<boolean> {
+  return writeOwned(tenantId, askId, token, (row) => {
+    const fields: Record<string, unknown> = { state: outcome.state, tries: String(row.tries + 1) };
+    if (outcome.state === 'marked') fields.marked = String(outcome.marked);
+    if (outcome.state === 'dropped' || outcome.state === 'waiting') fields.lastCode = outcome.code;
+    return fields;
+  });
+}
+
+/** Let a claimed ask go without sending it or counting a try, for the next step to take. */
+export async function releaseCheckAsk(tenantId: string, askId: string, token: string): Promise<boolean> {
+  return writeOwned(tenantId, askId, token, () => ({}));
 }
 
 /**
