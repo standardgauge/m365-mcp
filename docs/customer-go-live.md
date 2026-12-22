@@ -781,8 +781,9 @@ checks the whole item.
       last snapshot is that old. From now on pass
       `settingsBackupRetentionState=Locked` to every template deployment.
       Use **Test action group** in the portal and see the alert's test mail
-      arrive: an address nobody has confirmed gets no alerts ([runbook: who
-      the alert reaches](operations-runbook.md#who-the-alert-reaches)).
+      arrive: an address nobody has confirmed gets no alerts, and the action
+      group shows it as `Enabled` all the same ([runbook: who the alert
+      reaches](operations-runbook.md#who-the-alert-reaches)).
       Finally, preview a restore to a time before item 8 started: the
       preview should list item 8's changes, the ones that would undo a
       restriction marked **Loosens access**. Do not confirm it.
