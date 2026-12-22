@@ -7,6 +7,7 @@ interface AgentKey {
   keyId: string; label: string; userId: string; userEmail: string; policy: KeyPolicy;
   createdAt: number; expiresAt: number; lastUsedAt: number | null; revokedAt: number | null; revokedBy: string | null;
   reminderSet?: boolean; policyUpdatedAt?: number | null; policyUpdatedBy?: string | null;
+  evalParticipant?: boolean;
 }
 
 interface Props { userId: string; enabledServices: string[]; allowedSites?: SitePick[] }
@@ -23,6 +24,7 @@ function when(ms: number | null | undefined): string {
 export default function AgentKeyPolicy({ userId, enabledServices, allowedSites }: Props) {
   const [policy, setPolicy] = useState<TenantPolicy | null>(null);
   const [keys, setKeys] = useState<AgentKey[] | null>(null);
+  const [evalOn, setEvalOn] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const [confirmRevoke, setConfirmRevoke] = useState<AgentKey | null>(null);
@@ -52,7 +54,11 @@ export default function AgentKeyPolicy({ userId, enabledServices, allowedSites }
         setPolicy(tp);
         setMaxDaysDraft(String(tp.maxKeyLifetimeDays));
       }
-      if (k.ok) setKeys(((await k.json()) as { keys: AgentKey[] }).keys); else setKeys([]);
+      if (k.ok) {
+        const data = (await k.json()) as { keys: AgentKey[]; evalSearchEnabled?: boolean };
+        setKeys(data.keys);
+        setEvalOn(data.evalSearchEnabled === true);
+      } else setKeys([]);
     } catch (err: unknown) {
       flash('error', err instanceof Error ? err.message : String(err));
     }
@@ -90,6 +96,24 @@ export default function AgentKeyPolicy({ userId, enabledServices, allowedSites }
     }
   };
 
+  const setEvalParticipant = async (k: AgentKey, marked: boolean) => {
+    setSaving(true);
+    try {
+      const res = await fetch(`/api/manage/agent-keys?keyId=${encodeURIComponent(k.keyId)}`, {
+        method: 'PATCH', credentials: 'same-origin', headers, body: JSON.stringify({ evalParticipant: marked }),
+      });
+      if (!res.ok) throw new Error(await parseError(res));
+      flash('ok', marked
+        ? `Marked “${k.label}” (${k.userEmail}) for the index evaluation. It is offered eval_search from its next call.`
+        : `Cleared the evaluation mark on “${k.label}” (${k.userEmail}).`);
+      await load();
+    } catch (err: unknown) {
+      flash('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const startEdit = (k: AgentKey) => {
     setEditing(k);
     setEditScope({ services: [...k.policy.services], readOnlyServices: [...k.policy.readOnlyServices], allowedSites: k.policy.allowedSites.map((s) => ({ ...s })) });
@@ -123,6 +147,8 @@ export default function AgentKeyPolicy({ userId, enabledServices, allowedSites }
   const editWidens = editing ? !isNarrowingOf(editScope, editing.policy) : false;
 
   const live = (keys ?? []).filter((k) => !k.revokedAt);
+  // The evaluation column shows while eval_search is on, or while any key still carries the mark, so it can be cleared.
+  const showEval = evalOn || live.some((k) => k.evalParticipant);
   const revoked = (keys ?? []).filter((k) => k.revokedAt);
   const allReadOnly = policy ? SERVICE_ORDER.every((s) => policy.readOnlyServices.includes(s) || policy.disabledServices.includes(s)) : false;
 
@@ -215,6 +241,14 @@ export default function AgentKeyPolicy({ userId, enabledServices, allowedSites }
         </>
       )}
 
+      {showEval && (
+        <p className="section-hint" style={{ marginTop: 14 }}>
+          <strong>Index evaluation.</strong> eval_search is on. Tick <em>participant</em> on the key of the person taking
+          part in a short-lived evaluation of a search index, and their agent is offered eval_search on its next call.
+          No other key, and no signed-in session, is offered it. Clear the mark, and turn EVAL_SEARCH_ENABLED off,
+          when the evaluation ends.
+        </p>
+      )}
       <div className="service-name" style={{ margin: '14px 0 4px' }}>
         Keys in this organization
         {revoked.length > 0 && (
@@ -229,7 +263,7 @@ export default function AgentKeyPolicy({ userId, enabledServices, allowedSites }
         <p className="empty-state">No live agent keys.</p>
       ) : (
         <table className="deny-table">
-          <thead><tr><th>Owner</th><th>Label</th><th>Id</th><th>May use</th><th>Read-only</th><th>Sites</th><th>Last used</th><th>Expires</th><th></th></tr></thead>
+          <thead><tr><th>Owner</th><th>Label</th><th>Id</th><th>May use</th><th>Read-only</th><th>Sites</th><th>Last used</th><th>Expires</th>{showEval && <th>Evaluation</th>}<th></th></tr></thead>
           <tbody>
             {(showRevoked ? [...live, ...revoked] : live).map((k) => (
               <tr key={k.keyId} style={k.revokedAt ? { color: '#888' } : undefined}>
@@ -241,6 +275,17 @@ export default function AgentKeyPolicy({ userId, enabledServices, allowedSites }
                 <td>{k.policy.allowedSites.length ? k.policy.allowedSites.map((s) => s.name).join(', ') : 'as tenant'}</td>
                 <td>{when(k.lastUsedAt)}</td>
                 <td>{when(k.expiresAt)}</td>
+                {showEval && (
+                  <td>
+                    {!k.revokedAt && (
+                      <label className="service-toggle">
+                        <input type="checkbox" aria-label={`Evaluation participant: ${k.label}`} checked={k.evalParticipant === true}
+                          disabled={saving || (!evalOn && k.evalParticipant !== true)} onChange={(e) => setEvalParticipant(k, e.target.checked)} />
+                        <span className="service-desc">participant</span>
+                      </label>
+                    )}
+                  </td>
+                )}
                 <td style={{ whiteSpace: 'nowrap' }}>
                   {!k.revokedAt && (
                     <>

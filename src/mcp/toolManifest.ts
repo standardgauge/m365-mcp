@@ -1707,6 +1707,10 @@ export const SEARCH_BY_MEANING_TAGS_PARAMETER: McpToolParameter = {
   description: 'Tag names to filter by. Items carrying one come first; the rest fill out the answer, marked tagMatch false.', required: false,
 };
 
+// eval_search (docs/eval-search.md) is never in the manifest: it is offered
+// per agent key, to a key an administrator marked, and the manifest can't say
+// who that is. tools/list in mcpEndpoint.ts is its only discovery surface.
+
 /** Returns the full MCP-compatible manifest object. */
 export function getManifest(): object {
   const meaning = tagsEnabled()

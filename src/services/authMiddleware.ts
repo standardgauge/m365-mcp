@@ -197,7 +197,7 @@ async function authenticateAgentKey(token: string): Promise<AuthResult | null | 
   // (saveSession writes named columns only).
   const scoped: UserSession = {
     ...result.session,
-    agentKey: { keyId: record.keyId, label: record.label, policy },
+    agentKey: { keyId: record.keyId, label: record.label, policy, ...((record.evalParticipantAt ?? 0) > 0 ? { evalParticipant: true as const } : {}) },
   };
   return { userId: result.userId, session: scoped };
 }

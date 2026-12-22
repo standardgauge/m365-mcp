@@ -29,6 +29,10 @@
  * reason. A hit the live read refuses is never mentioned or counted. When a
  * read was throttled or timed out, the answer says it may be incomplete and
  * gives no number. The question is never logged.
+ *
+ * eval_search (docs/eval-search.md) is the same path with keyword search left
+ * out: steps 4 and 5 ask the backend alone, and when it can't help the answer
+ * is empty, with the reason. Tags are used only when the caller asks for them.
  */
 
 import type { Client } from '@microsoft/microsoft-graph-client';
@@ -54,7 +58,7 @@ import {
 
 type GraphLike = Pick<Client, 'api'>;
 
-export { searchByMeaningEnabled } from './meaningSettings.js';
+export { searchByMeaningEnabled, evalSearchEnabled } from './meaningSettings.js';
 
 /** Most results one answer returns. */
 export const MAX_RESULTS = 8;
@@ -112,6 +116,8 @@ export interface MeaningArgs {
   includeMail?: unknown;
   siteIds?: unknown;
   tags?: unknown;
+  /** eval_search only: whether to use tags at all. */
+  useTags?: unknown;
 }
 
 interface Parsed {
@@ -192,7 +198,12 @@ function parseArgs(args: MeaningArgs, tagsOn: boolean): Parsed {
 
 // ── The call ──
 
+/** Which tool is asking. eval_search asks the backend alone, with no keyword search beside it. */
+export type MeaningMode = 'search_by_meaning' | 'eval_search';
+
 export interface MeaningContext {
+  /** search_by_meaning when not given. */
+  mode?: MeaningMode;
   graph: GraphLike;
   tenantId: string;
   session: { tenantId?: string; userId: string; email: string; deviceLabel?: string; agentKey?: AgentKeyContext };
@@ -272,8 +283,11 @@ export interface MeaningIndexReport {
 export interface MeaningAnswer {
   results: MeaningResult[];
   count: number;
-  answeredBy: 'meaning_and_keyword' | 'keyword';
+  /** eval_search answers `meaning`, or `none` when the backend couldn't help. */
+  answeredBy: 'meaning_and_keyword' | 'keyword' | 'meaning' | 'none';
   keywordOnlyReason?: KeywordOnlyReason;
+  /** eval_search only: why there is no answer by meaning. The answer is then empty. */
+  noAnswerReason?: KeywordOnlyReason;
   mayBeIncomplete?: true;
   notes: string[];
   index?: MeaningIndexReport;
@@ -293,6 +307,14 @@ const KEYWORD_NOTES: ReadonlyMap<KeywordOnlyReason, string> = new Map([
   ['deadline', 'Meaning search took too long, so this is a keyword answer.'],
   ['sites_loading', 'Meaning search over sites is not ready yet, so this is a keyword answer. Ask again in a minute or two.'],
   ['nothing_indexed', 'Nothing you can search is in the meaning index yet, so this is a keyword answer.'],
+]);
+
+const NO_ANSWER_NOTES: ReadonlyMap<KeywordOnlyReason, string> = new Map([
+  ['unavailable', 'Meaning search is unavailable right now, so there is no answer.'],
+  ['person_limit', 'You have reached the limit on meaning questions for now, so there is no answer.'],
+  ['busy', 'Meaning search is busy right now, so there is no answer.'],
+  ['deadline', 'Meaning search took too long, so there is no answer.'],
+  ['nothing_indexed', 'Nothing you can search is in the meaning index yet, so there is no answer.'],
 ]);
 
 const TAGS_UNAVAILABLE_NOTE = 'Tags could not be read just now, so none were used.';
@@ -661,15 +683,40 @@ function tagListPermitted(ctx: MeaningContext, location: TagListLocation | null,
 }
 
 /**
+ * eval_search's context: tags only when the caller asks for them with
+ * `useTags: true`, and only while the tag settings are on. Asking for tags
+ * with them off, or naming tags without asking for them, is refused rather
+ * than ignored, so an evaluation never reads a run without tags as one with.
+ */
+function evalContext(args: MeaningArgs, ctx: MeaningContext): MeaningContext {
+  if (args.useTags !== undefined && typeof args.useTags !== 'boolean') {
+    throw new MeaningRefusal('bad_argument', 'useTags must be true or false.');
+  }
+  const useTags = args.useTags === true;
+  if (useTags && ctx.tags === undefined) {
+    throw new MeaningRefusal('bad_argument', 'tags are off on this server, so useTags must be false.');
+  }
+  if (!useTags && args.tags !== undefined && args.tags !== null) {
+    throw new MeaningRefusal('bad_argument', 'tags are used only with useTags: true.');
+  }
+  if (useTags) return ctx;
+  const { tags: _off, ...rest } = ctx;
+  return rest;
+}
+
+/**
  * Answer one question. Throws MeaningRefusal for a call it won't answer at
  * all; every other outcome is an answer, by meaning and keyword or by keyword
  * alone with the reason.
  */
-export async function searchByMeaning(args: MeaningArgs, ctx: MeaningContext): Promise<MeaningAnswer> {
+export async function searchByMeaning(args: MeaningArgs, callerCtx: MeaningContext): Promise<MeaningAnswer> {
+  const mode: MeaningMode = callerCtx.mode ?? 'search_by_meaning';
+  const evaluation = mode === 'eval_search';
+  const ctx = evaluation ? evalContext(args, callerCtx) : callerCtx;
   const now = (ctx.now ?? Date.now)();
   const parsed = parseArgs(args, ctx.tags !== undefined);
   if (!ctx.mailAllowed && !ctx.sitesAllowed) {
-    throw new MeaningRefusal('no_service', 'search_by_meaning needs mail or SharePoint, and neither is on for you and this key.');
+    throw new MeaningRefusal('no_service', `${mode} needs mail or SharePoint, and neither is on for you and this key.`);
   }
 
   // Sites a keyword hit may come from: the live path's allow-list, narrowed by the key and by the caller.
@@ -705,7 +752,8 @@ export async function searchByMeaning(args: MeaningArgs, ctx: MeaningContext): P
       ...(filtering ? { filterTags: named.entries.map((e) => e.number) } : {}),
     }, AbortSignal.timeout(FIND_TIMEOUT_MS));
   })();
-  const [found, keyword] = await Promise.all([meaning, keywordHits(ctx, parsed, readableSites)]);
+  const noKeyword = Promise.resolve({ hits: [] as Hit[], incomplete: false });
+  const [found, keyword] = await Promise.all([meaning, evaluation ? noKeyword : keywordHits(ctx, parsed, readableSites)]);
   if (!found.ok && 'refusal' in found) {
     throw found.refusal === 'question_too_long'
       ? new MeaningRefusal('question_too_long', `question is longer than ${QUESTION_MAX_CHARS} characters. Ask it more briefly.`)
@@ -750,7 +798,7 @@ export async function searchByMeaning(args: MeaningArgs, ctx: MeaningContext): P
     if (rule.incomplete) incomplete = true;
     logAccess({
       ...auditActor({ ...ctx.session, tenantId: ctx.tenantId }),
-      operation: 'search_by_meaning',
+      operation: mode,
       resource: resourceOf(m.target),
       result: 'denied',
       reason: `live read refused: ${outcome.code}${m.index ? ' (index hit)' : ''}`,
@@ -785,10 +833,13 @@ export async function searchByMeaning(args: MeaningArgs, ctx: MeaningContext): P
   const answer: MeaningAnswer = {
     results,
     count: results.length,
-    answeredBy: found.ok ? 'meaning_and_keyword' : 'keyword',
+    answeredBy: evaluation ? (found.ok ? 'meaning' : 'none') : (found.ok ? 'meaning_and_keyword' : 'keyword'),
     notes,
   };
-  if (!found.ok) {
+  if (!found.ok && evaluation) {
+    answer.noAnswerReason = found.fallback;
+    notes.push(NO_ANSWER_NOTES.get(found.fallback) ?? '');
+  } else if (!found.ok) {
     answer.keywordOnlyReason = found.fallback;
     notes.push(KEYWORD_NOTES.get(found.fallback) ?? '');
   } else {

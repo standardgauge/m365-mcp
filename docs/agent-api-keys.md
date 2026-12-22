@@ -294,6 +294,7 @@ Enforced in code and covered by `agentKeyEnforcement.test.ts` and
 | `GET /api/manage/agent-keys` | any console user | the caller's keys; `?all=true` or `?userId=` needs Global Administrator |
 | `POST /api/manage/agent-keys` | any console user | mint: `{ label, services, expiresInDays, readOnlyServices?, allowedSites?, reminder? }` → `201 { key, keyId, reminder, … }`, the key once |
 | `PATCH /api/manage/agent-keys?keyId=` | owner (either way, or narrow-only per tenant policy); Global Administrator (narrow only) | edit: `{ label?, services?, readOnlyServices?, allowedSites? }` → `200 { widened, … }` |
+| `PATCH /api/manage/agent-keys?keyId=` with `{ evalParticipant }` alone | Global Administrator, the owner included | mark the key for an index evaluation's participant, or clear the mark ([evaluation search](eval-search.md)); marking needs `EVAL_SEARCH_ENABLED` |
 | `DELETE /api/manage/agent-keys?keyId=` | owner, or Global Administrator | revoke |
 | `GET /api/manage/deny-list/user?type=&keyId=` | owner, or Global Administrator | the key's own deny entries of one type |
 | `POST`, `DELETE /api/manage/deny-list/user` with `{ type, path, keyId }` | owner (remove only if owners may widen); Global Administrator (add only) | add or remove one of the key's own deny entries |
@@ -301,7 +302,7 @@ Enforced in code and covered by `agentKeyEnforcement.test.ts` and
 | `POST /api/manage/agent-key-policy` | Global Administrator | `{ allowKeys?, disabledServices?, readOnlyServices?, maxKeyLifetimeDays?, ownersMayWiden? }`, merged over the stored policy |
 
 Every change is audited with before and after: `policy.agent_key.create`,
-`policy.agent_key.update`, `policy.agent_key.revoke`,
+`policy.agent_key.update`, `policy.agent_key.eval_participant`, `policy.agent_key.revoke`,
 `policy.agent_key_policy.set`, `policy.deny_list.agent_key.add` and
 `.remove`, and the admin refusals under the same names.
 

@@ -21,6 +21,7 @@ import {
   listAgentKeys,
   markAgentKeyRevoked,
   publicAgentKey,
+  setAgentKeyEvalParticipant,
   setAgentKeyReminder,
   updateAgentKey,
   isNarrowingOf,
@@ -28,6 +29,7 @@ import {
 } from '../../services/agentKeys.js';
 import type { AgentKeyPolicy } from '../../services/agentKeys.js';
 import { SessionStoreUnavailableError, SESSION_STORE_RETRY_AFTER_S } from '../../services/sessionStoreError.js';
+import { evalSearchEnabled } from '../../services/meaningSettings.js';
 
 /**
  * Agent API keys (services/agentKeys.ts).
@@ -44,6 +46,11 @@ import { SessionStoreUnavailableError, SESSION_STORE_RETRY_AFTER_S } from '../..
  *        unless the tenant policy's ownersMayWiden is off, in which case
  *        only a narrowing is accepted. A Global Administrator may only
  *        narrow another user's key. The key value never changes.
+ * PATCH  /api/manage/agent-keys?keyId=<id>      { evalParticipant: true | false }, alone
+ *        Mark a key for an index evaluation's participant, which offers it
+ *        eval_search (docs/eval-search.md), or clear the mark. Global
+ *        Administrator only, the key's owner included. Marking needs
+ *        EVAL_SEARCH_ENABLED on; clearing never does.
  * DELETE /api/manage/agent-keys?keyId=<id>      revoke; own keys, or any key as Global Administrator
  *
  * A key's own folder, mail-folder and calendar deny entries are managed
@@ -75,7 +82,8 @@ async function manageAgentKeys(request: HttpRequest, context: InvocationContext)
         }
       }
       const keys = await listAgentKeys(tenantId, all ? undefined : (targetUserId ?? auth.userId));
-      return { status: 200, jsonBody: { keys: keys.map(publicAgentKey) } };
+      // The administrators' list says whether eval_search is on, so the console offers the mark only then.
+      return { status: 200, jsonBody: { keys: keys.map(publicAgentKey), ...(all ? { evalSearchEnabled: evalSearchEnabled() } : {}) } };
     }
 
     if (request.method === 'PATCH') {
@@ -84,6 +92,39 @@ async function manageAgentKeys(request: HttpRequest, context: InvocationContext)
       const record = await findAgentKey(tenantId, keyId);
       if (!record) return { status: 404, jsonBody: { error: 'No such key' } };
       if (record.revokedAt) return { status: 409, jsonBody: { error: 'The key is revoked; mint a new one' } };
+
+      const body = (await request.json().catch(() => null)) as {
+        label?: unknown; services?: unknown; readOnlyServices?: unknown; allowedSites?: unknown; evalParticipant?: unknown;
+      } | null;
+      if (!body || typeof body !== 'object') return { status: 400, jsonBody: { error: 'JSON body required' } };
+
+      if (body.evalParticipant !== undefined) {
+        // An administrator's decision about the evaluation, not the owner's: a mark offers a tool the
+        // key's policy says nothing about. Sent alone, so it never rides along with a widening.
+        if (!(await checkGlobalAdmin(auth.userId))) {
+          auditAdminRefusal(auth, 'policy.agent_key.eval_participant', `key:${keyId}`);
+          return { status: 403, jsonBody: { error: 'Global Administrator role required' } };
+        }
+        if (Object.keys(body).length !== 1) return { status: 400, jsonBody: { error: 'evalParticipant is sent on its own' } };
+        if (typeof body.evalParticipant !== 'boolean') return { status: 400, jsonBody: { error: 'evalParticipant must be true or false' } };
+        if (body.evalParticipant && !evalSearchEnabled()) {
+          return { status: 409, jsonBody: { error: 'eval_search is off on this server (EVAL_SEARCH_ENABLED), so no key can be marked' } };
+        }
+        const was = (record.evalParticipantAt ?? 0) > 0;
+        const updated = await setAgentKeyEvalParticipant(record, body.evalParticipant, auth.userId);
+        logAccess({
+          ...auditActor(auth.session),
+          operation: 'policy.agent_key.eval_participant',
+          resource: `key:${keyId}`,
+          result: 'allowed',
+          reason: body.evalParticipant ? 'marked for an index evaluation' : 'mark cleared',
+          source: 'http',
+          before: auditSnapshot({ owner: record.userEmail, evalParticipant: was }),
+          after: auditSnapshot({ owner: record.userEmail, evalParticipant: body.evalParticipant }),
+        });
+        return { status: 200, jsonBody: { ok: true, ...publicAgentKey(updated) } };
+      }
+
       const isOwner = record.userId === auth.userId;
       let isAdmin = false;
       if (!isOwner) {
@@ -94,10 +135,6 @@ async function manageAgentKeys(request: HttpRequest, context: InvocationContext)
         }
       }
 
-      const body = (await request.json().catch(() => null)) as {
-        label?: unknown; services?: unknown; readOnlyServices?: unknown; allowedSites?: unknown;
-      } | null;
-      if (!body || typeof body !== 'object') return { status: 400, jsonBody: { error: 'JSON body required' } };
       if (body.label === undefined && body.services === undefined && body.readOnlyServices === undefined && body.allowedSites === undefined) {
         return { status: 400, jsonBody: { error: 'Provide label, services, readOnlyServices and/or allowedSites' } };
       }

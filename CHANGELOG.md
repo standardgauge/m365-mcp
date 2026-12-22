@@ -79,7 +79,15 @@ forward on its image alone.
   site's report on `status` for an administrator. A `status` answer carrying
   `indexLoading` on a mailbox, or as anything but `true`, is read as
   unavailable ([docs/search-by-meaning.md](docs/search-by-meaning.md#when-the-answer-is-by-keyword)).
-
+- `eval_search`, off by default behind `EVAL_SEARCH_ENABLED`, for a
+  short-lived evaluation of a search index only. It runs the
+  `search_by_meaning` path with no keyword search, tags on or off per
+  question with `useTags`, and an empty answer with `noAnswerReason` when the
+  index can't help. It is offered only to an agent key a Global
+  Administrator marks for the evaluation's participant (**Admin → Agent
+  Keys**, `PATCH /api/manage/agent-keys` with `{ evalParticipant }`). The
+  index is asked with this server's managed identity; the key never leaves
+  this server ([docs/eval-search.md](docs/eval-search.md)).
 - `search_by_meaning` shows the caller's own mailbox's coverage and
   first-pass state beside its age, as the index's `find` reports them under
   contract 7.0.0, in `index.mailbox`, and names any searched partition whose

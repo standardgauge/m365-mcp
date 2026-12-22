@@ -22,7 +22,7 @@ function key(keyId: string, label: string, userEmail: string, policy: KeyPolicy)
 
 const OTHERS_KEY = key('k1', 'their-agent', 'someone@fabrikam.com', { services: ['mail', 'sharepoint'], readOnlyServices: ['mail'], allowedSites: [FINANCE, LEGAL] });
 
-function server(opts: { tenant?: Partial<TenantPolicy>; keys?: ReturnType<typeof key>[] } = {}): Call[] {
+function server(opts: { tenant?: Partial<TenantPolicy>; keys?: Array<ReturnType<typeof key> & { evalParticipant?: boolean }>; evalSearchEnabled?: boolean } = {}): Call[] {
   let tenant: TenantPolicy = { ...TENANT, ...opts.tenant };
   return stubFetch(({ method, url, body }) => {
     if (url === '/api/manage/agent-key-policy' && method === 'GET') return { body: tenant };
@@ -30,7 +30,7 @@ function server(opts: { tenant?: Partial<TenantPolicy>; keys?: ReturnType<typeof
       tenant = { ...tenant, ...(body as Partial<TenantPolicy>) };
       return { body: tenant };
     }
-    if (url === '/api/manage/agent-keys?all=true') return { body: { keys: opts.keys ?? [] } };
+    if (url === '/api/manage/agent-keys?all=true') return { body: { keys: opts.keys ?? [], ...(opts.evalSearchEnabled !== undefined ? { evalSearchEnabled: opts.evalSearchEnabled } : {}) } };
     if (url.startsWith('/api/manage/agent-keys?keyId=') && (method === 'PATCH' || method === 'DELETE')) return { body: {} };
     return undefined;
   });
@@ -138,5 +138,38 @@ describe("AgentKeyPolicy: another user's key", () => {
     await user.click(within(dialog).getByRole('button', { name: 'Revoke' }));
     await waitFor(() => expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.url)).toEqual(['/api/manage/agent-keys?keyId=k1']));
     expect(await screen.findByText('Revoked “their-agent” (someone@fabrikam.com).')).toBeInTheDocument();
+  });
+});
+
+describe('AgentKeyPolicy: the index evaluation mark', () => {
+  it('shows nothing about it while eval_search is off and no key carries the mark', async () => {
+    server({ keys: [OTHERS_KEY], evalSearchEnabled: false });
+    renderPolicy();
+    await screen.findByText('their-agent');
+    expect(screen.queryByText('Evaluation')).not.toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: /^Evaluation participant/ })).not.toBeInTheDocument();
+  });
+
+  it('marks a key for the evaluation\'s participant, alone, while eval_search is on', async () => {
+    const user = userEvent.setup();
+    const calls = server({ keys: [OTHERS_KEY], evalSearchEnabled: true });
+    renderPolicy();
+    await user.click(await screen.findByRole('checkbox', { name: 'Evaluation participant: their-agent' }));
+    await waitFor(() => expect(calls.find((c) => c.method === 'PATCH')).toEqual({
+      method: 'PATCH', url: '/api/manage/agent-keys?keyId=k1', body: { evalParticipant: true },
+    }));
+    expect(await screen.findByText(/Marked “their-agent” \(someone@fabrikam.com\) for the index evaluation/)).toBeInTheDocument();
+  });
+
+  it('still lets a mark be cleared after eval_search is turned off, and offers no new one', async () => {
+    const user = userEvent.setup();
+    const other = key('k2', 'second-agent', 'other@fabrikam.com', { services: ['mail'], readOnlyServices: [], allowedSites: [] });
+    const calls = server({ keys: [{ ...OTHERS_KEY, evalParticipant: true }, other], evalSearchEnabled: false });
+    renderPolicy();
+    expect(await screen.findByRole('checkbox', { name: 'Evaluation participant: second-agent' })).toBeDisabled();
+    const marked = screen.getByRole('checkbox', { name: 'Evaluation participant: their-agent' });
+    expect(marked).toBeChecked();
+    await user.click(marked);
+    await waitFor(() => expect(calls.find((c) => c.method === 'PATCH')?.body).toEqual({ evalParticipant: false }));
   });
 });

@@ -24,6 +24,8 @@ passage in each result comes from that read, never from the backend.
 | `SEARCH_BY_MEANING_INDEX_IDENTITY_CLIENT_ID` | Optional. A user-assigned managed identity to call the index with. Unset uses the system-assigned identity. |
 
 Tags have settings of their own, off by default: see [tags](search-by-meaning-tags.md).
+For a short-lived evaluation of an index, [`eval_search`](eval-search.md) runs
+the same path without keyword search, for one marked agent key.
 
 The tool spans two services. It is listed when either mail or SharePoint is on
 for the tenant, for the person and for the agent key, and hidden when neither

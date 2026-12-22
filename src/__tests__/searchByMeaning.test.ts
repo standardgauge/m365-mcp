@@ -1278,3 +1278,134 @@ describe('deny-list tiers', () => {
     expect(await denyListTier(TENANT, USER, 'sharepoint', '/Other')).toBe('unavailable');
   });
 });
+
+describe('eval_search: the same path, asked of the index alone', () => {
+  const evalAsk = (args: Record<string, unknown> = {}, over: Partial<MeaningContext> = {}) =>
+    searchByMeaning({ question: QUESTION, ...args }, ctx({ mode: 'eval_search', ...over }));
+
+  it('runs no keyword search, and every result was found by meaning and read live', async () => {
+    mockSearchMail.mockResolvedValue({ messages: [{ id: 'm2' }] });
+    fileSearchHits = [{ site: SITE_B, drive: 'drive-1', id: 'f2' }];
+    backendFinds([mailHit('m1', 1), fileHit(SITE_A, 'f1', 2)]);
+    const answer = await evalAsk();
+    expect(mockSearchMail).not.toHaveBeenCalled();
+    expect(searchPosts).toEqual([]);
+    expect(answer.answeredBy).toBe('meaning');
+    expect(ids(answer)).toEqual(['m1', 'f1']);
+    expect(answer.results.every((r) => r.foundBy.length === 1 && r.foundBy[0] === 'meaning')).toBe(true);
+    expect(reads).toEqual(expect.arrayContaining(['/me/messages/m1', `/sites/${SITE_A}/drives/drive-1/items/f1`]));
+    expect(answer.keywordOnlyReason).toBeUndefined();
+  });
+
+  it('asks find with the partitions from the session, as search_by_meaning does', async () => {
+    const agentKey = { keyId: 'k1', label: 'agent', evalParticipant: true as const, policy: { services: ['mail', 'sharepoint'], readOnlyServices: [], allowedSites: [{ id: SITE_B, name: 'B' }] } };
+    backendFinds([fileHit(SITE_A, 'f1', 1), fileHit(SITE_B, 'f2', 2)]);
+    const answer = await evalAsk({}, { session: { tenantId: TENANT, userId: USER, email: 'user@fabrikam.com', agentKey } });
+    expect(backend.finds[0].partitions).toEqual([MAILBOX, siteP(SITE_B)]);
+    expect(ids(answer)).toEqual(['f2']);
+    expect(reads.some((r) => r.includes('/items/f1'))).toBe(false);
+  });
+
+  it('returns at most 8', async () => {
+    for (let i = 0; i < 20; i++) {
+      messages.set(`x${i}`, { folder: 'inbox', subject: `S${i}`, from: `p${i}@fabrikam.com`, conversationId: `t${i}`, receivedDateTime: '2026-12-10T09:00:00Z', body: 'identity' });
+    }
+    backendFinds(Array.from({ length: 20 }, (_, i) => mailHit(`x${i}`, i + 1)));
+    const answer = await evalAsk();
+    expect(answer.count).toBe(8);
+  });
+
+  describe('drops what the caller can no longer open, between one question and the next', () => {
+    it('a folder made restricted mid-run', async () => {
+      backendFinds([mailHit('m1', 1)]);
+      expect(ids(await evalAsk())).toEqual(['m1']);
+      folders.set('restricted', 'Restricted');
+      messages.get('m1')!.folder = 'restricted';
+      process.env.DEFAULT_MAIL_DENY_FOLDERS = 'Restricted';
+      const answer = await evalAsk();
+      expect(answer.results).toEqual([]);
+      expectNoTrace(answer, 'm1');
+    });
+
+    it('a file whose permissions changed', async () => {
+      backendFinds([fileHit(SITE_A, 'f1', 1)]);
+      expect(ids(await evalAsk())).toEqual(['f1']);
+      failures.set(`/sites/${SITE_A}/drives/drive-1/items/f1`, 403);
+      const answer = await evalAsk();
+      expect(answer.results).toEqual([]);
+      expectNoTrace(answer, 'f1');
+    });
+
+    it('an item given a blocked label', async () => {
+      backendFinds([fileHit(SITE_A, 'f1', 1)]);
+      expect(ids(await evalAsk())).toEqual(['f1']);
+      mockLoadLabels.mockResolvedValue(new Set([ADMIN_LABEL]));
+      mockAdminLabels.mockResolvedValue(new Set([ADMIN_LABEL]));
+      files.get('f1')!.label = ADMIN_LABEL;
+      const answer = await evalAsk();
+      expect(answer.results).toEqual([]);
+      expectNoTrace(answer, 'f1');
+    });
+  });
+
+  it('a download that stalls past the deadline is cancelled, as for search_by_meaning', async () => {
+    setLiveReadTimeoutForTests(30);
+    failures.set(`/sites/${SITE_A}/drives/drive-1/items/f1/content`, 'hang');
+    backendFinds([fileHit(SITE_A, 'f1', 1)]);
+    const answer = await evalAsk();
+    expect(answer.results).toEqual([]);
+    expect(answer.mayBeIncomplete).toBe(true);
+    expect(requestSignals.filter((r) => r.path.includes('/items/f1')).every((r) => r.signal.aborted)).toBe(true);
+  });
+
+  it.each([
+    ['the backend is down', (): void => { backend.outcome = { ok: false, fallback: 'unavailable' }; }, 'unavailable'],
+    ['nothing is enrolled', (): void => { enrolledMailbox = false; enrolledSites = []; }, 'nothing_indexed'],
+  ])('when %s: an empty answer with the reason, never a keyword one', async (_name, arrange, reason) => {
+    mockSearchMail.mockResolvedValue({ messages: [{ id: 'm1' }] });
+    fileSearchHits = [{ site: SITE_A, drive: 'drive-1', id: 'f1' }];
+    arrange();
+    const answer = await evalAsk();
+    expect(answer).toMatchObject({ results: [], count: 0, answeredBy: 'none', noAnswerReason: reason });
+    expect(answer.keywordOnlyReason).toBeUndefined();
+    expect(mockSearchMail).not.toHaveBeenCalled();
+    expect(reads).toEqual([]);
+  });
+
+  describe('tags, on or off by the caller', () => {
+    const tagsOn = { tags: { location: null } };
+
+    it('off unless asked for: no tag list read and no tag numbers sent, even with tags on', async () => {
+      backendFinds([mailHit('m1', 1)]);
+      const answer = await evalAsk({}, tagsOn);
+      expect(answer.tags).toBeUndefined();
+      expect(backend.finds[0]).not.toHaveProperty('boostTags');
+      expect(backend.finds[0]).not.toHaveProperty('filterTags');
+    });
+
+    it('used when asked for with tags on', async () => {
+      backendFinds([mailHit('m1', 1)]);
+      const answer = await evalAsk({ useTags: true }, tagsOn);
+      // No list is configured, so the read is unavailable; what matters is that tags ran.
+      expect(answer.tags).toEqual({ recognised: [], filteredBy: [], notRecognised: [] });
+    });
+
+    it.each([
+      ['useTags with tags off on this server', { useTags: true }, {}],
+      ['tag names without useTags', { tags: ['Fabrikam'] }, tagsOn],
+      ['a useTags that isn\'t true or false', { useTags: 'yes' }, tagsOn],
+    ])('refuses %s', async (_name, args, over) => {
+      await expect(evalAsk(args, over)).rejects.toMatchObject({ code: 'bad_argument' });
+      expect(backend.finds).toEqual([]);
+    });
+  });
+
+  it('audits a refused hit under eval_search, never the question', async () => {
+    failures.set(`/sites/${SITE_A}/drives/drive-1/items/f1`, 403);
+    backendFinds([fileHit(SITE_A, 'f1', 1)]);
+    await evalAsk();
+    const rows = mockLogAccess.mock.calls.map((c) => c[0] as { operation: string });
+    expect(rows.map((r) => r.operation)).toEqual(['eval_search']);
+    expect(JSON.stringify(rows)).not.toContain('Fabrikam about');
+  });
+});

@@ -10,6 +10,9 @@
  *   - GET lists the caller's own keys; ?all=true needs Global Administrator
  *   - DELETE revokes an own key (row marked, session deleted, audited); a
  *     non-admin cannot revoke someone else's; an admin can
+ *   - PATCH { evalParticipant } marks a key for an index evaluation's
+ *     participant: Global Administrator only, the owner included; alone;
+ *     needs EVAL_SEARCH_ENABLED to mark, never to clear; audited
  *   - policy GET is open to any console user; POST needs Global Administrator,
  *     merges fields, validates service names, and audits before/after
  */
@@ -42,6 +45,7 @@ const mockDeleteReminder = jest.fn<(s: UserSession, id: string) => Promise<void>
 const mockSetReminder = jest.fn<(r: AgentKeyRecord, id: string) => Promise<void>>();
 const mockGetSessionByStorageKey = jest.fn<(k: string) => Promise<UserSession | undefined>>();
 const mockClearKeyDeny = jest.fn<(keyId: string) => Promise<void>>();
+const mockSetEval = jest.fn<(r: AgentKeyRecord, marked: boolean, by: string) => Promise<AgentKeyRecord>>();
 
 jest.mock('../services/authMiddleware.js', () => ({
   authenticateConsoleRequest: () => mockConsoleAuth(),
@@ -85,6 +89,7 @@ jest.mock('../services/agentKeys.js', () => ({
   getTenantAgentKeyPolicy: () => mockGetPolicy(),
   setTenantAgentKeyPolicy: (t: unknown, p: unknown) => mockSetPolicy(t as string, p as TenantAgentKeyPolicy),
   setAgentKeyReminder: (r: unknown, id: unknown) => mockSetReminder(r as AgentKeyRecord, id as string),
+  setAgentKeyEvalParticipant: (r: unknown, m: unknown, by: unknown) => mockSetEval(r as AgentKeyRecord, m as boolean, by as string),
 }));
 jest.mock('../services/denyList.js', () => ({
   clearAgentKeyDenyEntries: (k: unknown) => mockClearKeyDeny(k as string),
@@ -150,6 +155,12 @@ beforeEach(() => {
   mockDeleteReminder.mockResolvedValue();
   mockSetReminder.mockResolvedValue();
   mockGetSessionByStorageKey.mockResolvedValue({ ...SESSION, kind: 'client', sessionToken: '', _storageKey: 'minted-row' } as UserSession);
+  mockSetEval.mockImplementation(async (r, marked, by) => ({ ...r, evalParticipantAt: marked ? 5 : 0, evalParticipantBy: by }));
+  delete process.env.EVAL_SEARCH_ENABLED;
+});
+
+afterAll(() => {
+  delete process.env.EVAL_SEARCH_ENABLED;
 });
 
 describe('console-only', () => {
@@ -352,6 +363,62 @@ describe('PATCH /api/manage/agent-keys', () => {
     mockFindKey.mockResolvedValue(rec({ revokedAt: 5 }));
     r = await keys(req('PATCH', { label: 'x' }, { keyId: 'k1' }), ctx);
     expect(r.status).toBe(409);
+  });
+});
+
+describe('PATCH /api/manage/agent-keys { evalParticipant }', () => {
+  const mark = (body: Record<string, unknown>) => keys(req('PATCH', body, { keyId: 'k1' }), ctx);
+
+  beforeEach(() => {
+    process.env.EVAL_SEARCH_ENABLED = 'true';
+  });
+
+  it('lets a Global Administrator mark a key, and audits it', async () => {
+    mockIsAdmin.mockResolvedValue(true);
+    const r = await mark({ evalParticipant: true });
+    expect(r.status).toBe(200);
+    expect(r.jsonBody).toMatchObject({ ok: true, keyId: 'k1', evalParticipant: true });
+    expect(mockSetEval).toHaveBeenCalledWith(expect.objectContaining({ keyId: 'k1' }), true, USER);
+    expect(mockUpdateKey).not.toHaveBeenCalled();
+    expect(mockLogAccess).toHaveBeenCalledWith(expect.objectContaining({ operation: 'policy.agent_key.eval_participant', resource: 'key:k1', result: 'allowed' }));
+  });
+
+  it('refuses the key\'s own owner, who isn\'t an administrator', async () => {
+    const r = await mark({ evalParticipant: true });
+    expect(r.status).toBe(403);
+    expect(mockSetEval).not.toHaveBeenCalled();
+    expect(mockAuditAdminRefusal).toHaveBeenCalledWith('policy.agent_key.eval_participant', 'key:k1');
+  });
+
+  it('takes the mark on its own, as true or false', async () => {
+    mockIsAdmin.mockResolvedValue(true);
+    expect((await mark({ evalParticipant: true, services: ['mail', 'sharepoint', 'calendar'] })).status).toBe(400);
+    expect((await mark({ evalParticipant: 'yes' })).status).toBe(400);
+    expect(mockSetEval).not.toHaveBeenCalled();
+  });
+
+  it('marks nothing while eval_search is off, and still clears', async () => {
+    mockIsAdmin.mockResolvedValue(true);
+    delete process.env.EVAL_SEARCH_ENABLED;
+    expect((await mark({ evalParticipant: true })).status).toBe(409);
+    expect(mockSetEval).not.toHaveBeenCalled();
+    mockFindKey.mockResolvedValue(rec({ evalParticipantAt: 5 }));
+    const r = await mark({ evalParticipant: false });
+    expect(r.status).toBe(200);
+    expect(r.jsonBody).toMatchObject({ evalParticipant: false });
+    expect(mockSetEval).toHaveBeenCalledWith(expect.anything(), false, USER);
+  });
+
+  it('refuses a revoked key', async () => {
+    mockIsAdmin.mockResolvedValue(true);
+    mockFindKey.mockResolvedValue(rec({ revokedAt: 9 }));
+    expect((await mark({ evalParticipant: true })).status).toBe(409);
+  });
+
+  it('tells the administrators\' list whether eval_search is on, and nobody else', async () => {
+    mockIsAdmin.mockResolvedValue(true);
+    expect((await keys(req('GET', undefined, { all: 'true' }), ctx)).jsonBody).toMatchObject({ evalSearchEnabled: true });
+    expect((await keys(req('GET'), ctx)).jsonBody).not.toHaveProperty('evalSearchEnabled');
   });
 });
 
