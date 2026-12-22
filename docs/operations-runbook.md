@@ -651,14 +651,12 @@ A confirmed address gets the test mail within a minute or two. For an address
 that has not been confirmed the request is refused with `There are no valid
 receivers in the request`, and nothing is sent.
 
-If the code expired, remove the address from the group and add it again. Azure
-then sends a new message with a new code:
-
-```bash
-az monitor action-group update -g "$RG" -n "<action group>" --remove-action "<receiver name>"
-az monitor action-group update -g "$RG" -n "<action group>" \
-  --add-action email "<receiver name>" "<address>"
-```
+If the code expired, open the action group in the portal and select **Resend**.
+Azure mails a new code, and the receiver stays exactly as it was. Don't remove
+the address and add it back to get a new code: the re-added receiver loses any
+setting you don't repeat, such as the common alert schema, and if the add fails
+the group is left without that address. There is no command-line resend, so
+this step is in the portal.
 
 An alert that fired before the address was confirmed is not sent again.
 
