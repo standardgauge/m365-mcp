@@ -368,19 +368,35 @@ the loop sends the update again as replacing that one. A walk pinned to a
 version carries exactly that version. A list that can't be read whole writes
 nothing that work; the check pass still runs.
 
-The protocol has a call for a pinned walk whose list this side has lost
-(`pinned_list_lost`), and the loop never makes it. A mailbox write carries no
-entries, below, so the pinned version's entries are always at hand, even after
-a restart. The call is needed once a write carries entries read from the list,
-which only a site's would.
+**Re-reading after a stale refusal.** The list may have changed between the
+read at the start of the work and the refusal. So the loop reads it again
+before it answers, and the replacement, and the page it rides on, describe the
+list as it reads now. A list that can't be read whole the second time ends the
+work. A refusal that names a wait is answered after the wait, while the hold
+leaves time for it; otherwise the work ends and the loop backs off.
 
-**A mailbox write carries no tag entries.** Each write is meant to carry the
-entries its partition's holder can open, for name matching. A mailbox's holder
-is a person, and the grant reads only their mail: it can't open the list, so
-the sync copy can't tell which entries that person may open. Rather than guess,
-the loop sends none. That never widens what a person's mail is matched
-against. It means mail isn't tagged by name until a way to learn each
-person's entries is decided.
+**The list kept for a pinned walk.** A walk pinned to a version tags every
+item with that version's entries, even after the list has changed. The loop
+keeps the entries of the last four versions the index accepted from it, in
+memory only. A pinned work whose version isn't among them, after a restart or
+once four newer versions have been accepted, is read back from the list only
+when the list still reads as that version. When it doesn't, the loop sends
+`pinned_list_lost` under the work and writes nothing; the index cuts that
+walk short. A list that changed since the version the index last accepted
+still rides on the pinned work's first write as an update. The writes go on
+carrying the pinned version, and the new version is kept for a later walk
+pinned to it.
+
+**A mailbox write carries the whole list.** Each write carries the entries
+its items are matched against by name. A mailbox's holder is a person, and the
+grant reads only their mail: it can't open the list, so the sync copy can't
+tell which entries that person may open. Mail is matched against every entry
+on the list, as the sync copy reads it. The index stores only an entry's
+number, and a question can filter only by entries the asker can open. The cost
+of that choice: the index's database records that a person's mail mentions a
+name whose entry they can't open, which an administrator of that database
+could read. Nobody's sign-in gets a wider permission for it. A site's write
+carries no entries yet ([below](#a-chosen-sites-work)).
 
 ## A chosen site's work
 
@@ -420,8 +436,9 @@ of the person's folders, read with the sync copy's own site identity
   the site on this one.
 - **No presence check yet.** There is no listing of a site's recent files, so
   a site's weekly presence check isn't answered and stays due.
-- **No tag entries.** A site's write carries none, like a mailbox's, and no
-  library column text.
+- **No tag entries.** A site's write carries none, unlike a mailbox's, and no
+  library column text. So a site's pinned walk needs no list kept for it, and
+  never reports one lost.
 
 ## Settings
 
@@ -484,19 +501,20 @@ sits behind a grant (the folder list, change feed, batch read and batch
 check, and the presence listing) answered by a double over the kit's
 synthetic fixture, and the asks to check now are kept in memory instead of in
 `IndexCheckAsks`; a chosen site is answered by the same double, through the
-work's site reader. 30 of the 36 cases pass, among them a list of 45 to check
+work's site reader. 32 of the 36 cases pass, among them a list of 45 to check
 answered in three calls, the weekly presence check, the policy revision sent
 before `due`, `check_now` split into calls of 200 and sent again after a
 passing refusal, files written under their own drive when two drives of a site
-hold the same id, and a site's ended grant. The other 6 are listed in the test
+hold the same id, a site's ended grant, the list read again after a stale
+refusal, and a pinned walk tagged with its kept list that reports the list lost
+after a restart. The other 4 are listed in the test
 with the reason each fails, and run as expected failures, so one that starts
 passing has to come off the list:
 
-- A write carries no tag entries (see Tags), a site's included. That fails the
-  case on the entries a holder can open, the case on reading the list again
-  after a stale refusal, which also resends the list read at the start of the
-  work, and the pinned walk case, since no list is kept for a pinned version
-  and `pinned_list_lost` is never sent.
+- A mailbox write carries the whole list (see Tags), and a site's none. The
+  case on the entries a holder can open expects only the entries the mailbox's
+  person can open, which this contract version still says. It changes when the
+  index's contract says what was decided for mail.
 - The batch read reads no library column, so a file's write carries no column
   text.
 - A handle the change feed didn't issue for that source is refused as

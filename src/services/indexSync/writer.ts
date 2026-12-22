@@ -455,9 +455,9 @@ export class WriterClient {
   }
 
   /**
-   * The pinned version's list is gone and can't be read back. No caller in this build: a mailbox
-   * write carries no entries, so the pinned version's entries are always at hand (work.ts,
-   * prepareTags). Kept for site work, whose writes carry the entries read from the list.
+   * The pinned version's list is gone and can't be read back: the loop doesn't keep it (a restart,
+   * or a version older than those kept) and the list reads as another version now (work.ts,
+   * prepareTags).
    */
   pinnedListLost(fields: WorkFields, pinned: TagVersion): Promise<Outcome<Record<string, never>>> {
     return this.call('pinned_list_lost', { ...fields, pinned }, () => ({}));

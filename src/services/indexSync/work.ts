@@ -31,7 +31,10 @@
  *     is no different: the index lists the cursors stored during the walk
  *     pinned to the same version, so a pinned walk longer than one hold
  *     carries on from them in the next work, and only a folder with none is
- *     walked from the start.
+ *     walked from the start. Its writes carry the pinned version's list, kept
+ *     from when the index accepted it; a pinned version whose list is gone
+ *     and can't be read back is reported with `pinned_list_lost`, and nothing
+ *     is written.
  *  6. When the index marked the work due its weekly presence check, up to 20
  *     items that changed between an hour and 30 days ago, that policy allows
  *     and that have text go to the index as `presence`, which answers which
@@ -55,7 +58,7 @@ import { GrantRefused } from '../indexGrants/config.js';
 import type { CheckOutcome, ReadOutcome } from '../indexBatch.js';
 import { SiteRefused } from '../siteIndex/config.js';
 import type { SwitchState, WalkScope, WalkVerdict } from './control.js';
-import { mailboxEntries, type SyncTagRead, type TagState } from './tags.js';
+import { entriesFor, keepVersion, pinnedEntries, type SyncTagRead, type TagState } from './tags.js';
 import type { CheckAskQueue } from './checkNow.js';
 import {
   isTryLater,
@@ -69,6 +72,7 @@ import {
   type PartitionRef,
   type SourceRef,
   type TagListOnWrite,
+  type TagVersion,
   type Work,
   type WorkFields,
   type WriteItem,
@@ -469,37 +473,46 @@ class WorkRun {
 
   // ── 5. The walk ──
 
-  /** The tags a write carries, and the list update the first write carries when the list changed. */
-  private prepareTags(): boolean {
+  /**
+   * The tags a write carries, and the list update the first write carries when the list changed.
+   * `unavailable` when the list couldn't be read whole; `lost` when the work is pinned to a version
+   * whose list the loop no longer keeps and can't read back.
+   */
+  private prepareTags(): 'ready' | 'unavailable' | 'lost' {
     const read = this.tagRead;
+    if (read.kind === 'unavailable') return 'unavailable';
+    const pinned = this.work.pinned;
+    const last = this.tagState.lastAccepted;
+    // Pinned work too: a list that changed since the version the index last accepted rides on the
+    // first write, while every write in the walk still carries the pinned version.
+    const owed = read.kind === 'list' && last?.digest !== read.digest;
+    this.listUpdate = owed ? read.update(last) : null;
+    if (pinned) {
+      // A site write carries no entries, so a site's pinned walk needs no list kept for it.
+      const entries = this.work.partition.kind === 'site' ? [] : pinnedEntries(this.tagState, pinned, read);
+      if (entries === null) return 'lost';
+      this.tags = { version: pinned, entries: entriesFor(this.work.partition, entries) };
+      return 'ready';
+    }
     if (read.kind === 'off') {
       this.tags = null;
-      return true;
+      return 'ready';
     }
-    if (read.kind === 'unavailable') return false;
-    const pinned = this.work.pinned;
-    if (pinned) {
-      // A pinned walk carries exactly the pinned version. A mailbox's entries are none whatever
-      // the version, so the pinned version's entries are always at hand and can't be lost: there is
-      // no case for pinned_list_lost here. It is needed once a write carries entries read from the
-      // list, which only a site's would.
-      this.tags = { version: pinned, entries: mailboxEntries() };
-      this.listUpdate = null;
-      return true;
-    }
-    const last = this.tagState.lastAccepted;
-    if (last && last.digest === read.digest) {
-      this.tags = { version: last, entries: mailboxEntries() };
-      this.listUpdate = null;
-    } else {
-      this.tags = { version: null, entries: mailboxEntries() };
-      this.listUpdate = read.update(last);
-    }
-    return true;
+    this.tags = { version: owed ? null : last, entries: entriesFor(this.work.partition, read.entries) };
+    return 'ready';
+  }
+
+  /** The pinned version's list is gone: the index cuts the walk pinned to it short, and nothing is written. */
+  private async pinnedListLost(pinned: TagVersion): Promise<never> {
+    await this.step();
+    await this.expect(await this.deps.writer.pinnedListLost(this.fields, pinned), 'pinned_list_lost');
+    throw new Halt({ outcome: 'dropped', why: 'pinned_list_lost' });
   }
 
   private async walk(folders: readonly string[]): Promise<void> {
-    if (!this.prepareTags()) return;
+    const ready = this.prepareTags();
+    if (ready === 'unavailable') return;
+    if (ready === 'lost' && this.work.pinned) await this.pinnedListLost(this.work.pinned);
     // For pinned work these are the cursors stored during the walk pinned to the same version: a
     // walk longer than one hold carries on from where the last accepted page left it.
     const cursors = new Map(this.work.cursors.map((c) => [sourceKey(c.source), c.cursor]));
@@ -678,7 +691,7 @@ class WorkRun {
     for (let attempt = 0; ; attempt++) {
       await this.step();
       const sent = await this.deps.writer.write(this.fields, { ...page, tags: this.tags, ...(this.listUpdate ? { listUpdate: this.listUpdate } : {}) });
-      if (!sent.ok && 'refusal' in sent && sent.refusal.code === 'tag_list_stale' && this.tagRead.kind === 'list' && !this.work.pinned) {
+      if (!sent.ok && 'refusal' in sent && sent.refusal.code === 'tag_list_stale' && this.tagRead.kind === 'list') {
         // The index holds another newest version: send the list again as replacing that one, before anything else.
         // Kept for the next work too, so a stale refusal that ends this one isn't met again there.
         this.tagState.lastAccepted = sent.refusal.newest ?? null;
@@ -687,8 +700,13 @@ class WorkRun {
           // leaves time, and otherwise the work ends and the loop backs off for it.
           const wait = retryAfterMs(sent);
           if (wait === null || this.deps.now() + wait < this.deadline) {
-            this.prepareTags();
             if (wait !== null) await this.deps.sleep(wait);
+            // The list may have changed since the work read it: the replacement is the list as it reads now.
+            await this.step();
+            this.tagRead = await this.deps.readTags();
+            const ready = this.prepareTags();
+            if (ready === 'unavailable') throw new Halt({ outcome: 'dropped', why: 'tags:unavailable' });
+            if (ready === 'lost' && this.work.pinned) await this.pinnedListLost(this.work.pinned);
             continue;
           }
         }
@@ -696,7 +714,9 @@ class WorkRun {
       const result = await this.expect(sent, 'write');
       if (this.listUpdate && result.tagList) {
         this.tagState.lastAccepted = result.tagList;
-        this.tags = { version: result.tagList, entries: mailboxEntries() };
+        if (this.tagRead.kind === 'list') keepVersion(this.tagState, result.tagList, this.tagRead.entries);
+        // A pinned walk goes on at its pinned version; other work writes at the one the index gave.
+        if (this.tags && !this.work.pinned) this.tags = { ...this.tags, version: result.tagList };
         this.listUpdate = null;
       }
       this.written += result.written;

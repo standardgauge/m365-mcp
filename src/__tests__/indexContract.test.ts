@@ -457,13 +457,10 @@ async function makeSide(fixture: Fixture): Promise<McpSide> {
  * The m365-mcp cases this build doesn't pass, each with why. They run as
  * expected failures, so one that starts passing fails until it comes off.
  */
-const NO_ENTRIES = 'a mailbox write carries no tag entries until it is decided how to learn which entries a person can open, and a site write carries none either';
 const NOT_YET: ReadonlyMap<string, string> = new Map<string, string>([
   ['never follows a handle it did not issue for that grant and that folder or drive: another source\'s, another grant\'s, or a URL', 'the change feed refuses a handle it did not issue as invalid, and the loop then walks that source from the start, which writes it'],
-  ['sends with each write the tag list its grant\'s holder can open, and a rename keeps the number', NO_ENTRIES],
-  ['after a stale refusal reads the list again and sends it as replacing the newest version the index named, before any other write', `the replacement describes the list read at the start of the work, not a new read; and ${NO_ENTRIES}`],
+  ['sends with each write the tag list its grant\'s holder can open, and a rename keeps the number', 'a mailbox write carries the whole list, as decided for mail, where this version of the case expects only the entries the person can open; and a site write carries none'],
   ['sends the text of the library columns named for tags with files, and none with mail', 'the batch read reads no library column, so a file\'s write carries none'],
-  ['walks pinned work from the start where no cursor is listed and carries on from one that is, with the list kept for its version, and says the list is lost when it can\'t read that version back', `no list is kept for a pinned version, so pinned_list_lost is never sent; and ${NO_ENTRIES}`],
   ['reads the newest record number from status when it shows the opt-in screen and sends that number when the person agrees, however the record has grown since; after a refusal for good it sends nothing until the screen is shown again, which reads the number again', 'the opt-in screen is the answering copy\'s console, not the sync loop, and is not wired to this harness'],
 ]);
 
