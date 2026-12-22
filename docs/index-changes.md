@@ -124,7 +124,10 @@ There are two kinds:
   `entra_<object id>`, written in one transaction with the credential, so two
   administrators issuing for the same identity at once get one credential and
   the other is refused. Once that credential is revoked, the next issue takes
-  the reservation over.
+  the reservation over. An issue is also refused while any live credential
+  from before reservations names the identity, one or several: two such rows
+  stay ambiguous, and authentication refuses them, until an administrator
+  revokes them.
 - **A signing secret that expires**, for anything else. Issued for 1 to 365
   days (90 by default) and shown once. Nothing stores it: it is derived from
   `MCP_SESSION_HMAC_KEY`, the credential's id and a salt on its row, so

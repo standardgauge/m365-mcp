@@ -198,9 +198,10 @@ export async function issueSystem(input: IssueInput): Promise<{ system: SystemCr
   let secret: string | null = null;
   if (a.kind === 'entra' && typeof a.objectId === 'string' && OBJECT_ID.test(a.objectId.toLowerCase())) {
     // One live credential per identity, so a token always names exactly one.
-    // This read only refuses early, and catches a row issued before
-    // reservations; the reservation is what holds it.
-    if (await systemForObjectId(tenantId, a.objectId)) return null;
+    // This read only refuses early, and catches rows issued before
+    // reservations, including two left live by the race they replace; the
+    // reservation is what holds it. Any live match refuses, not only one.
+    if ((await liveSystemsForObjectId(tenantId, a.objectId)).length > 0) return null;
     entity = { ...base, authKind: 'entra', objectId: a.objectId.toLowerCase() };
     if (!(await createReserved(tenantId, entity))) return null;
     const system = viewOf(entity);
@@ -295,9 +296,14 @@ export async function loadSystem(tenantIdIn: string | undefined, systemId: strin
   return { system, secret: system.auth.kind === 'secret' ? secretFor(systemId, e.salt as string) : null };
 }
 
+/** Every live credential issued to an Entra object id. More than one only for rows issued before reservations. */
+async function liveSystemsForObjectId(tenantIdIn: string | undefined, objectId: string): Promise<SystemCredential[]> {
+  const id = objectId.toLowerCase();
+  return (await listSystems(tenantIdIn)).filter((s) => s.revokedAt === null && s.auth.kind === 'entra' && s.auth.objectId === id);
+}
+
 /** The credential an Entra token's object id belongs to, or null. More than one live match is none: ambiguous. */
 export async function systemForObjectId(tenantIdIn: string | undefined, objectId: string): Promise<SystemCredential | null> {
-  const id = objectId.toLowerCase();
-  const matches = (await listSystems(tenantIdIn)).filter((s) => s.revokedAt === null && s.auth.kind === 'entra' && s.auth.objectId === id);
+  const matches = await liveSystemsForObjectId(tenantIdIn, objectId);
   return matches.length === 1 ? matches[0] : null;
 }

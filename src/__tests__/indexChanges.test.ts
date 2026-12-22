@@ -531,6 +531,23 @@ describe('an Entra app-only token', () => {
     expect(await issue('fourth')).toBeNull();
   });
 
+  it('is refused, writing nothing, for an identity two rows from before reservations already hold', async () => {
+    // The state the pre-reservation race could leave: two live rows, no reservation.
+    await issueSystem({ name: 'legacy one', limits: ALL, auth: { kind: 'entra', objectId: OTHER }, createdBy: 'a' });
+    const rows = memoryTables.table('IndexChangeSystems');
+    const [legacy] = liveEntra(OTHER) as Array<{ partitionKey: string; rowKey: string }>;
+    expect(rows.delete(`${legacy.partitionKey}\u0000entra_${OTHER}`)).toBe(true);
+    const secondId = 'sys_legacysecondrow0000';
+    rows.set(`${legacy.partitionKey}\u0000${secondId}`, memoryTables.stamp({ ...legacy, rowKey: secondId, systemId: secondId, name: 'legacy two' }));
+    expect(liveEntra(OTHER)).toHaveLength(2);
+    const before = memoryTables.rows('IndexChangeSystems').length;
+    expect(await issueSystem({ name: 'third', limits: ALL, auth: { kind: 'entra', objectId: OTHER }, createdBy: 'a' })).toBeNull();
+    expect(memoryTables.rows('IndexChangeSystems')).toHaveLength(before);
+    expect(liveEntra(OTHER)).toHaveLength(2);
+    // Authentication still refuses the ambiguous identity.
+    expect((await bearer(token({ oid: OTHER, sub: OTHER }), { requestId: 'relabel-0031', action: 'check', targets: [MAILBOX] })).status).toBe(401);
+  });
+
   it('writes nothing of a refused issue, and lists no reservation as a credential', async () => {
     const before = memoryTables.rows('IndexChangeSystems').length;
     expect(await issueSystem({ name: 'again', limits: ALL, auth: { kind: 'entra', objectId: WORKLOAD }, createdBy: 'a' })).toBeNull();
