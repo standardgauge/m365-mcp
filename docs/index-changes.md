@@ -144,7 +144,9 @@ costs the server anything:
 - **Nothing recorded before a credential is proved.** A request refused as
   `unauthenticated` writes no audit row and no nonce, like any anonymous
   request ([threat model row 8.2](threat-model.md#8-audit-log)).
-  Every refusal after the signature or token matched is the system's, and is
+  That includes a matching signature with a timestamp outside five minutes,
+  which is what a captured request looks like sent again by anyone. Every
+  other refusal after the signature or token matched is the system's, and is
   audited with it.
 - **One key-set fetch at a time.** Entra's published keys are fetched once an
   hour, and again when a token names a key the set lacks, at most every five
@@ -301,8 +303,9 @@ counted`.
 Every lookup of a call, answered or refused, is in the audit log too
 (`index.change_status`), `unavailable` included. A row names the system once
 its credential is proved, including a refusal that comes after the proof: an
-expired secret, a timestamp outside five minutes, a replayed nonce or a nonce
-that couldn't be kept. A request that proves none reads `system`. Audit writes
+expired secret, a replayed nonce or a nonce that couldn't be kept. A request
+that proves none, or whose timestamp is outside five minutes, writes nothing
+([who can reach it](#who-can-reach-it)). Audit writes
 fail open, so a refusal is still answered when the audit store is down too.
 
 ## Settings
@@ -348,4 +351,4 @@ All of them hold ids, times and counts only, never content.
 | `POST /api/manage/index/admin/systems` | Global Administrator | `{ name, limits: { actions, mailboxes, sites }, auth: { kind: 'secret', days } \| { kind: 'entra', objectId } }` issues one |
 | `POST /api/manage/index/admin/systems/{systemId}/revoke` | Global Administrator | Revokes one |
 
-The threat analysis is [threat model section 21](threat-model.md#21-the-index-changes-webhook).
+The threat analysis is [threat model section 22](threat-model.md#22-the-index-changes-webhook).

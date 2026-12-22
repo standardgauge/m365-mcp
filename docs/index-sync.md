@@ -439,14 +439,14 @@ The same test runs the kit's m365-mcp conformance cases against this loop:
 sits behind a grant (the folder list, change feed, batch read and batch
 check, and the presence listing) answered by a double over the kit's
 synthetic fixture, and the asks to check now are kept in memory instead of in
-`IndexCheckAsks`. NPASS of NALL cases pass, among them a list of 45 to check
+`IndexCheckAsks`. 21 of the 36 cases pass, among them a list of 45 to check
 answered in three calls, the weekly presence check, the policy revision sent
 before `due`, and `check_now` split into calls of 200 and sent again after a
-passing refusal. The other NFAIL are listed in the test with the reason each
+passing refusal. The other 15 are listed in the test with the reason each
 fails, and run as expected failures, so one that starts passing has to come
 off the list:
 
-- NSITE go on to a shared site, which this build doesn't read. In NHALF of
+- Eleven go on to a shared site, which this build doesn't read. In three of
   them the mailbox half passes first.
 - A mailbox write carries no tag entries (see Tags). That fails the case on
   the entries a holder can open, the case on reading the list again after a
