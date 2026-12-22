@@ -275,10 +275,43 @@ async function appendControl(tenantId: string, rowKey: string, fields: Record<st
   }
 }
 
-/** Append a row that suspends or resumes the sync copy. Throws GrantRefused(`record-unavailable`) when it can't be written. */
+const SUSPEND_KEY = /^suspend_(\d{15})_/;
+
+/**
+ * The time part of the newest switch row's key, or -1 when there is none or
+ * the rows can't be read. A write that can't read them still goes ahead: the
+ * switch must work when the table is struggling, and a write in a later
+ * millisecond sorts after every earlier row anyway.
+ */
+async function newestSuspendMs(tenantId: string): Promise<number> {
+  const pk = controlTarget(tenantId);
+  let newest = -1;
+  try {
+    await ensureTable();
+    for await (const e of getTableClient(TABLE).listEntities<ControlEntity>({ queryOptions: { filter: `PartitionKey eq '${pk.replace(/'/g, "''")}'` } })) {
+      const m = SUSPEND_KEY.exec((e as ControlEntity).rowKey);
+      if (m) newest = Math.max(newest, Number(m[1]));
+    }
+  } catch {
+    return -1;
+  }
+  return newest;
+}
+
+/**
+ * Append a row that suspends or resumes the sync copy. Throws
+ * GrantRefused(`record-unavailable`) when it can't be written.
+ *
+ * The newest row by key decides, and the key starts with the time. Two rows
+ * written in the same millisecond would be ordered by their random tail, so
+ * a resume straight after a suspend could lose half the time. The key's time
+ * is therefore one past the newest row already there when the clock hasn't
+ * moved on. `at` keeps the real time.
+ */
 export async function writeSuspend(tenantId: string, suspended: boolean, by: string, now: number = Date.now()): Promise<void> {
   requireGrantsEnabled();
-  await appendControl(tenantId, `suspend_${String(now).padStart(15, '0')}_${randomBytes(8).toString('hex')}`, {
+  const keyMs = Math.max(now, (await newestSuspendMs(tenantId)) + 1);
+  await appendControl(tenantId, `suspend_${String(keyMs).padStart(15, '0')}_${randomBytes(8).toString('hex')}`, {
     suspended: suspended ? 'true' : 'false',
     by,
     at: new Date(now).toISOString(),

@@ -469,6 +469,11 @@ forward on its image alone.
   files. A real legacy `.xls` carries the same type and is binary, so its bytes
   came back replaced with U+FFFD. A text-typed file that is not valid UTF-8 now
   comes back as base64, as mail attachments already did.
+- A resume made in the same millisecond as a suspend lost to it about half
+  the time, leaving the sync copy suspended, because the stop record ordered
+  the two rows by their random key tail. A row written in the same
+  millisecond as the newest one is now keyed one millisecond after it, so the
+  resume wins.
 
 ### Security
 

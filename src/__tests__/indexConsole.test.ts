@@ -557,6 +557,20 @@ describe('an administrator', () => {
     await adminSuspend(ADMIN_SESSION, false);
     expect((await readSuspend(TENANT)).suspended).toBe(false);
   });
+
+  it('resumes a suspend made in the same millisecond, every time', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(T0);
+    try {
+      for (let i = 0; i < 20; i++) {
+        await adminSuspend(ADMIN_SESSION, true);
+        expect((await readSuspend(TENANT)).suspended).toBe(true);
+        await adminSuspend(ADMIN_SESSION, false);
+        expect((await readSuspend(TENANT)).suspended).toBe(false);
+      }
+    } finally {
+      now.mockRestore();
+    }
+  });
 });
 
 // ── What a person sees ──
