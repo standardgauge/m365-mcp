@@ -13,10 +13,10 @@
 // The check is never looser than the image's: src/__tests__/indexAddress.test.ts
 // runs every case in infra/snapshots/index-address.bicepparam through the
 // image's own check and fails if this one accepts a URL that one refuses. It is
-// stricter in three places, as docs/index-sync.md says: an IPv4 address must be
+// stricter in four places, as docs/index-sync.md says: an IPv4 address must be
 // written as four plain decimal numbers; an IPv6 address must be in fc00::/7 as
 // written, in hex groups, so an IPv4-mapped form is refused rather than decoded;
-// and a name may hold only letters, digits, dots, hyphens and underscores, with
+// a port is at most five digits (portOk below); and a name may hold only letters, digits, dots, hyphens and underscores, with
 // no label beginning xn-- (isName below), so an international name is refused.
 //
 // Private means what the image says it means: 10/8, 172.16/12, 192.168/16,

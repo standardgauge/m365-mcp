@@ -449,6 +449,90 @@
         "problem": "xn--ls8h.example.com must be a name of letters, digits, dots, hyphens and underscores, with no label beginning xn--",
         "url": "https://xn--ls8h.example.com",
         "want": false
+      },
+      {
+        "got": true,
+        "label": "unique local ending in a double colon",
+        "problem": "",
+        "url": "https://[fc00::]",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "a name with an underscore",
+        "problem": "",
+        "url": "https://index_1.example.com",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "an empty port with no path",
+        "problem": "",
+        "url": "https://index.example.com:",
+        "want": true
+      },
+      {
+        "got": false,
+        "label": "a signed port",
+        "problem": "has ':+443' after its host, where only a port from 0 to 65535 may go",
+        "url": "https://index.example.com:+443",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "a port on an IPv4 host that is not a number",
+        "problem": "has ':x' after its host, where only a port from 0 to 65535 may go",
+        "url": "https://10.1.2.3:x",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "unbracketed IPv6 with a path",
+        "problem": "has ':3456::1' after its host, where only a port from 0 to 65535 may go",
+        "url": "https://fd12:3456::1/v1",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "IPv6 with too few groups",
+        "problem": "[fc00:1] must be an IPv6 address written as hex groups, with no dotted part or zone",
+        "url": "https://[fc00:1]",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "IPv6 with three colons in a row",
+        "problem": "[fc00:::1] must be an IPv6 address written as hex groups, with no dotted part or zone",
+        "url": "https://[fc00:::1]",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "a port with leading zeros",
+        "problem": "has ':008443' after its host, where only a port from 0 to 65535 may go",
+        "url": "https://index.example.com:008443",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "a percent-encoded name",
+        "problem": "index%2eexample.com must be a name of letters, digits, dots, hyphens and underscores, with no label beginning xn--",
+        "url": "https://index%2eexample.com",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "a non-ASCII name",
+        "problem": "índex.example.com must be a name of letters, digits, dots, hyphens and underscores, with no label beginning xn--",
+        "url": "https://índex.example.com",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "a symbol the parser keeps",
+        "problem": "in*dex.example.com must be a name of letters, digits, dots, hyphens and underscores, with no label beginning xn--",
+        "url": "https://in*dex.example.com",
+        "want": false
       }
     ]
   },

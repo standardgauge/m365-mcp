@@ -477,10 +477,11 @@ a query or a fragment, anything after the host but a port from 0 to 65535, a
 malformed IPv6 address, or an address outside the private ranges
 ([where the index is](#where-the-index-is)). A template can't resolve a name,
 so a name passes and the image resolves it. It is stricter than the image in
-three places: an IPv4 address must be four plain decimal numbers, an IPv6 one
-must be in `fc00::/7` as written, in hex groups, and a name may hold only
-letters, digits, dots, hyphens and underscores, with no label beginning
-`xn--`, so an international name, punycode or not, is refused. The check is `infra/index-address.bicep`, held to
+four places: an IPv4 address must be four plain decimal numbers, an IPv6 one
+must be in `fc00::/7` as written, in hex groups, a port is at most five digits
+(so `:008443` is refused), and a name may hold only letters, digits, dots,
+hyphens and underscores, with no label beginning `xn--`, so an international
+name, punycode or not, is refused, and so is a percent-encoded one. The check is `infra/index-address.bicep`, held to
 the image's by `src/__tests__/indexAddress.test.ts`. Set by hand on the
 Container App instead, these settings are removed the next time the template
 is applied without them.
