@@ -16,8 +16,8 @@
 // stricter in three places, as docs/index-sync.md says: an IPv4 address must be
 // written as four plain decimal numbers; an IPv6 address must be in fc00::/7 as
 // written, in hex groups, so an IPv4-mapped form is refused rather than decoded;
-// and a name may hold only letters, digits, dots, hyphens and underscores
-// (isName below), so an international name must be in its xn-- form.
+// and a name may hold only letters, digits, dots, hyphens and underscores, with
+// no label beginning xn-- (isName below), so an international name is refused.
 //
 // Private means what the image says it means: 10/8, 172.16/12, 192.168/16,
 // 100.64/10 and fc00::/7.
@@ -80,12 +80,17 @@ func isIPv6Text(t string) bool => !empty(t) && onlyChars(t, '0123456789abcdef:')
 // beginning fc or fd.
 func isUniqueLocal(bracketed string) bool => isIPv6Text(ipv6Text(bracketed)) && length(split(ipv6Text(bracketed), ':')[0]) == 4 && (startsWith(ipv6Text(bracketed), 'fc') || startsWith(ipv6Text(bracketed), 'fd')) && onlyChars(split(ipv6Text(bracketed), ':')[0], '0123456789abcdef')
 
-// A name the URL parser takes as written, lower-cased. It refuses spaces and
-// most punctuation; this allows only the characters a DNS name in a virtual
-// network uses, so an international name must be given in its xn-- form.
-func isName(h string) bool => onlyChars(toLower(h), 'abcdefghijklmnopqrstuvwxyz0123456789.-_')
+// A name the URL parser takes as written, lower-cased: letters, digits, dots,
+// hyphens and underscores, and no label beginning xn--. For such a name the
+// parser's IDNA step changes nothing and can't fail, so it is accepted exactly
+// when it isn't read as an IPv4 address (looksIPv4 above). The parser decodes
+// an xn-- label as punycode and refuses the URL when that fails (xn--, xn--zz),
+// so the whole xn-- form is refused here rather than decoded, valid or not.
+// src/__tests__/indexAddress.test.ts checks this rule against the parser for
+// every name of up to six characters it can make.
+func isName(h string) bool => onlyChars(toLower(h), 'abcdefghijklmnopqrstuvwxyz0123456789.-_') && empty(filter(split(toLower(h), '.'), l => startsWith(l, 'xn--')))
 
-func hostProblem(h string) string => empty(h) ? 'has no host' : startsWith(h, '[') ? (!(endsWith(h, ']') && isIPv6Text(ipv6Text(h))) ? '${h} must be an IPv6 address written as hex groups, with no dotted part or zone' : isUniqueLocal(h) ? '' : '${h} is not a private address; the index is reached only at a private one, and an IPv6 address must be in fc00::/7') : !looksIPv4(h) ? (isName(h) ? '' : '${h} must be a name of letters, digits, dots, hyphens and underscores') : !isPlainIPv4(h) ? '${h} must be written as four decimal numbers from 0 to 255' : isPrivateIPv4(octets(h)) ? '' : '${h} is not a private address; the index is reached only at a private one'
+func hostProblem(h string) string => empty(h) ? 'has no host' : startsWith(h, '[') ? (!(endsWith(h, ']') && isIPv6Text(ipv6Text(h))) ? '${h} must be an IPv6 address written as hex groups, with no dotted part or zone' : isUniqueLocal(h) ? '' : '${h} is not a private address; the index is reached only at a private one, and an IPv6 address must be in fc00::/7') : !looksIPv4(h) ? (isName(h) ? '' : '${h} must be a name of letters, digits, dots, hyphens and underscores, with no label beginning xn--') : !isPlainIPv4(h) ? '${h} must be written as four decimal numbers from 0 to 255' : isPrivateIPv4(octets(h)) ? '' : '${h} is not a private address; the index is reached only at a private one'
 
 func authorityProblem(a string) string => !empty(hostProblem(host(a))) ? hostProblem(host(a)) : afterHostProblem(substring(a, length(host(a))))
 

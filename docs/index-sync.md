@@ -479,8 +479,8 @@ malformed IPv6 address, or an address outside the private ranges
 so a name passes and the image resolves it. It is stricter than the image in
 three places: an IPv4 address must be four plain decimal numbers, an IPv6 one
 must be in `fc00::/7` as written, in hex groups, and a name may hold only
-letters, digits, dots, hyphens and underscores (an international name in its
-`xn--` form). The check is `infra/index-address.bicep`, held to
+letters, digits, dots, hyphens and underscores, with no label beginning
+`xn--`, so an international name, punycode or not, is refused. The check is `infra/index-address.bicep`, held to
 the image's by `src/__tests__/indexAddress.test.ts`. Set by hand on the
 Container App instead, these settings are removed the next time the template
 is applied without them.

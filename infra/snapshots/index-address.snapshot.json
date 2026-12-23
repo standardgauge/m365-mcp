@@ -390,15 +390,64 @@
       {
         "got": false,
         "label": "a space in the name",
-        "problem": "index example.com must be a name of letters, digits, dots, hyphens and underscores",
+        "problem": "index example.com must be a name of letters, digits, dots, hyphens and underscores, with no label beginning xn--",
         "url": "https://index example.com",
         "want": false
       },
       {
         "got": false,
         "label": "a caret in the name",
-        "problem": "index^.example.com must be a name of letters, digits, dots, hyphens and underscores",
+        "problem": "index^.example.com must be a name of letters, digits, dots, hyphens and underscores, with no label beginning xn--",
         "url": "https://index^.example.com",
+        "want": false
+      },
+      {
+        "got": true,
+        "label": "a hyphen or underscore at either end of a label",
+        "problem": "",
+        "url": "https://-index_.example-.com",
+        "want": true
+      },
+      {
+        "got": true,
+        "label": "a label with -- that is not xn--",
+        "problem": "",
+        "url": "https://ab--index.example.com",
+        "want": true
+      },
+      {
+        "got": false,
+        "label": "a bare xn-- label",
+        "problem": "xn-- must be a name of letters, digits, dots, hyphens and underscores, with no label beginning xn--",
+        "url": "https://xn--",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "a malformed punycode label",
+        "problem": "xn--zz.example.com must be a name of letters, digits, dots, hyphens and underscores, with no label beginning xn--",
+        "url": "https://xn--zz.example.com",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "a malformed punycode label in the middle",
+        "problem": "index.xn--a.example.com must be a name of letters, digits, dots, hyphens and underscores, with no label beginning xn--",
+        "url": "https://index.xn--a.example.com",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "a malformed punycode label in capitals",
+        "problem": "XN--ABC.example.com must be a name of letters, digits, dots, hyphens and underscores, with no label beginning xn--",
+        "url": "https://XN--ABC.example.com",
+        "want": false
+      },
+      {
+        "got": false,
+        "label": "a well-formed punycode label",
+        "problem": "xn--ls8h.example.com must be a name of letters, digits, dots, hyphens and underscores, with no label beginning xn--",
+        "url": "https://xn--ls8h.example.com",
         "want": false
       }
     ]

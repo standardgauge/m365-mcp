@@ -60,4 +60,11 @@ param urlCases = [
   { label: 'unclosed bracket', url: 'https://[fc00::1', want: false }
   { label: 'a space in the name', url: 'https://index example.com', want: false }
   { label: 'a caret in the name', url: 'https://index^.example.com', want: false }
+  { label: 'a hyphen or underscore at either end of a label', url: 'https://-index_.example-.com', want: true }
+  { label: 'a label with -- that is not xn--', url: 'https://ab--index.example.com', want: true }
+  { label: 'a bare xn-- label', url: 'https://xn--', want: false }
+  { label: 'a malformed punycode label', url: 'https://xn--zz.example.com', want: false }
+  { label: 'a malformed punycode label in the middle', url: 'https://index.xn--a.example.com', want: false }
+  { label: 'a malformed punycode label in capitals', url: 'https://XN--ABC.example.com', want: false }
+  { label: 'a well-formed punycode label', url: 'https://xn--ls8h.example.com', want: false }
 ]

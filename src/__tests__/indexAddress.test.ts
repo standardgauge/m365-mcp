@@ -46,7 +46,9 @@ function imageAccepts(url: string): boolean {
 // 167772161 is 10.0.0.1), and reads an IPv6 host only as written. The image
 // would accept these; the template asks for the plain form instead. Nothing
 // the image refuses may be listed here: the test above holds that.
-const STRICTER = ['three parts', 'one number', 'IPv4-mapped, private'];
+// It also refuses every xn-- label, a well-formed one included, rather than
+// decode punycode.
+const STRICTER = ['three parts', 'one number', 'IPv4-mapped, private', 'a well-formed punycode label'];
 
 describe('infra/index-address.bicep, evaluated', () => {
   it('every case comes out as wanted', () => {
@@ -80,7 +82,54 @@ describe('infra/index-address.bicep, evaluated', () => {
       'the highest port:true', 'text after the closing bracket:false', 'a port that is not a number:false', 'a port over 65535:false',
       'a second colon:false', 'unbracketed IPv6:false', 'IPv6 with a group that is not hex:false', 'IPv6 with two :::false',
       'unclosed bracket:false', 'a space in the name:false',
+      // Names, as a class: the xn-- form the parser decodes, and what it leaves alone.
+      'a bare xn-- label:false', 'a malformed punycode label:false', 'a malformed punycode label in the middle:false',
+      'a malformed punycode label in capitals:false', 'a label with -- that is not xn--:true',
     ]));
+  });
+});
+
+// The name rule in isName, with looksIPv4 deciding which hosts are names. The
+// evaluated cases tie it to the template; the enumeration ties it to the image.
+const NAME_CHARS = /^[a-z0-9._-]+$/;
+function looksIPv4(host: string): boolean {
+  const labels = host.toLowerCase().split('.');
+  const last = labels.length > 1 && labels[labels.length - 1] === '' ? labels[labels.length - 2] : labels[labels.length - 1];
+  return /^[0-9]+$/.test(last) || /^0x[0-9a-f]*$/.test(last);
+}
+const nameRuleAccepts = (host: string): boolean =>
+  NAME_CHARS.test(host.toLowerCase()) && !host.toLowerCase().split('.').some((l) => l.startsWith('xn--'));
+
+describe('infra/index-address.bicep, the name rule as a class', () => {
+  it('the template applies the rule to every name case', () => {
+    // The raw host as the template reads it, before the parser lower-cases it.
+    const rawHost = (url: string): string => url.trim().slice('https://'.length).split(/[/\\]/)[0].split(':')[0];
+    const names = results.filter((r) => /^https:\/\//i.test(r.url.trim()) && !/[@?#]/.test(r.url)
+      && rawHost(r.url) !== '' && !rawHost(r.url).startsWith('[') && !looksIPv4(rawHost(r.url)));
+    expect(names.length).toBeGreaterThan(10);
+    // A case may be refused for what follows the host; only the name verdict is compared.
+    for (const r of names) {
+      const nameOk = !r.problem.includes('must be a name of');
+      expect({ label: r.label, nameOk }).toEqual({ label: r.label, nameOk: nameRuleAccepts(rawHost(r.url)) });
+    }
+  });
+
+  it('the image takes every name the rule allows, up to six characters', () => {
+    // Every string over these characters: a letter, the letters of xn, a
+    // digit, both punctuation marks the rule allows, and the dot.
+    const chars = ['a', 'x', 'n', '0', '-', '_', '.'];
+    const refused: string[] = [];
+    let checked = 0;
+    const walk = (host: string): void => {
+      if (host && nameRuleAccepts(host) && !looksIPv4(host)) {
+        checked += 1;
+        if (!imageAccepts(`https://${host}`)) refused.push(host);
+      }
+      if (host.length < 6) for (const c of chars) walk(host + c);
+    };
+    walk('');
+    expect(checked).toBeGreaterThan(50_000);
+    expect(refused).toEqual([]);
   });
 });
 
