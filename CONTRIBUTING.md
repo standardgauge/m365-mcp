@@ -40,7 +40,10 @@ does not count it.
 The address has to match the commit author. By adding it you certify the
 [Developer Certificate of Origin 1.1](https://developercertificate.org/): that
 you wrote the change, or otherwise have the right to submit it under this
-project's licence.
+project's licence. The one exception is Dependabot, whose commits GitHub signs
+off under a different address than it authors them;
+[docs/dependabot.md](docs/dependabot.md#dco-sign-off-on-dependabots-commits)
+has the narrow conditions.
 
 Check a range before you push:
 

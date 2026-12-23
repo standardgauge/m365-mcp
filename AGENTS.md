@@ -15,6 +15,8 @@ npm test                  # Jest, the whole server suite
 npm run test:admin        # Vitest + React Testing Library, the admin UI suite
 bash scripts/identifier-scan.sh   # no deployment-specific names in the tree
 bash scripts/test-dco-check.sh    # the DCO check still refuses what it should
+bash scripts/test-dependabot-merge-policy.sh  # the Dependabot merge policy holds majors
+bash scripts/test-dependabot-auto-merge.sh    # the Dependabot merge gates hold a stale head
 bash scripts/dco-check.sh origin/main HEAD  # every commit signed off by its author
 bash scripts/release-check.sh     # CHANGELOG.md structure and package.json version
 bash scripts/bicep-snapshots.sh   # the templates still deploy what infra/snapshots/ says

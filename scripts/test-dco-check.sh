@@ -100,6 +100,70 @@ expect 1 'squash body whose sign-offs are not the last paragraph is refused'
 start; commit a 'squash with a custom body'
 expect 1 'squash with an unsigned custom body is refused'
 
+# Dependabot's own commits: authored by the bot's noreply address, committed
+# by GitHub, signed off as support@github.com.
+BOT_SIGN='Signed-off-by: dependabot[bot] <support@github.com>'
+bot_commit() { # file, message
+  echo "$1" > "$1" && git add "$1"
+  GIT_AUTHOR_NAME='dependabot[bot]' \
+  GIT_AUTHOR_EMAIL='49699333+dependabot[bot]@users.noreply.github.com' \
+  GIT_COMMITTER_NAME='GitHub' GIT_COMMITTER_EMAIL='noreply@github.com' \
+    git commit -q -m "$2"
+}
+
+expect_as() { # pull request author, wanted exit status, case name
+  local got=0
+  DCO_PR_AUTHOR="$1" bash "${CHECK}" base HEAD >/dev/null 2>&1 || got=$?
+  if [ "${got}" -eq "$2" ]; then
+    echo "ok: $3"
+  else
+    echo "FAILED: $3 (wanted exit $2, got ${got})" >&2
+    failed=1
+  fi
+}
+
+start; bot_commit a "Bump a from 1.0.0 to 1.0.1
+
+${BOT_SIGN}"
+expect_as 'dependabot[bot]' 0 'Dependabot commit on a Dependabot pull request passes'
+expect 1 'Dependabot commit with no pull request author is refused'
+expect_as 'someone' 1 'Dependabot-authored commit on another pull request is refused'
+
+start; bot_commit a 'Bump a from 1.0.0 to 1.0.1'
+expect_as 'dependabot[bot]' 1 'unsigned Dependabot commit is refused'
+
+start; bot_commit a "Bump a from 1.0.0 to 1.0.1
+
+Signed-off-by: B Person <b@example.com>"
+expect_as 'dependabot[bot]' 1 'Dependabot commit signed off by someone else is refused'
+
+start; commit a "Bump a from 1.0.0 to 1.0.1
+
+${BOT_SIGN}"
+expect_as 'dependabot[bot]' 1 'person signing off as Dependabot is refused'
+
+start; echo a > a && git add a
+GIT_AUTHOR_NAME='dependabot[bot]' \
+GIT_AUTHOR_EMAIL='49699333+dependabot[bot]@users.noreply.github.com' \
+  git commit -q -m "Bump a from 1.0.0 to 1.0.1
+
+${BOT_SIGN}"
+expect_as 'dependabot[bot]' 1 'Dependabot author committed by someone other than GitHub is refused'
+
+start; bot_commit a "Bump a from 1.0.0 to 1.0.1
+
+${BOT_SIGN}"
+commit b 'fix lint after the bump'
+expect_as 'dependabot[bot]' 1 'unsigned commit pushed on a Dependabot branch is refused'
+
+start; bot_commit a "Bump a from 1.0.0 to 1.0.1
+
+${BOT_SIGN}"
+commit b "fix lint after the bump
+
+${SIGN}"
+expect_as 'dependabot[bot]' 0 'signed commit pushed on a Dependabot branch passes'
+
 start; commit a "signed
 
 ${SIGN}"

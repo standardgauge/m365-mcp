@@ -1,0 +1,82 @@
+name: Dependabot auto-merge
+
+# Squash-merges a Dependabot pull request once everything on it is green and
+# the update is a patch or minor (a digest or patch for Docker). Majors are
+# never merged here. docs/dependabot.md has the rule and why it is safe to run
+# unattended; scripts/dependabot-auto-merge.sh has every gate.
+#
+# It runs when any workflow that reports on pull requests finishes, so the
+# last of them to finish is the one that finds everything green. It runs from
+# the default branch, never checks out the pull request's code, and reads the
+# update's metadata from the commit message through the API.
+#
+# The merge uses the DEPENDABOT_MERGE_TOKEN secret, a token that can merge pull
+# requests here (docs/dependabot.md says how to make one). A merge made with
+# the workflow's own GITHUB_TOKEN would start no workflows on main, so the
+# merged commit would never get the CI push run that deploy.yml and releases
+# depend on. Without the secret a within-policy pull request fails this run
+# rather than merging the wrong way.
+#
+# A manual dispatch evaluates one pull request by number, for one that went
+# green before this workflow existed or after a gate was cleared by hand.
+on:
+  workflow_run:
+    workflows: [CI, Release artifacts, IaC Security Scan]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'Dependabot pull request number'
+        required: true
+        type: number
+
+permissions:
+  contents: read
+
+# One evaluation per pull request at a time. The merge itself is pinned to the
+# head it checked (--match-head-commit), so a later run cannot merge a newer
+# commit on an older verdict.
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.workflow_run.head_branch || inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    name: Merge if within policy
+    # Not in forks: a deploy fork takes its dependencies from this repository by
+    # sync, and a merge there would only diverge from it.
+    if: >-
+      github.event.repository.fork == false &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        startsWith(github.event.workflow_run.head_branch, 'dependabot/')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+    steps:
+      # The default branch, for the scripts. Never the pull request's head.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The merge policy holds what it should
+        run: bash scripts/test-dependabot-merge-policy.sh
+
+      - name: The merge gates hold what they should
+        run: bash scripts/test-dependabot-auto-merge.sh
+
+      - name: Merge if every gate holds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_TOKEN: ${{ secrets.DEPENDABOT_MERGE_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: bash scripts/dependabot-auto-merge.sh
