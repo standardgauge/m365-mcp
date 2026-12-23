@@ -47,7 +47,7 @@ export const MAX_TAG_NAME_CHARS = 256;
 export const MAX_TAG_TYPE_CHARS = 64;
 /** Longest description, in characters. */
 export const MAX_TAG_DESCRIPTION_CHARS = 1024;
-/** Longest raw other-names field, in characters, checked before it is split. */
+/** Longest raw other-names field, in characters, checked as Graph sent it, before it is trimmed or split. */
 export const MAX_OTHER_NAMES_CHARS = 8192;
 /** Most other names on one entry, counted once each. */
 export const MAX_OTHER_NAMES = 50;
@@ -170,8 +170,11 @@ function parseEntry(fields: unknown): EntryVerdict {
   const number = parseNumber(f[TAG_COLUMNS.number]);
   if (number === 'unnumbered') return number;
   if (number === 'malformed') return MALFORMED;
+  // The raw other-names field is bounded as Graph sent it, before trimming or splitting it.
+  const rawOther = f[TAG_COLUMNS.otherNames];
+  if (typeof rawOther === 'string' && rawOther.length > MAX_OTHER_NAMES_CHARS) return { malformed: 'other_names_chars' };
   const name = textField(f[TAG_COLUMNS.name]);
-  const other = textField(f[TAG_COLUMNS.otherNames]);
+  const other = textField(rawOther);
   const type = textField(f[TAG_COLUMNS.type]);
   const description = textField(f[TAG_COLUMNS.description]);
   if (name === null || other === null || type === null || description === null) return MALFORMED;
@@ -179,7 +182,6 @@ function parseEntry(fields: unknown): EntryVerdict {
   if (name.length > MAX_TAG_NAME_CHARS) return { malformed: 'name_chars' };
   if (type.length > MAX_TAG_TYPE_CHARS) return { malformed: 'type_chars' };
   if (description.length > MAX_TAG_DESCRIPTION_CHARS) return { malformed: 'description_chars' };
-  if (other.length > MAX_OTHER_NAMES_CHARS) return { malformed: 'other_names_chars' };
   const otherNames = splitOtherNames(other);
   if (otherNames.length > MAX_OTHER_NAMES) return { malformed: 'other_names_count' };
   if (otherNames.some((n) => n.length > MAX_TAG_NAME_CHARS)) return { malformed: 'other_name_chars' };

@@ -46,7 +46,7 @@ copy, hold a great deal of memory.
 |---|---|
 | 5,000 entries | The list isn't read at all. |
 | 4,000,000 characters kept across the whole list (names, other names, types and descriptions together) | The list isn't read at all. The read stops there, without fetching more. |
-| 8,192 characters in one entry's `OtherNames`, checked before it is split | The entry is malformed. |
+| 8,192 characters in one entry's `OtherNames` as Graph sends it, checked before it is trimmed or split | The entry is malformed. |
 | 50 different other names on one entry | The entry is malformed. |
 
 The server asks SharePoint for 200 entries at a time, so it never holds much

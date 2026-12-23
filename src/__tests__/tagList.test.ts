@@ -188,6 +188,20 @@ describe('reading', () => {
       expect(r.ok && r.entries[0].otherNames).toEqual(['x'.repeat(MAX_TAG_NAME_CHARS)]);
     });
 
+    it.each([
+      ['caller', 'leading'],
+      ['caller', 'trailing'],
+      ['whole', 'leading'],
+      ['whole', 'trailing'],
+    ] as const)('%s: a raw other-names field one past the limit with %s whitespace is malformed', async (mode, side) => {
+      const pad = ' '.repeat(MAX_OTHER_NAMES_CHARS);
+      const raw = side === 'leading' ? `${pad}x` : `x${pad}`;
+      expect(raw).toHaveLength(MAX_OTHER_NAMES_CHARS + 1);
+      const r = await read(graphOf([{ value: [fields(7, 'Seven', { [TAG_COLUMNS.otherNames]: raw }), fields(2)] }]), mode);
+      if (mode === 'caller') expect(r.ok && r.entries.map((e) => e.number)).toEqual([2]);
+      else expect(r).toEqual({ ok: false, reason: 'malformed', limit: 'other_names_chars' });
+    });
+
     it('counts a repeated other name once', async () => {
       const raw = Array.from({ length: MAX_OTHER_NAMES * 3 }, (_, i) => `n${i % MAX_OTHER_NAMES}`).join('\n');
       const r = await read(graphOf([{ value: [fields(7, 'Seven', { [TAG_COLUMNS.otherNames]: raw })] }]), 'whole');
