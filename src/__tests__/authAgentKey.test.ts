@@ -114,6 +114,13 @@ describe('authenticateRequest with an agent key', () => {
     expect(mockGetSessionByToken).not.toHaveBeenCalled();
   });
 
+  it('carries an administrator\'s evaluation mark into the key context, and only when the row has one', async () => {
+    mockLoadKey.mockResolvedValue(record({ evalParticipantAt: Date.now() - 60_000, evalParticipantBy: 'admin-1' }));
+    expect((await authenticate(req(KEY)))!.session.agentKey!.evalParticipant).toBe(true);
+    mockLoadKey.mockResolvedValue(record({ evalParticipantAt: 0, evalParticipantBy: 'admin-1' }));
+    expect((await authenticate(req(KEY)))!.session.agentKey).not.toHaveProperty('evalParticipant');
+  });
+
   it('does not attach the context to the cached session object', async () => {
     const cached = session();
     mockGetSessionByStorageKey.mockResolvedValue(cached);

@@ -80,6 +80,10 @@ controls, the gaps, and a mapping to HIPAA, SEC and FINRA requirements.
   `search_by_meaning` tool, its backends, the partition list built from the
   session, the live read of every hit, the refusal codes and the keyword
   fallback
+- [Evaluation search](eval-search.md) — off by default, for a short-lived
+  evaluation of a search index only: `eval_search`, offered only to an agent
+  key an administrator marks for the participant, asks the index alone and
+  reads every hit live as them; the key never reaches the index
 - [Search by meaning: the access test](search-by-meaning-access-test.md) —
   two people with different access, on every change against a fake Graph and
   before go-live against a real site; what counts as a leak, and the mutants

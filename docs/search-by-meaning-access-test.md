@@ -77,7 +77,7 @@ them fails it:
 | Mutant | What is broken |
 |---|---|
 | `live-read-removed` | Every hit the index or keyword search suggests is returned as found, with no live read |
-| `wrong-sign-in` | The Graph client of the first person to ask is kept and used for everyone after them |
+| `wrong-sign-in` | The Graph client of the first person to ask is kept and used for everyone after them. `search_by_meaning` and `eval_search` build their per-request context in one function, `meaningContext`, so this one mutation breaks both |
 | `refused-item-counted` | `count` includes the hits the live read refused |
 
 The same check runs the [tag wall test](search-by-meaning-tags.md#tests) as it

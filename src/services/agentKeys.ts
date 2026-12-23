@@ -84,6 +84,12 @@ export interface AgentKeyContext {
   label: string;
   /** The key's policy after the tenant policy has been applied. */
   policy: AgentKeyPolicy;
+  /**
+   * Present, and true, only when an administrator has marked the key for an
+   * index evaluation's participant (docs/eval-search.md). It offers
+   * eval_search while EVAL_SEARCH_ENABLED is on, and nothing else.
+   */
+  evalParticipant?: true;
 }
 
 export interface AgentKeyRecord {
@@ -111,6 +117,13 @@ export interface AgentKeyRecord {
   /** When and by whom the policy or label was last edited after minting. */
   policyUpdatedAt?: number;
   policyUpdatedBy?: string;
+  /**
+   * When an administrator marked the key for an index evaluation's
+   * participant, and who did. 0 when unmarked. A column of its own, outside
+   * the policy, so nothing an owner edits can set it.
+   */
+  evalParticipantAt?: number;
+  evalParticipantBy?: string;
   /** RowKey of the key's row. Set when loaded; not a column. */
   _storageKey?: string;
 }
@@ -369,6 +382,8 @@ function entityToRecord(entity: Record<string, unknown>): AgentKeyRecord {
     reminderEventId: entity.reminderEventId ? String(entity.reminderEventId) : undefined,
     policyUpdatedAt: entity.policyUpdatedAt ? Number(entity.policyUpdatedAt) : undefined,
     policyUpdatedBy: entity.policyUpdatedBy ? String(entity.policyUpdatedBy) : undefined,
+    evalParticipantAt: Number(entity.evalParticipantAt ?? 0) || 0,
+    evalParticipantBy: entity.evalParticipantBy ? String(entity.evalParticipantBy) : undefined,
     _storageKey: String(entity.rowKey),
   };
 }
@@ -499,6 +514,29 @@ export async function updateAgentKey(
   return { ...record, label: next.label, policy: next.policy, policyUpdatedAt: now, policyUpdatedBy: byUserId };
 }
 
+/**
+ * Mark a key for an index evaluation's participant, or clear the mark. Only
+ * the mark's two columns are written, so the key's label and policy are
+ * untouched. Takes effect on the key's next request.
+ */
+export async function setAgentKeyEvalParticipant(
+  record: AgentKeyRecord,
+  marked: boolean,
+  byUserId: string,
+  now = Date.now(),
+): Promise<AgentKeyRecord> {
+  if (!record._storageKey) throw new Error('agent key record has no storage key');
+  const client = keysClient();
+  const at = marked ? (record.evalParticipantAt || now) : 0;
+  await client.updateEntity({
+    partitionKey: PARTITION,
+    rowKey: record._storageKey,
+    evalParticipantAt: at,
+    evalParticipantBy: byUserId,
+  }, 'Merge');
+  return { ...record, evalParticipantAt: at, evalParticipantBy: byUserId };
+}
+
 /** Remember the calendar reminder created for a key, so revocation can remove it. */
 export async function setAgentKeyReminder(record: AgentKeyRecord, eventId: string): Promise<void> {
   if (!record._storageKey) throw new Error('agent key record has no storage key');
@@ -530,5 +568,6 @@ export function publicAgentKey(record: AgentKeyRecord) {
     reminderSet: Boolean(record.reminderEventId),
     policyUpdatedAt: record.policyUpdatedAt ?? null,
     policyUpdatedBy: record.policyUpdatedBy ?? null,
+    evalParticipant: (record.evalParticipantAt ?? 0) > 0,
   };
 }
