@@ -8,7 +8,9 @@
  *   - reading: pages followed only on Graph's own host and only so far, an
  *     unnumbered entry left out, a malformed or shared-number entry left out
  *     for a question and making the whole list unreadable for the sync copy,
- *     a failed or over-long read never partial;
+ *     a failed or over-long read never partial; the size limits (raw other
+ *     names, other-name count, characters kept across a read) at their
+ *     maximum and one past it, in both modes, naming the limit passed;
  *   - matching: a name or other name as whole words in a question, ignoring
  *     case and punctuation; names given resolved ignoring case and extra
  *     spaces, and a name on no entry passed in reported as given;
@@ -19,8 +21,9 @@
 
 import { jest } from '@jest/globals';
 import {
-  describeListUpdate, listDigest, MAX_TAG_ENTRIES, namesDigest, normalizeName, readTagList, resolveTagNames, tagDigestKey,
-  tagSettings, tagsInQuestion, TAG_COLUMNS, type TagEntry,
+  describeListUpdate, listDigest, MAX_OTHER_NAMES, MAX_OTHER_NAMES_CHARS, MAX_TAG_DESCRIPTION_CHARS, MAX_TAG_ENTRIES,
+  MAX_TAG_LIST_CHARS, MAX_TAG_NAME_CHARS, MAX_TAG_TYPE_CHARS, namesDigest, normalizeName, readTagList, resolveTagNames, tagDigestKey,
+  tagSettings, tagsInQuestion, TAG_COLUMNS, TAG_PAGE_SIZE, type TagEntry,
 } from '../services/tagList.js';
 
 const LOCATION = { siteId: 'fabrikam.sharepoint.com,5a1e0004,0004', listId: 'b3f0c6de-2a41-4c55-9d1e-7a0d4c1e0001' };
@@ -96,13 +99,13 @@ describe('reading', () => {
   it('stops a continuation that never ends', async () => {
     const loop = { value: [], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/again' };
     const g = graphOf(Array.from({ length: 50 }, () => loop));
-    expect(await read(g, 'caller')).toEqual({ ok: false, reason: 'too_long' });
-    expect(g.paths.length).toBeLessThan(20);
+    expect(await read(g, 'caller')).toEqual({ ok: false, reason: 'too_long', limit: 'pages' });
+    expect(g.paths.length).toBeLessThan(30);
   });
 
   it('is unreadable past the most entries, never cut short', async () => {
     const g = graphOf([{ value: Array.from({ length: MAX_TAG_ENTRIES + 1 }, (_, i) => fields(i + 1)) }]);
-    expect(await read(g, 'caller')).toEqual({ ok: false, reason: 'too_long' });
+    expect(await read(g, 'caller')).toEqual({ ok: false, reason: 'too_long', limit: 'entries' });
   });
 
   it('is unreadable, never partial, when a later page fails', async () => {
@@ -120,21 +123,120 @@ describe('reading', () => {
   });
 
   it.each([
-    ['a number that isn\'t whole', fields(1.5)],
-    ['a number below one', fields(0)],
-    ['a number past the safe range', fields(2 ** 53)],
-    ['a number as words', fields('twelve')],
-    ['no name', fields(5, '')],
-    ['a name too long', fields(5, 'x'.repeat(257))],
-    ['no type', fields(5, 'Five', { [TAG_COLUMNS.type]: '' })],
-    ['a type that isn\'t text', fields(5, 'Five', { [TAG_COLUMNS.type]: { label: 'deal' } })],
-    ['a description too long', fields(5, 'Five', { [TAG_COLUMNS.description]: 'x'.repeat(1025) })],
-    ['an other name too long', fields(5, 'Five', { [TAG_COLUMNS.otherNames]: 'x'.repeat(257) })],
-    ['no fields', { id: '9' }],
-  ])('%s: left out for a question, the whole list unreadable for the sync copy', async (_label, bad) => {
+    ['a number that isn\'t whole', fields(1.5), null],
+    ['a number below one', fields(0), null],
+    ['a number past the safe range', fields(2 ** 53), null],
+    ['a number as words', fields('twelve'), null],
+    ['no name', fields(5, ''), null],
+    ['a name too long', fields(5, 'x'.repeat(257)), 'name_chars'],
+    ['no type', fields(5, 'Five', { [TAG_COLUMNS.type]: '' }), null],
+    ['a type that isn\'t text', fields(5, 'Five', { [TAG_COLUMNS.type]: { label: 'deal' } }), null],
+    ['a type too long', fields(5, 'Five', { [TAG_COLUMNS.type]: 'x'.repeat(65) }), 'type_chars'],
+    ['a description too long', fields(5, 'Five', { [TAG_COLUMNS.description]: 'x'.repeat(1025) }), 'description_chars'],
+    ['an other name too long', fields(5, 'Five', { [TAG_COLUMNS.otherNames]: 'x'.repeat(257) }), 'other_name_chars'],
+    ['other names past the raw limit', fields(5, 'Five', { [TAG_COLUMNS.otherNames]: ';'.repeat(MAX_OTHER_NAMES_CHARS + 1) }), 'other_names_chars'],
+    ['too many other names', fields(5, 'Five', { [TAG_COLUMNS.otherNames]: Array.from({ length: MAX_OTHER_NAMES + 1 }, (_, i) => `n${i}`).join(';') }), 'other_names_count'],
+    ['no fields', { id: '9' }, null],
+  ])('%s: left out for a question, the whole list unreadable for the sync copy', async (_label, bad, limit: string | null) => {
     const caller = await read(graphOf([{ value: [bad, fields(2)] }]), 'caller');
     expect(caller.ok && caller.entries.map((e) => e.number)).toEqual([2]);
-    expect(await read(graphOf([{ value: [bad, fields(2)] }]), 'whole')).toEqual({ ok: false, reason: 'malformed' });
+    expect(await read(graphOf([{ value: [bad, fields(2)] }]), 'whole')).toEqual({ ok: false, reason: 'malformed', ...(limit ? { limit } : {}) });
+  });
+
+  it('asks Graph for small pages', async () => {
+    const tops: unknown[] = [];
+    const g = graphOf([{ value: [fields(1)] }]);
+    const api = g.api.getMockImplementation() as (path: string) => Record<string, unknown>;
+    g.api.mockImplementation((path: string) => {
+      const chain = api(path);
+      chain.top = (n: unknown) => (tops.push(n), chain);
+      return chain;
+    });
+    await read(g, 'whole');
+    expect(tops).toEqual([TAG_PAGE_SIZE]);
+    expect(TAG_PAGE_SIZE).toBeLessThanOrEqual(200);
+  });
+
+  describe('size limits', () => {
+    /** Distinct other names whose raw field is exactly `chars` long, `count` of them. */
+    function otherNames(count: number, chars: number): string {
+      const sep = count - 1;
+      const each = Math.floor((chars - sep) / count);
+      const names = Array.from({ length: count }, (_, i) => `${i}`.padStart(each, 'a'));
+      names[count - 1] = names[count - 1].padStart(chars - sep - each * (count - 1), 'b');
+      const raw = names.join(';');
+      expect(raw).toHaveLength(chars);
+      return raw;
+    }
+
+    it.each(['caller', 'whole'] as const)('%s: an entry at every field limit at once is read whole', async (mode) => {
+      // Fifty names of up to 256 characters fit in the raw limit only with separators to spare.
+      const raw = otherNames(MAX_OTHER_NAMES, Math.min(MAX_OTHER_NAMES_CHARS, MAX_OTHER_NAMES * (MAX_TAG_NAME_CHARS + 1) - 1));
+      const big = fields(7, 'n'.repeat(MAX_TAG_NAME_CHARS), {
+        [TAG_COLUMNS.otherNames]: raw,
+        [TAG_COLUMNS.type]: 't'.repeat(MAX_TAG_TYPE_CHARS),
+        [TAG_COLUMNS.description]: 'd'.repeat(MAX_TAG_DESCRIPTION_CHARS),
+      });
+      const r = await read(graphOf([{ value: [big] }]), mode);
+      expect(r.ok && r.entries[0].otherNames).toHaveLength(MAX_OTHER_NAMES);
+    });
+
+    it.each(['caller', 'whole'] as const)('%s: a raw other-names field of exactly the limit is read', async (mode) => {
+      const raw = `${'x'.repeat(MAX_TAG_NAME_CHARS)}${';'.repeat(MAX_OTHER_NAMES_CHARS - MAX_TAG_NAME_CHARS)}`;
+      expect(raw).toHaveLength(MAX_OTHER_NAMES_CHARS);
+      const r = await read(graphOf([{ value: [fields(7, 'Seven', { [TAG_COLUMNS.otherNames]: raw })] }]), mode);
+      expect(r.ok && r.entries[0].otherNames).toEqual(['x'.repeat(MAX_TAG_NAME_CHARS)]);
+    });
+
+    it('counts a repeated other name once', async () => {
+      const raw = Array.from({ length: MAX_OTHER_NAMES * 3 }, (_, i) => `n${i % MAX_OTHER_NAMES}`).join('\n');
+      const r = await read(graphOf([{ value: [fields(7, 'Seven', { [TAG_COLUMNS.otherNames]: raw })] }]), 'whole');
+      expect(r.ok && r.entries[0].otherNames).toHaveLength(MAX_OTHER_NAMES);
+    });
+
+    const PER_ENTRY = 1000;
+
+    /**
+     * Pages of entries keeping `total` characters between them, numbered from 1, chained on
+     * Graph's host. Each keeps PER_ENTRY (a 200-character name, the type `deal`, the rest
+     * description); the remainder is spread a character each over the first entries.
+     */
+    function pagesKeeping(total: number): Array<Record<string, unknown>> {
+      const count = Math.floor(total / PER_ENTRY);
+      const extra = total - count * PER_ENTRY;
+      const entries = Array.from({ length: count }, (_, i) => {
+        const name = `E${i + 1}`.padEnd(200, 'n');
+        const chars = PER_ENTRY + (i < extra ? 1 : 0);
+        return fields(i + 1, name, { [TAG_COLUMNS.description]: 'd'.repeat(chars - name.length - 'deal'.length) });
+      });
+      const pages: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < entries.length; i += TAG_PAGE_SIZE) {
+        const last = i + TAG_PAGE_SIZE >= entries.length;
+        pages.push({ value: entries.slice(i, i + TAG_PAGE_SIZE), ...(last ? {} : { '@odata.nextLink': `https://graph.microsoft.com/v1.0/next?page=${i}` }) });
+      }
+      return pages;
+    }
+
+    it.each(['caller', 'whole'] as const)('%s: a list keeping exactly the most characters is read whole', async (mode) => {
+      const r = await read(graphOf(pagesKeeping(MAX_TAG_LIST_CHARS)), mode);
+      expect(r.ok).toBe(true);
+      if (!r.ok) return;
+      expect(r.entries.reduce((n, e) => n + e.name.length + e.type.length + e.description.length, 0)).toBe(MAX_TAG_LIST_CHARS);
+    });
+
+    it.each(['caller', 'whole'] as const)('%s: one character more is too long, and no page past it is fetched', async (mode) => {
+      const pages = pagesKeeping(MAX_TAG_LIST_CHARS + 1);
+      const g = graphOf([...pages, ...pages]);
+      expect(await read(g, mode)).toEqual({ ok: false, reason: 'too_long', limit: 'list_chars' });
+      expect(g.paths).toHaveLength(pages.length);
+    });
+
+    it('stops at the most characters before the last page is fetched', async () => {
+      const pages = pagesKeeping(MAX_TAG_LIST_CHARS + PER_ENTRY * TAG_PAGE_SIZE * 2);
+      const g = graphOf(pages);
+      expect(await read(g, 'whole')).toEqual({ ok: false, reason: 'too_long', limit: 'list_chars' });
+      expect(g.paths.length).toBeLessThan(pages.length);
+    });
   });
 
   it('takes a number that arrives as text', async () => {

@@ -16,7 +16,7 @@ The firm keeps its tags in one SharePoint list. Each entry is a row:
 | Column (internal name) | Holds |
 |---|---|
 | `Title` | The name, such as the deal's code name. Required, at most 256 characters. |
-| `OtherNames` | Other names for the same thing, one per line or separated by semicolons. Each at most 256 characters. |
+| `OtherNames` | Other names for the same thing, one per line or separated by semicolons. At most 50 different names, each at most 256 characters, and at most 8,192 characters in the field as a whole. |
 | `TagType` | What kind of thing it is, such as `deal`, `client` or `subject`. Required, at most 64 characters. |
 | `TagDescription` | One line about it. At most 1,024 characters. |
 | `TagNumber` | A whole number from 1 to 9,007,199,254,740,991, different for every entry. Pick it at random. |
@@ -37,7 +37,20 @@ entry a person can't open is never matched for them, never filtered by, and
 never mentioned. Nothing tells them it exists.
 
 Keep the list short and owned. Fifty good entries do more than five hundred.
-A list of more than 5,000 entries isn't read at all.
+
+**Size limits.** These sit far above a real firm's list, and exist so that a
+large or malformed list can't make every question, and every read by the sync
+copy, hold a great deal of memory.
+
+| Limit | Past it |
+|---|---|
+| 5,000 entries | The list isn't read at all. |
+| 4,000,000 characters kept across the whole list (names, other names, types and descriptions together) | The list isn't read at all. The read stops there, without fetching more. |
+| 8,192 characters in one entry's `OtherNames`, checked before it is split | The entry is malformed. |
+| 50 different other names on one entry | The entry is malformed. |
+
+The server asks SharePoint for 200 entries at a time, so it never holds much
+of the list before these limits are checked.
 
 ## Turning it on
 
@@ -119,11 +132,20 @@ refusal is the same whatever is on the list.
 
 The sync copy reads the whole list with its own identity, which the list's own
 permissions let see every entry. That read is all or nothing. A failed page,
-a list over 5,000 entries, a malformed entry or two entries sharing a number
-makes the whole list unreadable, and nothing is sent. A list sent without one
+a list past a [size limit](#the-list), a malformed entry or two entries
+sharing a number makes the whole list unreadable, and nothing is sent. A list sent without one
 of its entries would read to the index as that entry deleted, so a failed read
 must never look like one. An entry with no number yet is left out, since no
 version of the list the index holds has it.
+
+Since an unreadable list stops the sync copy's writes, the sync copy logs why
+once each time the reason changes, as `[indexSync] tag list unreadable, nothing
+is written until it reads whole:` followed by a code. When a size limit is the
+reason the code names it: `too_long:entries`, `too_long:list_chars` or
+`too_long:pages` for the list, and `malformed:other_names_chars`,
+`malformed:other_names_count`, `malformed:other_name_chars`,
+`malformed:name_chars`, `malformed:type_chars` or `malformed:description_chars`
+for an entry. The line never names the entry.
 
 ### Describing the list to the index
 
