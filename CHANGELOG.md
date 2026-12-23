@@ -663,6 +663,14 @@ forward on its image alone.
   stream and its FAT in place rather than copying them, so a file at the full
   read size is checked in a few megabytes. A refused file is unreadable, so a
   read is still refused while a label is blocked.
+- With a sensitivity label blocked, `list_sharepoint_list_items` and
+  `GET /api/sharepoint/lists/items` returned a document library's rows with no
+  label check, and a row's fields carry its file's name. A library row whose
+  file label is blocked or can't be read is now dropped and audited, as a
+  folder listing drops the file. Folder rows and plain list rows are kept. One
+  extra call per request tells a library from a plain list, and each file row
+  costs one label lookup. When the list's kind can't be told, every row is
+  dropped. With no label blocked, nothing changes.
 - The sync copy kept reading a chosen site while a rebuild of that site, or a
   firm-wide clear, waited for the index to record it, because only mailbox
   reads checked the holds in the stop record. A site open, every operation on

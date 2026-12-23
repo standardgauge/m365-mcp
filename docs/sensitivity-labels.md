@@ -85,6 +85,7 @@ anything. With none blocked, the check makes no Graph calls at all.
 | Event body | `get_event` | `GET /api/calendar/events/{id}` | The event's `msip_labels` property |
 | Event moves | `move_event` | | `msip_labels` on the source event. Graph has no native event move, so the tool copies the event and deletes the original, and the copy carries no label: a blocked or unreadable source is refused before anything is written |
 | Folder listings | `list_onedrive`, `list_folders` (with `includeFiles`) | `GET /api/onedrive/folders` | `extractSensitivityLabels` per listed file; a blocked file is dropped, name and all. Folders carry no file label and are listed. The REST SharePoint folder route lists folders only. When Microsoft reports no label, the file is listed without its bytes being read, so its name can appear while Microsoft hasn't registered its label ([below](#a-label-microsoft-hasnt-registered-yet)) |
+| SharePoint list items | `list_sharepoint_list_items` | `GET /api/sharepoint/lists/items` | A document library's rows are its files, and their fields carry the file's name (`FileLeafRef`). Each file row is judged as a folder listing judges the file (`extractSensitivityLabels` on the row's drive item) and dropped, fields and all, when its label is blocked or can't be read. Folder rows are kept. A plain list's rows have no file and are returned. Whether the list is a library is asked once per call (`/lists/{id}/drive`); when that can't be told, every row is dropped. A library row whose file can't be addressed is dropped |
 | Event lists | `list_events` | `GET /api/calendar/events` | `msip_labels` per listed event; a blocked one is dropped, subject and all |
 | Subjects echoed by writes | `move_message`, `update_message`, `update_event` | `POST /api/mail/messages/{id}/move`, `PATCH /api/mail/messages/{id}`, `PATCH /api/calendar/events/{id}` | `msip_labels` on the item after the write (a moved message at its new id). The write goes ahead; `subject` is left out of the response when the label is blocked or can't be read, and the withholding is audited |
 | Free/busy | `get_schedule` | | Not read: a free/busy block carries no event id and no label. While any label is blocked, or the policy can't be read, no subjects are returned and each schedule carries `subjectsWithheld` |
@@ -233,7 +234,9 @@ search with `maxResults` 25 makes up to 26 extra calls, and reads the content
 of each hit Microsoft reports no label for, two at a time, never more than the
 inspection bound each. A folder listing makes
 one call per Office or PDF file in the page (up to 200 for `list_onedrive`), and
-`list_events` one per event. A listed file Graph can't label also costs a
+`list_events` one per event. `list_sharepoint_list_items` makes one call to tell
+a library from a plain list, then, for a library, one per file row (up to 100);
+a plain list costs nothing more. A listed file Graph can't label also costs a
 content read, usually a single chunk. An attachment list reads each file
 attachment and attached item from `$value`, since Graph reports no label for an
 attachment, two at a time and never more than the inspection bound: an attached
@@ -375,8 +378,10 @@ you find here.
   the copy would come out unlabelled, so a blocked event is refused rather than
   laundered into one `get_event` would return.
 - **OneNote, Planner, Teams and contacts.** No label is read on these.
-- **SharePoint list items** (`list_sharepoint_list_items`) are returned as fields,
-  and lists carry no file label.
+- **Plain SharePoint list rows** (`list_sharepoint_list_items` on a list that
+  isn't a document library) are returned as fields: they have no file, and so
+  no file label. A document library's rows are checked
+  ([above](#what-is-checked)).
 - **Other file types.** Only the types above are checked. An MP4 is checked
   through Graph only; nothing in its bytes is read.
 - **Container labels.** A label on a Team, group or site (as opposed to a file) is

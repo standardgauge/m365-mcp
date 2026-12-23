@@ -72,6 +72,7 @@ import { collectPage } from '../../services/graphPaging.js';
 import { readMailAttachment } from '../../services/mailAttachmentContent.js';
 import { extractText, textFormatOf, unsupportedFormatError } from '../../services/textExtraction.js';
 import { LabelGate } from '../../services/sensitivityLabels.js';
+import { listItemLabelPlan } from '../../services/listItemLabels.js';
 import { withImmutableIds } from '../../services/immutableIds.js';
 import { evalSearchEnabled, searchByMeaning, searchByMeaningEnabled, type MeaningArgs, type MeaningContext, type MeaningMode } from '../../services/meaningSearch.js';
 import { configuredBackend, MAX_SITES_PER_QUESTION, QUESTION_MAX_CHARS } from '../../services/meaningBackend.js';
@@ -962,13 +963,16 @@ const tools: ToolDef[] = [
       const graph = createGraphClient(token);
       const offset = Math.max(0, Number(args.offset) || 0);
       const maxResults = Math.min(Math.max(1, Number(args.maxResults) || 50), 100);
+      // A document library's rows name its files: a row whose file label is blocked is dropped.
+      // The page can come back short; paging is by Graph offset, so nothing is skipped.
+      const labels = await listItemLabelPlan(graph, labelGate(session, 'list_sharepoint_list_items'), String(args.siteId), String(args.listId));
       const listPath = `/sites/${args.siteId}/lists/${args.listId}/items`;
-      const fetchFirst = () => graph.api(listPath).expand('fields').top(SHAREPOINT_PAGE_SIZE).get();
+      const fetchFirst = () => graph.api(listPath).expand(labels.expand).top(SHAREPOINT_PAGE_SIZE).get();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const fetchNext = (link: string) => graph.api(link).get() as Promise<any>;
       const page = await collectPage(fetchFirst, fetchNext, offset, maxResults);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const items = (page.items as any[]).map((item: any) => ({ id: item.id, fields: item.fields ?? {}, lastModifiedDateTime: item.lastModifiedDateTime }));
+      const items = (await labels.filter(page.items as any[])).map((item: any) => ({ id: item.id, fields: item.fields ?? {}, lastModifiedDateTime: item.lastModifiedDateTime }));
       return { items, count: items.length, hasMore: page.hasMore, nextOffset: page.nextOffset, limit: maxResults, truncated: page.hasMore };
     },
   },
