@@ -430,6 +430,12 @@ of the person's folders, read with the sync copy's own site identity
   again before every operation, the number included. A site renewed while a
   work is open refuses that work's next read as `opt-in-mismatch`; only work
   the index names under the new number reads it.
+- **Clears waiting for the index.** While a clear covering the site, or the
+  whole firm, waits for the index to record it, the site is opened by nothing
+  and every operation of a work already open is refused as `held`, as a
+  mailbox's are. The work is left unread and the cycle is kept; the site reads
+  again once the console releases the hold. A rebuild keeps the chosen row, so
+  the hold is the only thing that stops a rebuilt site's reads meanwhile.
 - **The source list** is the site's drives, as Graph lists them to the
   identity. The check pass answers an item named under a mail folder, or a
   drive that isn't the site's own, as removed, unread.

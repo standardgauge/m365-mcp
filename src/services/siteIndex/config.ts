@@ -78,6 +78,9 @@ export function siteIndexEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
  *    ran out.
  *  - `opt-in-mismatch`: the site is chosen under another opt-in number than
  *    the one the index named.
+ *  - `held`: a clear covering the site, or the whole firm, is waiting for the
+ *    index to record it (the hold in the stop record), or a hold row can't be
+ *    read and so covers everything.
  *  - `site-not-granted`: the site is chosen but Graph refuses it to the
  *    identity: an administrator hasn't granted it yet.
  *  - `site-not-allowed`: the site isn't on the allow-list.
@@ -85,7 +88,8 @@ export function siteIndexEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
  *  - `write-refused`: a write was attempted.
  *  - `path-refused`: something other than the chosen site's files was asked for.
  *  - `audit-unavailable`: the audit row couldn't be written.
- *  - `record-unavailable`: the chosen list or the tripwire record couldn't be read.
+ *  - `record-unavailable`: the chosen list, the stop record's holds or the
+ *    tripwire record couldn't be read.
  */
 export type SiteRefusal =
   | 'disabled'
@@ -99,6 +103,7 @@ export type SiteRefusal =
   | 'cycle-ended'
   | 'site-not-chosen'
   | 'opt-in-mismatch'
+  | 'held'
   | 'site-not-granted'
   | 'site-not-allowed'
   | 'drive-refused'

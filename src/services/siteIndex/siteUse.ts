@@ -19,15 +19,17 @@
  * once a label is blocked, it refuses every read until a new cycle proves
  * label support.
  *
- * A cycle opens one chosen site at a time. The site must be on the chosen
+ * A cycle opens one chosen site at a time. No clear covering the site or the
+ * whole firm may be waiting for the index (the holds in the stop record), and
+ * the site must be on the chosen
  * list within its lifetime, under the opt-in number the index named, and on
  * the allow-list, and Graph must let the
  * identity list its drives, every page of them; the audit row naming the
  * site is written before that list is asked for. Its session offers three operations, each on one
  * of the site's own drives: the change feed, the batch read and the batch
  * check. Before each one it checks that chosen sites are still on and this is
- * still the sync copy, then the cycle, the tripwire record and the chosen list
- * again, under the opt-in number the site was opened with, and writes its audit row naming the site; any of those
+ * still the sync copy, then the cycle, the tripwire record, the holds and the
+ * chosen list again, under the opt-in number the site was opened with, and writes its audit row naming the site; any of those
  * failing refuses it. Each runs through a Graph client that reads only that
  * site's drives (siteGraph.ts), never through what the index sent, and under
  * the same allow-list, deny-list and blocked labels as every other read. The
@@ -40,6 +42,8 @@ import { logAccessStrict } from '../auditLog.js';
 import { readChanges, type ChangePage, type FeedGrant } from '../changeFeed/changeFeed.js';
 import { batchCheck, batchRead, type CheckOutcome, type IndexBatchContext, type ReadOutcome } from '../indexBatch.js';
 import { loadBlockedLabelIds } from '../labelPolicy.js';
+import { GrantRefused } from '../indexGrants/config.js';
+import { holdCoveringSite, readControl, type HoldEntry } from '../indexGrants/stopRecord.js';
 import { encodeGraphId } from '../opaqueId.js';
 import { getAllowedSites } from '../serviceSettings.js';
 import { activeChosenSite } from './chosenSites.js';
@@ -157,8 +161,29 @@ async function siteDrives(raw: GraphLike, siteId: string): Promise<Set<string>> 
   throw incomplete(`still paging after ${MAX_DRIVE_PAGES} pages`);
 }
 
-/** The site is chosen and within its lifetime, under `optInNumber` when given, and on the allow-list. */
+/**
+ * No clear covering the site, or the whole firm, is waiting for the index.
+ * The console writes the hold before anything else and releases it only once
+ * the index has recorded the clear (indexConsole/requests.ts), so until then
+ * the site is read by nobody. A rebuild keeps the site's chosen row, so this
+ * is the only thing that stops its reads meanwhile. A hold row this build
+ * can't read covers everything (stopRecord.ts), and holds that can't be read
+ * at all refuse the read.
+ */
+async function requireNotHeld(tenantId: string, siteId: string): Promise<void> {
+  let holds: readonly HoldEntry[];
+  try {
+    holds = (await readControl(tenantId)).holds;
+  } catch (err) {
+    if (err instanceof GrantRefused && err.reason === 'disabled') throw new SiteRefused('disabled', 'index grants are off, so no site is chosen');
+    throw new SiteRefused('record-unavailable', 'the stop record\'s holds could not be read');
+  }
+  if (holdCoveringSite(holds, siteId)) throw new SiteRefused('held', 'a clear covering this site is waiting for the index');
+}
+
+/** No clear holds the site, it is chosen and within its lifetime, under `optInNumber` when given, and on the allow-list. */
 async function requireChosenAndAllowed(tenantId: string, siteId: string, now: number, optInNumber?: number): Promise<void> {
+  await requireNotHeld(tenantId, siteId);
   const chosen = await activeChosenSite(siteId, now, tenantId);
   if (!chosen) throw new SiteRefused('site-not-chosen', 'the site is not chosen, or its lifetime has run out');
   if (optInNumber !== undefined && chosen.optInNumber !== optInNumber) {

@@ -400,3 +400,12 @@ export function holdCoveringMailbox(holds: readonly HoldEntry[], ownerId: string
   const owner = ownerId.toLowerCase();
   return holds.find((h) => h.target.kind === 'firm' || (h.target.kind === 'mailbox' && h.target.owner === owner)) ?? null;
 }
+
+/**
+ * The first open hold covering one chosen site, or null: a hold on the site
+ * itself or on the whole firm. The site is matched exactly, as the console
+ * keys its chosen row on it (indexConsole/chosenSites.ts).
+ */
+export function holdCoveringSite(holds: readonly HoldEntry[], siteId: string): HoldEntry | null {
+  return holds.find((h) => h.target.kind === 'firm' || (h.target.kind === 'site' && h.target.site === siteId)) ?? null;
+}

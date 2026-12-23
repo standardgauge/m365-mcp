@@ -15,8 +15,8 @@ the permission alerts are live are built ([chosen sites](index-sites.md), threat
 and so is the sync loop, which reads opted-in mail through grants and chosen sites through the site
 identity ([index sync loop](index-sync.md), threat model section 20). Still open: the row 6.2
 decisions on who may run code as the sync copy and which identity holds the Graph app role or any
-Exchange RBAC for Applications assignment, and holding a site's reads while a clear covering it
-waits for the index (tracked separately).
+Exchange RBAC for Applications assignment. A site's reads are held while a clear covering it, or
+the firm, waits for the index, as a mailbox's are (threat model row 19.3).
 
 **Result: not a pass.** The current design is much smaller than the one this
 review first looked at. This server now makes every call: nothing outside it

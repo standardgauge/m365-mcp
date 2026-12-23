@@ -113,8 +113,9 @@ happens:
 
 1. A hold on the target is added to this server's stop record. The sync copy
    reads that record before every open and every operation, and reads nothing
-   a hold covers, a rebuild included, until the hold is released. A hold
-   refuses with `held` and keeps the grant.
+   a hold covers, a rebuild included, until the hold is released, for a
+   mailbox and a chosen site alike. A hold refuses with `held` and keeps the
+   grant or the chosen row.
 2. The request is written to `IndexRequests` before anything is ended or
    sent, so a crash, a restart or a failure part way doesn't lose it. If a
    read shows it wasn't written, nothing has been ended or asked, the console
