@@ -5,17 +5,19 @@
 // a URL the parser accepts, https, no user info, query or fragment, and a host
 // that is a private address or a name every answer of which is private. So
 // the whole authority is read here, not just its host: after the host comes
-// nothing or a port, and a bracketed host is a well-formed IPv6 address. A template can't resolve a name,
-// so a name passes here and the image resolves it at startup and on every
-// connection. Everything else the image would refuse is refused here first, at
+// nothing or a port, and a bracketed host is a well-formed IPv6 address. A
+// template can't resolve a name, so a name passes here and the image resolves
+// it at startup and on every connection. Everything else the image would refuse is refused here first, at
 // deployment, instead of as a copy that won't start.
 //
 // The check is never looser than the image's: src/__tests__/indexAddress.test.ts
 // runs every case in infra/snapshots/index-address.bicepparam through the
 // image's own check and fails if this one accepts a URL that one refuses. It is
-// stricter in two places, both spelt out there: an IPv4 address must be written
-// as four plain decimal numbers, and an IPv6 address must be in fc00::/7 as
-// written, so an IPv4-mapped form is refused rather than decoded.
+// stricter in three places, as docs/index-sync.md says: an IPv4 address must be
+// written as four plain decimal numbers; an IPv6 address must be in fc00::/7 as
+// written, in hex groups, so an IPv4-mapped form is refused rather than decoded;
+// and a name may hold only letters, digits, dots, hyphens and underscores
+// (isName below), so an international name must be in its xn-- form.
 //
 // Private means what the image says it means: 10/8, 172.16/12, 192.168/16,
 // 100.64/10 and fc00::/7.
