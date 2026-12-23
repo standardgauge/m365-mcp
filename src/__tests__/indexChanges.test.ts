@@ -13,7 +13,10 @@
  *  - a Microsoft workload's app-only Entra token is taken, and a delegated
  *    token, another audience or another key is refused; administrators
  *    issuing for one identity at the same moment, fresh or over a revoked
- *    credential, get one live credential, never two;
+ *    credential, get one live credential, never two; once an identity has a
+ *    reservation, only its live holder authenticates, and a revoked holder
+ *    refuses the identity rather than promoting another row; and no Entra
+ *    credential is issued until MCP_INDEX_CHANGES_ENTRA_ISSUE is on;
  *  - the rebuild cap: one rebuild a partition an hour, calls inside the hour
  *    join one later slot and hold the target, a fourth in 24 hours answers
  *    rebuild_cap and so does every later call until an administrator's
@@ -55,7 +58,7 @@ process.env.AZURE_STORAGE_CONNECTION_STRING = 'UseDevelopmentStorage=true';
 process.env.AZURE_TENANT_ID = '99999999-9999-4999-8999-999999999999';
 
 import { memoryTables } from './fixtures/memoryTables';
-import { GRANT_KEY_ENV, INDEX_GRANTS_ENV } from '../services/indexGrants/config.js';
+import { GRANT_KEY_ENV, GrantRefused, INDEX_GRANTS_ENV } from '../services/indexGrants/config.js';
 import { resetGrantStoreForTests } from '../services/indexGrants/grantStore.js';
 import { readControl, resetStopRecordForTests } from '../services/indexGrants/stopRecord.js';
 import { setIndexConsoleCallsForTests, type CallOutcome, type ClearStatus, type IndexConsoleCalls, type IndexStatus, type IndexTarget } from '../services/indexConsole/indexCalls.js';
@@ -63,7 +66,7 @@ import { isHeld, resetRequestsForTests, retryWaiting, RETRY_INTERVAL_MS } from '
 import { stopIndexConsoleForTests, tick } from '../services/indexConsole/retryLoop.js';
 import { resetChosenSitesForTests } from '../services/indexConsole/chosenSites.js';
 import { adminClear } from '../services/indexConsole/consoleService.js';
-import { INDEX_CHANGES_ENV, VOLUME_ALERT_ENV } from '../services/indexChanges/config.js';
+import { ENTRA_ISSUE_ENV, INDEX_CHANGES_ENV, VOLUME_ALERT_ENV } from '../services/indexChanges/config.js';
 import { NONCE_KEEP_MS, resetNoncesForTests, signRequest, sweepNonces } from '../services/indexChanges/auth.js';
 import { issueSystem, listSystems, resetSystemsForTests, revokeSystem, systemForObjectId, type SystemCredential } from '../services/indexChanges/systems.js';
 import { CAP_ALERT_MARKER, REBUILD_SPACING_MS, resetRebuildCapForTests } from '../services/indexChanges/rebuildCap.js';
@@ -231,6 +234,7 @@ beforeEach(() => {
   delete process.env[VOLUME_ALERT_ENV];
   process.env[INDEX_GRANTS_ENV] = 'true';
   process.env[INDEX_CHANGES_ENV] = 'true';
+  process.env[ENTRA_ISSUE_ENV] = 'true';
   process.env[GRANT_KEY_ENV] = randomBytes(32).toString('hex');
   process.env.MCP_SESSION_HMAC_KEY = randomBytes(32).toString('hex');
   process.env.MCP_DATA_ENCRYPTION_KEY = randomBytes(32).toString('hex');
@@ -548,10 +552,10 @@ describe('an Entra app-only token', () => {
     expect((await bearer(token({ oid: OTHER, sub: OTHER }), { requestId: 'relabel-0031', action: 'check', targets: [MAILBOX] })).status).toBe(401);
   });
 
-  it('authenticates only the reservation holder when a revision from before reservations writes a row during a deployment', async () => {
-    // The revision being replaced checked the table before this issue's
-    // transaction and writes its random row, with no reservation, after this
-    // issue's own check: neither write collides with the other.
+  it('authenticates only the live reservation holder, and nothing once it is revoked, when a row without a reservation lands beside it', async () => {
+    // A revision from before reservations, were one still running with
+    // issuing on, writes its random row after this issue's own check: neither
+    // write collides with the other.
     const legacyId = 'sys_oldrevisionrow00000';
     let landed = false;
     memoryTables.beforeCreate = async (table, e) => {
@@ -567,15 +571,42 @@ describe('an Entra app-only token', () => {
     expect(landed).toBe(true);
     expect(issued).not.toBeNull();
     expect(liveEntra(OTHER).map((r) => r.systemId).sort()).toEqual([issued!.system.systemId, legacyId].sort());
-    // Both rows are live, but only the reservation's holder is the identity.
+    // Only the reservation's holder is the identity.
     expect((await systemForObjectId(TENANT, OTHER))?.systemId).toBe(issued!.system.systemId);
     const res = await bearer(token({ oid: OTHER, sub: OTHER }), { requestId: 'relabel-0032', action: 'check', targets: [MAILBOX] });
     expect([res.status, res.body.state]).toEqual([202, 'queued']);
-    // The stray row still refuses another issue until an administrator revokes it.
     expect(await issueSystem({ name: 'third', limits: ALL, auth: { kind: 'entra', objectId: OTHER }, createdBy: 'a' })).toBeNull();
-    // With the holder revoked the stray row is the only live one, as if from before reservations.
+    // Revoking the holder refuses the identity from the next call; the other row is never promoted.
     await revokeSystem(TENANT, issued!.system.systemId);
-    expect((await systemForObjectId(TENANT, OTHER))?.systemId).toBe(legacyId);
+    expect(await systemForObjectId(TENANT, OTHER)).toBeNull();
+    expect((await bearer(token({ oid: OTHER, sub: OTHER }), { requestId: 'relabel-0033', action: 'check', targets: [MAILBOX] })).status).toBe(401);
+  });
+
+  it('refuses an identity whose reservation names no readable credential, even with one live row', async () => {
+    expect(await issueSystem({ name: 'held', limits: ALL, auth: { kind: 'entra', objectId: OTHER }, createdBy: 'a' })).not.toBeNull();
+    const rows = memoryTables.table('IndexChangeSystems');
+    const key = `${(liveEntra(OTHER)[0] as { partitionKey: string }).partitionKey}\u0000entra_${OTHER}`;
+    const reservation = rows.get(key) as { partitionKey: string; rowKey: string };
+    expect(reservation).toBeDefined();
+    for (const systemId of ['sys_nosuchcredential0000', 'not-a-system-id']) {
+      rows.set(key, memoryTables.stamp({ ...reservation, systemId }));
+      expect(liveEntra(OTHER)).toHaveLength(1);
+      expect(await systemForObjectId(TENANT, OTHER)).toBeNull();
+    }
+  });
+
+  it('issues no Entra credential until MCP_INDEX_CHANGES_ENTRA_ISSUE is on, and writes nothing', async () => {
+    delete process.env[ENTRA_ISSUE_ENV];
+    const before = memoryTables.rows('IndexChangeSystems').length;
+    await expect(issueSystem({ name: 'staged', limits: ALL, auth: { kind: 'entra', objectId: OTHER }, createdBy: 'a' })).rejects.toThrow(GrantRefused);
+    expect(memoryTables.rows('IndexChangeSystems')).toHaveLength(before);
+    // A signing secret doesn't depend on reservations, so it is still issued.
+    expect(await issueSystem({ name: 'signed', limits: ALL, auth: { kind: 'secret' }, createdBy: 'a' })).not.toBeNull();
+    // The credential issued while it was on still authenticates.
+    const res = await bearer(token({}), { requestId: 'relabel-0034', action: 'check', targets: [MAILBOX] });
+    expect([res.status, res.body.state]).toEqual([202, 'queued']);
+    process.env[ENTRA_ISSUE_ENV] = 'true';
+    expect(await issueSystem({ name: 'staged', limits: ALL, auth: { kind: 'entra', objectId: OTHER }, createdBy: 'a' })).not.toBeNull();
   });
 
   it('writes nothing of a refused issue, and lists no reservation as a credential', async () => {

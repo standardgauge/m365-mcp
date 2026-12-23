@@ -127,11 +127,12 @@ There are two kinds:
   the reservation over. An issue is also refused while any live credential
   from before reservations names the identity, one or several: two such rows
   stay ambiguous, and authentication refuses them, until an administrator
-  revokes them. While the reservation names a live credential, that
-  credential is the only one a token authenticates as. During a deployment the
-  revision being replaced still issues rows without a reservation, and one can
-  land after a new issue's check; it is listed and refuses further issues
-  until revoked, but it never authenticates in the holder's place.
+  revokes them. Once an identity has a reservation, only the credential it
+  names authenticates, and only while that credential is live: revoking it
+  refuses the identity from the next call, even if some other row still names
+  it. Issuing Entra credentials is off until the operator turns on
+  `MCP_INDEX_CHANGES_ENTRA_ISSUE`, after an upgrade has finished
+  ([turning on Entra credentials](#turning-on-entra-credentials)).
 - **A signing secret that expires**, for anything else. Issued for 1 to 365
   days (90 by default) and shown once. Nothing stores it: it is derived from
   `MCP_SESSION_HMAC_KEY`, the credential's id and a salt on its row, so
@@ -139,6 +140,41 @@ There are two kinds:
 
 Revoking a credential refuses its next call. To rotate a secret, issue a new
 credential and revoke the old one once the system uses the new one.
+
+### Turning on Entra credentials
+
+A revision from before reservations writes an Entra credential with no
+reservation, and nothing the newer revision does can stop that write landing
+after its own check. So the upgrade is staged: a revision with reservations
+refuses to issue an Entra credential (`400`, saying why) until
+`MCP_INDEX_CHANGES_ENTRA_ISSUE=true`. Signing secrets are issued either way,
+and credentials already issued keep working.
+
+1. Deploy a release whose CHANGELOG lists `MCP_INDEX_CHANGES_ENTRA_ISSUE`, or
+   later, and wait for the deployment to finish.
+2. Confirm no older revision is running. Every active revision must run an
+   image of that release or later:
+
+   ```bash
+   az containerapp revision list -n m365-mcp -g rg-m365-mcp \
+     --query "[?properties.active].{name:name, image:properties.template.containers[0].image, replicas:properties.replicas}" -o table
+   ```
+
+   A revision still listed with an older image is still serving or draining.
+   Wait until it is gone (or deactivate it with `az containerapp revision
+   deactivate`) and list again.
+3. Turn issuing on:
+
+   ```bash
+   az containerapp update -n m365-mcp -g rg-m365-mcp --set-env-vars MCP_INDEX_CHANGES_ENTRA_ISSUE=true
+   ```
+
+   That rolls a new revision, but the one it replaces already uses
+   reservations and refuses Entra issues, so nothing writes without one.
+
+Before rolling back to a version from before reservations, turn it off
+(`--remove-env-vars MCP_INDEX_CHANGES_ENTRA_ISSUE`) and repeat these steps
+after rolling forward again.
 
 ### Who can reach it
 
@@ -327,6 +363,7 @@ fail open, so a refusal is still answered when the audit store is down too.
 | `MCP_INDEX_CHANGES_ENABLED` | Both | off | Turns the webhook on, together with `MCP_INDEX_GRANTS_ENABLED`. In the sync copy, turns on sending `check` asks. |
 | `MCP_INDEX_CHANGES_ALERT_PER_HOUR` | Answering | 60 | Calls from one system in an hour above which the operator is alerted. |
 | `MCP_INDEX_CHANGES_AUDIENCES` | Answering | none | Extra audiences an Entra token may carry, comma separated. |
+| `MCP_INDEX_CHANGES_ENTRA_ISSUE` | Answering | off | Lets an administrator issue Entra credentials. Turn it on only once no revision from before reservations is running ([turning on Entra credentials](#turning-on-entra-credentials)). |
 | `RATE_LIMIT_INDEX_CHANGES_PER_MINUTE` | Answering | 60 | Requests per client address per minute, both routes together. `0` turns the limit off. |
 
 Set `MCP_INDEX_CHANGES_ENABLED` on the sync copy as well as the answering

@@ -70,7 +70,11 @@ forward on its image alone.
   app-only token, or requests signed with HMAC-SHA256 under a secret that
   expires. An Entra identity holds one live credential, enforced by a
   reservation row written in the same transaction as the credential, so two
-  administrators issuing for it at once get one credential, not two. Only the credential the reservation names authenticates, so a row the previous revision writes during a deployment can't make the identity ambiguous. A replayed signed request, an expired secret, and a target or
+  administrators issuing for it at once get one credential, not two. Once an
+  identity has a reservation, only its live holder authenticates; a revoked
+  holder refuses the identity. Issuing Entra credentials is off until the
+  operator sets `MCP_INDEX_CHANGES_ENTRA_ISSUE=true` after confirming no older
+  revision is running. A replayed signed request, an expired secret, and a target or
   action outside the credential are refused. Rebuild and stop go through the
   console's clear path and succeed only once the index has written the entry;
   otherwise they answer an error and the request waits, held, and is retried.
