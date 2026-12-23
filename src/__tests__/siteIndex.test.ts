@@ -21,7 +21,10 @@
  *    under a key that isn't its site's, chooses nothing;
  *  - while a clear covering a site or the whole firm waits for the index, or a
  *    hold can't be read, the site is opened and read by nothing: `held`, with
- *    its chosen row kept, until the hold is released.
+ *    its chosen row kept, until the hold is released;
+ *  - while an administrator has suspended the sync copy, or the switch row
+ *    can't be read, no cycle starts and no site is opened or read: `suspended`,
+ *    with the chosen row kept, until Resume.
  */
 import { jest } from '@jest/globals';
 import { createHash, randomBytes } from 'crypto';
@@ -56,7 +59,8 @@ import { SYNC_READ_TABLES, SYNC_READ_WRITE_TABLES } from '../services/syncTables
 import { listChosenSites } from '../services/siteIndex/chosenSites.js';
 import { listChosenSites as listConsoleChosenSites, putChosenSite, removeChosenSites, resetChosenSitesForTests } from '../services/indexConsole/chosenSites.js';
 import { INDEX_GRANTS_ENV, type GrantLifetime } from '../services/indexGrants/config.js';
-import { releaseHold, writeHold } from '../services/indexGrants/stopRecord.js';
+import { controlTarget, releaseHold, writeHold, writeSuspend } from '../services/indexGrants/stopRecord.js';
+import { getTableClient } from '../services/storageClient.js';
 import { requestClear, resetRequestsForTests } from '../services/indexConsole/requests.js';
 import { restrictToSite, setSiteGraphFactoryForTests } from '../services/siteIndex/siteGraph.js';
 import { resetTripwireForTests } from '../services/siteIndex/tripwire.js';
@@ -1220,6 +1224,75 @@ describe('a clear waiting for the index holds the site', () => {
   });
 });
 
+describe('an administrator\'s suspend stops every site read', () => {
+  const suspend = (on: boolean) => asAnsweringCopy(() => writeSuspend(TENANT, on, 'admin@fabrikam.com', clockMs));
+
+  it('refuses the open and every operation of an open site with no Graph read, keeps the row, and reads again after Resume', async () => {
+    tenant.granted.add(OTHER);
+    await pick(OTHER);
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    const open = await cycle.openSite(CHOSEN, under(CHOSEN));
+    await suspend(true);
+    const before = graphCalls().length;
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('suspended');
+    expect(await refusal(cycle.openSite(OTHER, under(OTHER)))).toBe('suspended');
+    expect(await refusal(open.readChanges({ driveId: DRIVE }))).toBe('suspended');
+    expect(await refusal(open.batchRead({ driveId: DRIVE }, ['f1']))).toBe('suspended');
+    expect(await refusal(open.batchCheck({ driveId: DRIVE }, ['f1']))).toBe('suspended');
+    expect(graphCalls().length).toBe(before);
+    // Suspend keeps the choice.
+    expect((await listChosenSites(TENANT)).map((c) => c.siteId)).toEqual(expect.arrayContaining([CHOSEN, OTHER]));
+
+    // Resume: the same session reads again, and the site opens without being chosen again.
+    await suspend(false);
+    expect((await open.batchRead({ driveId: DRIVE }, ['f1']))[0]).toMatchObject({ outcome: 'changed' });
+    await cycle.openSite(CHOSEN, under(CHOSEN));
+  });
+
+  it('starts no cycle while suspended, before the tripwire or any site is read', async () => {
+    await suspend(true);
+    expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('suspended');
+    expect(graphCalls()).toEqual([]);
+    await suspend(false);
+    await (await startSiteCycle({ tenantId: TENANT, now })).openSite(CHOSEN, under(CHOSEN));
+  });
+
+  it('a switch row this build can\'t read counts as suspended', async () => {
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    const open = await cycle.openSite(CHOSEN, under(CHOSEN));
+    await asAnsweringCopy(() => getTableClient('IndexGrantStops').createEntity({ partitionKey: controlTarget(TENANT), rowKey: `suspend_${String(clockMs).padStart(15, '0')}_0123456789abcdef`, suspended: 'perhaps' }));
+    const before = graphCalls().length;
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('suspended');
+    expect(await refusal(open.batchRead({ driveId: DRIVE }, ['f1']))).toBe('suspended');
+    expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('suspended');
+    expect(graphCalls().length).toBe(before);
+  });
+
+  it('refuses when the switch can\'t be read, before any call to the site', async () => {
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    memoryTables.beforeList = (t) => {
+      if (t === 'IndexGrantStops') throw new Error('storage down');
+    };
+    const before = graphCalls().length;
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('record-unavailable');
+    expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('record-unavailable');
+    expect(graphCalls().length).toBe(before);
+  });
+
+  it('the label proof reads nothing from the proof site while suspended', async () => {
+    proofEnv();
+    tenant.graphLabels.set('proof-docx', [LABEL]);
+    tenant.graphLabels.set('proof-pdf', [LABEL]);
+    await asAnsweringCopy(() => addGlobalDenyEntry(TENANT, 'label', LABEL, 'admin@fabrikam.com'));
+    await suspend(true);
+    expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('suspended');
+    expect(chosenSiteCalls()).toEqual([]);
+    await suspend(false);
+    await startSiteCycle({ tenantId: TENANT, now });
+    expect(chosenSiteCalls().length).toBeGreaterThan(0);
+  });
+});
+
 describe('the sync loop reads a chosen site through the cycle', () => {
   /** A site's work, from due to the last write, against an index that takes everything. */
   async function siteWork(cycles: SiteCycles, optInRecord: number): Promise<{ result: unknown; calls: Array<{ call: string; body: Record<string, unknown> }> }> {
@@ -1303,5 +1376,33 @@ describe('the sync loop reads a chosen site through the cycle', () => {
     await asAnsweringCopy(() => releaseHold(TENANT, view.requestId, clockMs));
     expect((await siteWork(cycles, optInNumber)).result).toMatchObject({ outcome: 'done' });
     expect(started).toBe(1);
+  });
+
+  it('reads nothing while suspended, sends nothing to the index, keeps the cycle and leaves the tripwire alone', async () => {
+    const production = productionSiteDeps(now);
+    let started = 0;
+    const cycles = new SiteCycles({ ...production, startCycle: () => (started++, production.startCycle()) });
+    expect((await siteWork(cycles, optInNumber)).result).toMatchObject({ outcome: 'done' });
+    await asAnsweringCopy(() => writeSuspend(TENANT, true, 'admin@fabrikam.com', clockMs));
+    const before = chosenSiteCalls().length;
+    const { result, calls } = await siteWork(cycles, optInNumber);
+    expect(result).toEqual({ outcome: 'not_read', why: 'site:suspended' });
+    expect(calls).toEqual([]);
+    expect(chosenSiteCalls().length).toBe(before);
+    expect(memoryTables.rows('IndexSiteTripwire').some((r) => (r as { tripped?: unknown }).tripped === 'true')).toBe(false);
+    await asAnsweringCopy(() => writeSuspend(TENANT, false, 'admin@fabrikam.com', clockMs));
+    expect((await siteWork(cycles, optInNumber)).result).toMatchObject({ outcome: 'done' });
+    expect(started).toBe(1);
+  });
+
+  it('a cycle refused as suspended starts at the next work after Resume, not after the retry wait', async () => {
+    await asAnsweringCopy(() => writeSuspend(TENANT, true, 'admin@fabrikam.com', clockMs));
+    const cycles = new SiteCycles(productionSiteDeps(now));
+    const { result, calls } = await siteWork(cycles, optInNumber);
+    expect(result).toEqual({ outcome: 'not_read', why: 'site:suspended' });
+    expect(calls).toEqual([]);
+    expect(graphCalls()).toEqual([]);
+    await asAnsweringCopy(() => writeSuspend(TENANT, false, 'admin@fabrikam.com', clockMs));
+    expect((await siteWork(cycles, optInNumber)).result).toMatchObject({ outcome: 'done' });
   });
 });

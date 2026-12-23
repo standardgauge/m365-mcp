@@ -78,6 +78,9 @@ export function siteIndexEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
  *    ran out.
  *  - `opt-in-mismatch`: the site is chosen under another opt-in number than
  *    the one the index named.
+ *  - `suspended`: an administrator has suspended the sync copy (the switch in
+ *    the stop record), or the newest switch row can't be read and so counts
+ *    as suspended. The chosen row is kept; reads resume on Resume.
  *  - `held`: a clear covering the site, or the whole firm, is waiting for the
  *    index to record it (the hold in the stop record), or a hold row can't be
  *    read and so covers everything.
@@ -88,8 +91,8 @@ export function siteIndexEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
  *  - `write-refused`: a write was attempted.
  *  - `path-refused`: something other than the chosen site's files was asked for.
  *  - `audit-unavailable`: the audit row couldn't be written.
- *  - `record-unavailable`: the chosen list, the stop record's holds or the
- *    tripwire record couldn't be read.
+ *  - `record-unavailable`: the chosen list, the stop record's switch and holds
+ *    or the tripwire record couldn't be read.
  */
 export type SiteRefusal =
   | 'disabled'
@@ -103,6 +106,7 @@ export type SiteRefusal =
   | 'cycle-ended'
   | 'site-not-chosen'
   | 'opt-in-mismatch'
+  | 'suspended'
   | 'held'
   | 'site-not-granted'
   | 'site-not-allowed'

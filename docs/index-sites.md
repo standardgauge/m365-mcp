@@ -244,21 +244,27 @@ from any site unless every check passes:
 1. Chosen sites are on, this is the sync copy, and it holds neither session
    store key.
 2. Every setting above is present and well formed.
-3. The tripwire has never opened anything.
-4. Both permission alert rules are live.
-5. The tripwire passes now.
-6. While any label is blocked, label support is proved.
+3. An administrator hasn't suspended the sync copy
+   ([Suspend](index-console.md#suspend-and-end-all)), and its newest switch
+   row can be read.
+4. The tripwire has never opened anything.
+5. Both permission alert rules are live.
+6. The tripwire passes now.
+7. While any label is blocked, label support is proved.
 
 A cycle lasts an hour. After that it refuses every read and the loop starts a
 new one, so the tripwire runs at least hourly while sync runs. The loop shares
 one cycle between its workers and starts a new one before a work the current
 one wouldn't outlast; a cycle that couldn't start isn't tried again for five
-minutes ([the sync loop](index-sync.md#a-chosen-sites-work)). A site is opened
+minutes, except one refused as suspended, which is tried at the next work ([the sync loop](index-sync.md#a-chosen-sites-work)). A site is opened
 for a work only under the opt-in number on its chosen row, the one the index
 named, and every operation of the work checks the row still carries it, so a
 renewal part way through refuses the stale work's next read.
 
-Within a cycle the loop opens one picked site at a time. No clear covering the
+Within a cycle the loop opens one picked site at a time. While the sync copy
+is suspended, or its newest switch row can't be read, no site is opened and
+every operation on an open one is refused as `suspended`, with nothing read;
+the site stays picked, and reads resume after Resume. No clear covering the
 site, or the whole firm, may be waiting for the index: the console holds the
 target in the stop record before it asks for a clear and releases the hold once
 the index has recorded it ([the clear path](index-console.md)), and until then
@@ -273,7 +279,7 @@ can't be proved complete (a page with no list, a drive with no id, a next link
 that is null, isn't Graph v1.0, leaves the list or repeats a page, more than 50
 pages) refuses the site,
 because the pick said everything in it would be indexed. Before every change feed page, batch read and
-batch check, the cycle, the tripwire record, the holds and the chosen list are
+batch check, the cycle, the tripwire record, the switch, the holds and the chosen list are
 checked again, and an audit row naming the site and drive is written. If the row can't
 be written, the read is refused. A cycle that started with no label blocked
 proved nothing about label support, so it also reads the blocked-label policy
