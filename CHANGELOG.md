@@ -681,6 +681,12 @@ forward on its image alone.
   extra call per request tells a library from a plain list, and each file row
   costs one label lookup. When the list's kind can't be told, every row is
   dropped. With no label blocked, nothing changes.
+- The tag list read for `search_by_meaning` is bounded in size. An entry's
+  `OtherNames` over 8,192 characters or 50 different names is malformed, a
+  read that keeps more than 4,000,000 characters across the list is too long
+  and stops without fetching more pages, and the list is read 200 entries a
+  page instead of 999. The sync copy logs which limit an unreadable list
+  passed ([docs/search-by-meaning-tags.md](docs/search-by-meaning-tags.md#the-list)).
 - The sync copy kept reading a chosen site while a rebuild of that site, or a
   firm-wide clear, waited for the index to record it, because only mailbox
   reads checked the holds in the stop record. A site open, every operation on

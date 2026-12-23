@@ -47,14 +47,24 @@ export const MAX_TAG_NAME_CHARS = 256;
 export const MAX_TAG_TYPE_CHARS = 64;
 /** Longest description, in characters. */
 export const MAX_TAG_DESCRIPTION_CHARS = 1024;
+/** Longest raw other-names field, in characters, checked as Graph sent it, before it is trimmed or split. */
+export const MAX_OTHER_NAMES_CHARS = 8192;
+/** Most other names on one entry, counted once each. */
+export const MAX_OTHER_NAMES = 50;
+/**
+ * Most characters one read keeps, across every entry's name, other names, type and
+ * description. Past it the read stops without fetching more pages: the per-field limits alone
+ * would let 5,000 entries keep some 70 million characters.
+ */
+export const MAX_TAG_LIST_CHARS = 4_000_000;
 /** Most tag names one question may filter by. */
 export const MAX_FILTER_TAGS = 10;
 /** A read of the list for a question is given up after this long, and the question goes on without tags. */
 export const CALLER_READ_TIMEOUT_MS = 3_000;
-/** Entries per Graph page. */
-const PAGE_SIZE = 999;
+/** Entries per Graph page. Small, so a page of rows at their largest is never much held at once before the limits above apply. */
+export const TAG_PAGE_SIZE = 200;
 /** Most pages followed. Bounds a malformed or cyclic nextLink chain, which empty pages would otherwise never end. */
-const MAX_PAGES = Math.ceil(MAX_TAG_ENTRIES / PAGE_SIZE) + 2;
+const MAX_PAGES = Math.ceil(MAX_TAG_ENTRIES / TAG_PAGE_SIZE) + 2;
 /** Shortest digest key, in bytes. */
 export const MIN_DIGEST_KEY_BYTES = 32;
 
@@ -109,23 +119,43 @@ export function tagsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
  */
 export type ReadMode = 'caller' | 'whole';
 
+/**
+ * Which size limit a read passed, so the administrator can see why the sync copy stopped
+ * writing. Names a limit only, never an entry.
+ */
+export type TagListLimit =
+  | 'entries' | 'pages' | 'list_chars'
+  | 'name_chars' | 'type_chars' | 'description_chars' | 'other_names_chars' | 'other_name_chars' | 'other_names_count';
+
 export type TagListRead =
   | { ok: true; entries: TagEntry[] }
-  /** The list couldn't be read, or not in full. Never says which entry, or why, beyond a code. */
-  | { ok: false; reason: 'not_configured' | 'not_permitted' | 'read_failed' | 'too_long' | 'malformed' };
+  /** The list couldn't be read, or not in full. Never says which entry, or why, beyond a code and the limit passed. */
+  | { ok: false; reason: 'not_configured' | 'not_permitted' | 'read_failed' }
+  | { ok: false; reason: 'too_long'; limit: 'entries' | 'pages' | 'list_chars' }
+  | { ok: false; reason: 'malformed'; limit?: TagListLimit };
 
 const NOT_CONFIGURED: TagListRead = { ok: false, reason: 'not_configured' };
 
-type EntryVerdict = { entry: TagEntry } | 'unnumbered' | 'malformed';
+/** A malformed entry carries the size limit it passed, when that is why. */
+type EntryVerdict = { entry: TagEntry } | 'unnumbered' | { malformed: TagListLimit | null };
+
+const MALFORMED: EntryVerdict = { malformed: null };
 
 function textField(v: unknown): string | null {
   if (v === undefined || v === null) return '';
   return typeof v === 'string' ? v.trim() : null;
 }
 
-/** Other names: one per line, or separated by semicolons. Empty ones are dropped. */
+/**
+ * Other names: one per line, or separated by semicolons. Empty ones are dropped, repeats
+ * counted once. The caller has already bounded the raw field, so the split is bounded too.
+ */
 function splitOtherNames(v: string): string[] {
   return [...new Set(v.split(/[\r\n;]+/).map((s) => s.trim()).filter((s) => s.length > 0))];
+}
+
+function entryChars(e: TagEntry): number {
+  return e.name.length + e.type.length + e.description.length + e.otherNames.reduce((n, s) => n + s.length, 0);
 }
 
 function parseNumber(v: unknown): number | 'unnumbered' | 'malformed' {
@@ -135,20 +165,26 @@ function parseNumber(v: unknown): number | 'unnumbered' | 'malformed' {
 }
 
 function parseEntry(fields: unknown): EntryVerdict {
-  if (typeof fields !== 'object' || fields === null) return 'malformed';
+  if (typeof fields !== 'object' || fields === null) return MALFORMED;
   const f = fields as Record<string, unknown>;
   const number = parseNumber(f[TAG_COLUMNS.number]);
-  if (number === 'unnumbered' || number === 'malformed') return number;
+  if (number === 'unnumbered') return number;
+  if (number === 'malformed') return MALFORMED;
+  // The raw other-names field is bounded as Graph sent it, before trimming or splitting it.
+  const rawOther = f[TAG_COLUMNS.otherNames];
+  if (typeof rawOther === 'string' && rawOther.length > MAX_OTHER_NAMES_CHARS) return { malformed: 'other_names_chars' };
   const name = textField(f[TAG_COLUMNS.name]);
-  const other = textField(f[TAG_COLUMNS.otherNames]);
+  const other = textField(rawOther);
   const type = textField(f[TAG_COLUMNS.type]);
   const description = textField(f[TAG_COLUMNS.description]);
-  if (name === null || other === null || type === null || description === null) return 'malformed';
-  if (name.length === 0 || name.length > MAX_TAG_NAME_CHARS) return 'malformed';
-  if (type.length === 0 || type.length > MAX_TAG_TYPE_CHARS) return 'malformed';
-  if (description.length > MAX_TAG_DESCRIPTION_CHARS) return 'malformed';
+  if (name === null || other === null || type === null || description === null) return MALFORMED;
+  if (name.length === 0 || type.length === 0) return MALFORMED;
+  if (name.length > MAX_TAG_NAME_CHARS) return { malformed: 'name_chars' };
+  if (type.length > MAX_TAG_TYPE_CHARS) return { malformed: 'type_chars' };
+  if (description.length > MAX_TAG_DESCRIPTION_CHARS) return { malformed: 'description_chars' };
   const otherNames = splitOtherNames(other);
-  if (otherNames.some((n) => n.length > MAX_TAG_NAME_CHARS)) return 'malformed';
+  if (otherNames.length > MAX_OTHER_NAMES) return { malformed: 'other_names_count' };
+  if (otherNames.some((n) => n.length > MAX_TAG_NAME_CHARS)) return { malformed: 'other_name_chars' };
   return { entry: { number, name, otherNames, type, description } };
 }
 
@@ -164,19 +200,25 @@ function nextLinkOf(page: unknown): string | null {
 export async function readTagList(graph: GraphLike, location: TagListLocation | null, mode: ReadMode, signal?: AbortSignal): Promise<TagListRead> {
   if (!location) return NOT_CONFIGURED;
   const verdicts: EntryVerdict[] = [];
+  let kept = 0;
   try {
     const select = Object.values(TAG_COLUMNS).join(',');
     let request = graph
       .api(`/sites/${encodeGraphId(location.siteId, 'siteId')}/lists/${encodeGraphId(location.listId, 'listId')}/items`)
       .expand(`fields($select=${select})`)
-      .top(PAGE_SIZE);
+      .top(TAG_PAGE_SIZE);
     for (let pages = 1; ; pages++) {
-      if (pages > MAX_PAGES) return { ok: false, reason: 'too_long' };
+      if (pages > MAX_PAGES) return { ok: false, reason: 'too_long', limit: 'pages' };
       const page = (await (signal ? request.option('signal', signal) : request).get()) as { value?: unknown };
       if (!Array.isArray(page?.value)) return { ok: false, reason: 'read_failed' };
       for (const item of page.value) {
-        verdicts.push(parseEntry((item as { fields?: unknown } | null)?.fields));
-        if (verdicts.length > MAX_TAG_ENTRIES) return { ok: false, reason: 'too_long' };
+        const verdict = parseEntry((item as { fields?: unknown } | null)?.fields);
+        verdicts.push(verdict);
+        if (verdicts.length > MAX_TAG_ENTRIES) return { ok: false, reason: 'too_long', limit: 'entries' };
+        if (typeof verdict === 'object' && 'entry' in verdict) {
+          kept += entryChars(verdict.entry);
+          if (kept > MAX_TAG_LIST_CHARS) return { ok: false, reason: 'too_long', limit: 'list_chars' };
+        }
       }
       const next = nextLinkOf(page);
       if (!next) break;
@@ -192,8 +234,8 @@ export async function readTagList(graph: GraphLike, location: TagListLocation | 
   const entries: TagEntry[] = [];
   for (const v of verdicts) {
     if (v === 'unnumbered') continue;
-    if (v === 'malformed') {
-      if (mode === 'whole') return { ok: false, reason: 'malformed' };
+    if ('malformed' in v) {
+      if (mode === 'whole') return v.malformed ? { ok: false, reason: 'malformed', limit: v.malformed } : { ok: false, reason: 'malformed' };
       continue;
     }
     entries.push(v.entry);

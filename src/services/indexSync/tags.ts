@@ -85,11 +85,14 @@ export function pinnedEntries(state: TagState, pinned: TagVersion, read: SyncTag
 
 let credential: CachedTokenCredential | undefined;
 let credentialFor: string | undefined;
+/** The last reason the list was unreadable, so the administrator is told once per change. */
+let lastUnavailable: string | null = null;
 
 /** Test hook. */
 export function resetSyncTagCredentialForTests(): void {
   credential = undefined;
   credentialFor = undefined;
+  lastUnavailable = null;
 }
 
 function syncGraph(clientId: string): Pick<Client, 'api'> {
@@ -110,8 +113,24 @@ export async function readSyncTagList(env: NodeJS.ProcessEnv = process.env): Pro
   const clientId = syncGraphIdentityClientId(env);
   if (!clientId) return { kind: 'unavailable', reason: 'no_graph_identity' };
   const read = await readTagList(syncGraph(clientId), settings.location, 'whole', AbortSignal.timeout(SYNC_TAG_READ_TIMEOUT_MS));
-  if (!read.ok) return { kind: 'unavailable', reason: read.reason };
+  if (!read.ok) {
+    const reason = 'limit' in read && read.limit ? `${read.reason}:${read.limit}` : read.reason;
+    noteUnavailable(reason);
+    return { kind: 'unavailable', reason };
+  }
+  lastUnavailable = null;
   return describeRead(read.entries, key);
+}
+
+/**
+ * An unreadable list stops the sync copy's writes, so the administrator is told why, and which
+ * size limit was passed when that is the reason. Once per change, not on every work. Names a
+ * code and a limit only, never an entry.
+ */
+function noteUnavailable(reason: string): void {
+  if (reason === lastUnavailable) return;
+  lastUnavailable = reason;
+  console.warn(`[indexSync] tag list unreadable, nothing is written until it reads whole: ${reason}`);
 }
 
 /** The read, ready to send. Split out so tests can hand in entries. */
