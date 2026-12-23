@@ -642,6 +642,12 @@ forward on its image alone.
 
 ### Security
 
+- The sync copy kept reading a chosen site while a rebuild of that site, or a
+  firm-wide clear, waited for the index to record it, because only mailbox
+  reads checked the holds in the stop record. A site open, every operation on
+  an open site and the label proof's reads now refuse as `held` while a hold
+  covering the site or the firm is open, or a hold row can't be read, and
+  refuse as `record-unavailable` while the holds can't be read at all.
 - The sync copy deployed by `infra/main.bicep` carried none of the answering
   app's default deny entries, so the change feed, which reads through index
   grants in the sync copy, applied no defaults: a mail folder the answering app

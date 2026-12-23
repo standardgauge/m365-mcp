@@ -258,17 +258,23 @@ for a work only under the opt-in number on its chosen row, the one the index
 named, and every operation of the work checks the row still carries it, so a
 renewal part way through refuses the stale work's next read.
 
-Within a cycle the loop opens one picked site at a time. The site must still be
-picked, within its lifetime, on the allow-list, and granted, and the drives it
-reads must be the site's own. An audit row naming the site is written before
+Within a cycle the loop opens one picked site at a time. No clear covering the
+site, or the whole firm, may be waiting for the index: the console holds the
+target in the stop record before it asks for a clear and releases the hold once
+the index has recorded it ([the clear path](index-console.md)), and until then
+the site is refused as `held`. A rebuild keeps the site picked, so the hold is
+what stops its reads meanwhile. A hold row this build can't read covers every
+site, and holds that can't be read at all refuse the site. The site must also
+still be picked, within its lifetime, on the allow-list, and granted, and the
+drives it reads must be the site's own. An audit row naming the site is written before
 its drives are listed, and the site isn't opened if it can't be. The drive
 list is read in full: every page Graph returns is followed, and a list that
 can't be proved complete (a page with no list, a drive with no id, a next link
 that is null, isn't Graph v1.0, leaves the list or repeats a page, more than 50
 pages) refuses the site,
 because the pick said everything in it would be indexed. Before every change feed page, batch read and
-batch check, the cycle, the tripwire record and the chosen list are checked
-again, and an audit row naming the site and drive is written. If the row can't
+batch check, the cycle, the tripwire record, the holds and the chosen list are
+checked again, and an audit row naming the site and drive is written. If the row can't
 be written, the read is refused. A cycle that started with no label blocked
 proved nothing about label support, so it also reads the blocked-label policy
 again before opening a site and before every operation; once a label is

@@ -33,6 +33,7 @@ export const CYCLE_RETRY_MS = 5 * 60_000;
 const SITE_REFUSALS: ReadonlySet<SiteRefusal> = new Set<SiteRefusal>([
   'site-not-chosen',
   'opt-in-mismatch',
+  'held',
   'site-not-granted',
   'site-not-allowed',
   'drive-refused',

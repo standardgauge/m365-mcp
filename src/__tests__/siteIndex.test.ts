@@ -18,7 +18,10 @@
  *    chosen site's own drives;
  *  - the chosen list is the one the search index console writes and clears:
  *    the sync copy reads the console's rows, and a row in any other shape, or
- *    under a key that isn't its site's, chooses nothing.
+ *    under a key that isn't its site's, chooses nothing;
+ *  - while a clear covering a site or the whole firm waits for the index, or a
+ *    hold can't be read, the site is opened and read by nothing: `held`, with
+ *    its chosen row kept, until the hold is released.
  */
 import { jest } from '@jest/globals';
 import { createHash, randomBytes } from 'crypto';
@@ -53,6 +56,8 @@ import { SYNC_READ_TABLES, SYNC_READ_WRITE_TABLES } from '../services/syncTables
 import { listChosenSites } from '../services/siteIndex/chosenSites.js';
 import { listChosenSites as listConsoleChosenSites, putChosenSite, removeChosenSites, resetChosenSitesForTests } from '../services/indexConsole/chosenSites.js';
 import { INDEX_GRANTS_ENV, type GrantLifetime } from '../services/indexGrants/config.js';
+import { releaseHold, writeHold } from '../services/indexGrants/stopRecord.js';
+import { requestClear, resetRequestsForTests } from '../services/indexConsole/requests.js';
 import { restrictToSite, setSiteGraphFactoryForTests } from '../services/siteIndex/siteGraph.js';
 import { resetTripwireForTests } from '../services/siteIndex/tripwire.js';
 import { querySource, setArmGetForTests } from '../services/siteIndex/alertGate.js';
@@ -357,6 +362,7 @@ beforeEach(async () => {
   memoryTables.beforeGet = null;
   memoryTables.beforeList = null;
   resetChosenSitesForTests();
+  resetRequestsForTests();
   resetTripwireForTests();
   clockMs = T0;
   tenant = { opens: new Set(), refusal: 403, granted: new Set([CHOSEN]), graphLabels: new Map(), calls: [] };
@@ -1135,6 +1141,85 @@ describe('the chosen list is the one the search index console keeps', () => {
   });
 });
 
+describe('a clear waiting for the index holds the site', () => {
+  /**
+   * Ask for a rebuild the way the console does (indexConsole/requests.ts): the
+   * hold, then the kept request. No index is configured here, so the request
+   * stays waiting, unrecorded, and its hold stays open.
+   */
+  async function rebuildWaiting(target: { kind: 'site'; site: string } | { kind: 'firm' }): Promise<string> {
+    const view = await asAnsweringCopy(() => requestClear({ tenantId: TENANT, kind: 'rebuild', target, requestedBy: { kind: 'administrator', id: 'admin@fabrikam.com' }, now: clockMs }));
+    expect(view.state).toBe('not_cleared_yet');
+    return view.requestId;
+  }
+
+  it('reads nothing from a site while its rebuild waits: the open and every operation are held, the row is kept, and reads resume once recorded', async () => {
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    const open = await cycle.openSite(CHOSEN, under(CHOSEN));
+    const requestId = await rebuildWaiting({ kind: 'site', site: CHOSEN });
+    const before = chosenSiteCalls().length;
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('held');
+    expect(await refusal(open.readChanges({ driveId: DRIVE }))).toBe('held');
+    expect(await refusal(open.batchRead({ driveId: DRIVE }, ['f1']))).toBe('held');
+    expect(await refusal(open.batchCheck({ driveId: DRIVE }, ['f1']))).toBe('held');
+    expect(chosenSiteCalls().length).toBe(before);
+    // A rebuild keeps the site chosen; the hold is all that stops it.
+    expect((await listChosenSites(TENANT)).map((c) => c.siteId)).toContain(CHOSEN);
+
+    // The hold covers that site only.
+    tenant.granted.add(OTHER);
+    await pick(OTHER);
+    await cycle.openSite(OTHER, under(OTHER));
+
+    // The index records the clear and the console releases the hold.
+    await asAnsweringCopy(() => releaseHold(TENANT, requestId, clockMs));
+    expect((await open.batchRead({ driveId: DRIVE }, ['f1']))[0]).toMatchObject({ outcome: 'changed' });
+  });
+
+  it('a firm-wide rebuild waiting for the index holds every site', async () => {
+    tenant.granted.add(OTHER);
+    await pick(OTHER);
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    const open = await cycle.openSite(CHOSEN, under(CHOSEN));
+    await rebuildWaiting({ kind: 'firm' });
+    const before = graphCalls().length;
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('held');
+    expect(await refusal(cycle.openSite(OTHER, under(OTHER)))).toBe('held');
+    expect(await refusal(open.readChanges({ driveId: DRIVE }))).toBe('held');
+    expect(graphCalls().length).toBe(before);
+  });
+
+  it('a hold this build can\'t read holds every site', async () => {
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    await asAnsweringCopy(() => writeHold(TENANT, 'req-0123456789abcdef', { kind: 'library', site: CHOSEN } as never, clockMs));
+    const before = graphCalls().length;
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('held');
+    expect(graphCalls().length).toBe(before);
+  });
+
+  it('refuses the site when the holds can\'t be read, before any call to it', async () => {
+    const cycle = await startSiteCycle({ tenantId: TENANT, now });
+    const open = await cycle.openSite(CHOSEN, under(CHOSEN));
+    memoryTables.beforeList = (t) => {
+      if (t === 'IndexGrantStops') throw new Error('storage down');
+    };
+    const before = graphCalls().length;
+    expect(await refusal(cycle.openSite(CHOSEN, under(CHOSEN)))).toBe('record-unavailable');
+    expect(await refusal(open.batchRead({ driveId: DRIVE }, ['f1']))).toBe('record-unavailable');
+    expect(graphCalls().length).toBe(before);
+  });
+
+  it('a rebuild of the proof site holds the label proof', async () => {
+    proofEnv();
+    tenant.graphLabels.set('proof-docx', [LABEL]);
+    tenant.graphLabels.set('proof-pdf', [LABEL]);
+    await asAnsweringCopy(() => addGlobalDenyEntry(TENANT, 'label', LABEL, 'admin@fabrikam.com'));
+    await rebuildWaiting({ kind: 'site', site: CHOSEN });
+    expect(await refusal(startSiteCycle({ tenantId: TENANT, now }))).toBe('label-proof-missing');
+    expect(chosenSiteCalls()).toEqual([]);
+  });
+});
+
 describe('the sync loop reads a chosen site through the cycle', () => {
   /** A site's work, from due to the last write, against an index that takes everything. */
   async function siteWork(cycles: SiteCycles, optInRecord: number): Promise<{ result: unknown; calls: Array<{ call: string; body: Record<string, unknown> }> }> {
@@ -1201,5 +1286,22 @@ describe('the sync loop reads a chosen site through the cycle', () => {
     expect(result).toEqual({ outcome: 'not_read', why: 'site:tripped' });
     expect(calls).toEqual([]);
     expect(chosenSiteCalls()).toEqual([]);
+  });
+
+  it('reads nothing from a site while its rebuild waits for the index, and keeps the cycle', async () => {
+    const production = productionSiteDeps(now);
+    let started = 0;
+    const cycles = new SiteCycles({ ...production, startCycle: () => (started++, production.startCycle()) });
+    const view = await asAnsweringCopy(() => requestClear({ tenantId: TENANT, kind: 'rebuild', target: { kind: 'site', site: CHOSEN }, requestedBy: { kind: 'administrator', id: 'admin@fabrikam.com' }, now: clockMs }));
+    expect(view.state).toBe('not_cleared_yet');
+    const before = chosenSiteCalls().length;
+    const { result, calls } = await siteWork(cycles, optInNumber);
+    expect(result).toEqual({ outcome: 'not_read', why: 'site:held' });
+    expect(calls).toEqual([]);
+    expect(chosenSiteCalls().length).toBe(before);
+    // Once the index has recorded it, the same cycle reads the site.
+    await asAnsweringCopy(() => releaseHold(TENANT, view.requestId, clockMs));
+    expect((await siteWork(cycles, optInNumber)).result).toMatchObject({ outcome: 'done' });
+    expect(started).toBe(1);
   });
 });
