@@ -71,7 +71,7 @@ import {
 import { collectPage } from '../../services/graphPaging.js';
 import { readMailAttachment } from '../../services/mailAttachmentContent.js';
 import { extractText, textFormatOf, unsupportedFormatError } from '../../services/textExtraction.js';
-import { LabelGate } from '../../services/sensitivityLabels.js';
+import { LabelGate, ListingInspectionBudget } from '../../services/sensitivityLabels.js';
 import { withImmutableIds } from '../../services/immutableIds.js';
 import { evalSearchEnabled, searchByMeaning, searchByMeaningEnabled, type MeaningArgs, type MeaningContext, type MeaningMode } from '../../services/meaningSearch.js';
 import { configuredBackend, MAX_SITES_PER_QUESTION, QUESTION_MAX_CHARS } from '../../services/meaningBackend.js';
@@ -1371,15 +1371,17 @@ const tools: ToolDef[] = [
         if (folderName && await isPathDenied(tenantId, denySubject, 'mail', folderName)) throw new ToolCallError('Access restricted by deny list');
       }
       // Content and the list both need the message's label; the attachment's own label is checked below.
+      // The list's label checks run under one budget whose deadline covers the message's label read too.
       const gate = labelGate(session, 'get_attachments', denySubject);
-      await gate.assertOutlookItem(mail, `${base}/messages/${args.messageId}`);
+      const budget = new ListingInspectionBudget();
+      await gate.assertOutlookItem(mail, `${base}/messages/${args.messageId}`, budget.signal);
       if (args.attachmentId) {
         const attachmentPath = `${base}/messages/${args.messageId}/attachments/${args.attachmentId}`;
         return readMailAttachment(mail, attachmentPath, (att, bytes) => gate.assertAttachment(attachmentPath, att, bytes), { asText });
       }
       const result = await mail.api(`${base}/messages/${args.messageId}/attachments`).select('id,name,contentType,size').get();
       // An attachment whose own label is blocked or unreadable is dropped from the list.
-      const listed = await gate.filterAttachments(mail, `${base}/messages/${args.messageId}`, result.value ?? []);
+      const listed = await gate.filterAttachments(mail, `${base}/messages/${args.messageId}`, result.value ?? [], budget);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const mapped = listed.map((a: any) => ({ id: a.id, name: a.name, contentType: a.contentType, size: a.size }));
       // List mode is a Graph collection GET like every other list verb: surface

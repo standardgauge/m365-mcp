@@ -243,6 +243,20 @@ bytes show a label-capable format and its listed or streamed size is over it.
 The bytes are judged and discarded, never encoded. An item dropped for its
 label leaves the page short rather than fetching more.
 
+One attachment list also has a deadline and a total byte allowance for this
+work. The deadline (`LABEL_LISTING_DEADLINE_MS`, default 60 seconds) starts
+before the parent message's label is read, and covers that read and every
+attachment read after it. Each of those Graph requests carries the deadline's
+signal, and each wait on a response or a chunk is raced against it, so a
+request that never answers, or a stream that stops yielding, doesn't hold the
+list past the deadline. The allowance (`LABEL_LISTING_MAX_TOTAL_BYTES`, default
+64 MiB) counts every byte pulled across the list's attachments, so a message
+with many large attachments can't pull them all. An attachment the deadline or
+the allowance cuts off is dropped and audited (`the list ran out of time to
+check labels`, `the list used up its byte allowance for checking labels`),
+never listed unchecked. A parent label read the deadline cuts off refuses the
+list.
+
 ## Tenant prerequisites
 
 The label check is only as good as what Microsoft 365 reports.

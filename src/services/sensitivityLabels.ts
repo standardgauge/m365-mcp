@@ -48,6 +48,7 @@ import { PDF_HEADER_WINDOW, isLabelCapableFile, labelsFromMsipText, readEmbedded
 import { maxReadFileBytes, readDriveFileContent, type DriveFileMetadata } from './driveFileRead.js';
 import { macWithSessionKey } from './credentialCrypto.js';
 import type { AttachmentKind } from './mailAttachmentContent.js';
+import { chunksUntil, untilAborted, withSignal } from './deadline.js';
 
 type GraphLike = Pick<Client, 'api'>;
 
@@ -144,6 +145,69 @@ export const DEFAULT_LABEL_INSPECTION_MAX_BYTES = 32 * 1024 * 1024;
 export function labelInspectionMaxBytes(): number {
   return Math.min(DEFAULT_LABEL_INSPECTION_MAX_BYTES, maxReadFileBytes());
 }
+
+/** The most bytes one attachment list may pull, across all its attachments, to read their labels. */
+export const DEFAULT_LABEL_LISTING_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+/** How long one attachment list may spend reading labels, well under the ingress timeout. */
+export const DEFAULT_LABEL_LISTING_DEADLINE_MS = 60_000;
+
+const LISTING_OUT_OF_TIME = 'the list ran out of time to check labels';
+const LISTING_ALLOWANCE_SPENT = 'the list used up its byte allowance for checking labels';
+
+/** A positive integer setting, or the default when unset or invalid, so a typo never removes a bound. */
+function positiveIntSetting(name: string, fallback: number): number {
+  // eslint-disable-next-line security/detect-object-injection -- name is one of this module's own setting constants
+  const raw = (process.env[name] ?? '').trim();
+  if (raw === '') return fallback;
+  if (!/^\d+$/.test(raw) || Number(raw) === 0 || !Number.isSafeInteger(Number(raw))) {
+    console.error(`[sensitivityLabels] Ignoring invalid ${name}=${JSON.stringify(raw)}; using ${fallback}`);
+    return fallback;
+  }
+  return Number(raw);
+}
+
+/**
+ * The work one attachment list may do to read labels: a deadline
+ * (LABEL_LISTING_DEADLINE_MS) and a total byte allowance
+ * (LABEL_LISTING_MAX_TOTAL_BYTES) on top of the per-item inspection bound. The
+ * deadline starts when the budget is made, so a caller makes it before the
+ * parent message's label read and passes `signal` to that read as well. Every
+ * Graph request under it carries the signal and every await on it is raced
+ * against the signal (deadline.ts), so a request or stream that stalls is
+ * released on time. An item the budget can't cover is refused.
+ */
+export class ListingInspectionBudget {
+  readonly signal: AbortSignal;
+  private remaining: number;
+
+  constructor() {
+    this.signal = AbortSignal.timeout(positiveIntSetting('LABEL_LISTING_DEADLINE_MS', DEFAULT_LABEL_LISTING_DEADLINE_MS));
+    this.remaining = positiveIntSetting('LABEL_LISTING_MAX_TOTAL_BYTES', DEFAULT_LABEL_LISTING_MAX_TOTAL_BYTES);
+  }
+
+  /** Why the next read may not start, or null when it may. */
+  refusal(): string | null {
+    if (this.signal.aborted) return LISTING_OUT_OF_TIME;
+    if (this.remaining <= 0) return LISTING_ALLOWANCE_SPENT;
+    return null;
+  }
+
+  /**
+   * Pass `stream` through, counting each chunk against the allowance, and fail
+   * with ListingAllowanceSpent on the chunk that runs past it. Reads in flight
+   * at once share the allowance, so none of them reserves bytes it may not pull.
+   */
+  async *metered(stream: AsyncIterable<unknown>): AsyncGenerator<unknown> {
+    for await (const chunk of stream) {
+      this.remaining -= Buffer.isBuffer(chunk) || chunk instanceof Uint8Array ? chunk.length : 0;
+      if (this.remaining < 0) throw new ListingAllowanceSpent();
+      yield chunk;
+    }
+  }
+}
+
+/** A list's byte allowance ran out partway through a read. */
+class ListingAllowanceSpent extends Error {}
 
 /** Inspections that may hold a body in memory at once, per gate. */
 const INSPECT_CONCURRENCY = 2;
@@ -567,20 +631,21 @@ export class LabelGate {
     return this.judge(labels, unreadable);
   }
 
-  private async fetchOutlookLabels(graph: GraphLike, itemPath: string): Promise<{ singleValueExtendedProperties?: ExtendedProperty[] }> {
+  private async fetchOutlookLabels(graph: GraphLike, itemPath: string, signal?: AbortSignal): Promise<{ singleValueExtendedProperties?: ExtendedProperty[] }> {
+    signal?.throwIfAborted();
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return (await graph.api(itemPath).select('id').expand(LABEL_PROPERTIES_EXPAND).get()) as any;
+    return (await untilAborted(withSignal(graph.api(itemPath).select('id').expand(LABEL_PROPERTIES_EXPAND), signal).get(), signal)) as any;
   }
 
   /**
    * Refuse a message or event (`itemPath` is its Graph path) whose label is
    * blocked. A failed label read refuses the item.
    */
-  async assertOutlookItem(graph: GraphLike, itemPath: string): Promise<void> {
+  async assertOutlookItem(graph: GraphLike, itemPath: string, signal?: AbortSignal): Promise<void> {
     if (!(await this.active())) return;
     let refusal: Refusal;
     try {
-      refusal = await this.judgeOutlookItem(await this.fetchOutlookLabels(graph, itemPath));
+      refusal = await this.judgeOutlookItem(await this.fetchOutlookLabels(graph, itemPath, signal));
     } catch (err) {
       // An item that isn't there is the caller's own error to report.
       if (err instanceof GraphError && err.statusCode === 404) throw err;
@@ -664,8 +729,18 @@ export class LabelGate {
    * first bytes show whether it is a label-capable format; one that isn't is
    * kept, one that is and is over the bound by its listed or streamed size is
    * refused.
+   *
+   * The whole list runs under one ListingInspectionBudget: a deadline and a total
+   * byte allowance. The caller makes it before the parent message's label read
+   * and passes its signal there too. An attachment the budget can't cover, or
+   * whose read the deadline cuts off, is dropped.
    */
-  async filterAttachments<T extends { id?: string; name?: string; size?: number; '@odata.type'?: string }>(graph: GraphLike, messagePath: string, items: T[]): Promise<T[]> {
+  async filterAttachments<T extends { id?: string; name?: string; size?: number; '@odata.type'?: string }>(
+    graph: GraphLike,
+    messagePath: string,
+    items: T[],
+    budget: ListingInspectionBudget = new ListingInspectionBudget(),
+  ): Promise<T[]> {
     if (items.length === 0 || !(await this.active())) return items;
     const verdicts = await mapLimit(items, this.ctx.concurrency ?? CHECK_CONCURRENCY, async (item): Promise<{ refusal: Refusal; resource: string }> => {
       const kind: AttachmentKind = item['@odata.type'] === '#microsoft.graph.itemAttachment' ? 'item'
@@ -678,18 +753,25 @@ export class LabelGate {
       const plainStops = kind === 'file' && !isLabelCapableFile(item.name);
       const tooLarge = (): Promise<Refusal> => this.judge([], `the attachment is over the ${limit}-byte limit for checking its label`);
       if (!plainStops && declaredSize !== undefined && declaredSize > limit) return { refusal: await tooLarge(), resource };
+      const { signal } = budget;
       let verdict: Refusal | undefined;
+      let spent = false;
       try {
         verdict = await this.slots.run(async () => {
-          const r = await readForInspection((await graph.api(`${resource}/$value`).getStream()) as AsyncIterable<unknown>, limit, { plainStops, declaredSize });
+          const refused = budget.refusal();
+          if (refused) return this.judge([], refused);
+          const stream = await untilAborted(withSignal(graph.api(`${resource}/$value`), signal).getStream(), signal);
+          const r = await readForInspection(budget.metered(chunksUntil(stream as AsyncIterable<unknown>, signal)), limit, { plainStops, declaredSize });
           if (r.kind === 'plain') return this.judge([]);
           if (r.kind === 'too-large') return tooLarge();
           return this.judgeAttachmentBytes({ name: item.name, attachmentType: kind }, r.bytes);
         });
-      } catch {
+      } catch (err) {
+        spent = err instanceof ListingAllowanceSpent;
         verdict = undefined;
       }
-      return { refusal: verdict === undefined ? await this.judge([], 'the attachment could not be read to check its label') : verdict, resource };
+      const failed = signal.aborted ? LISTING_OUT_OF_TIME : spent ? LISTING_ALLOWANCE_SPENT : 'the attachment could not be read to check its label';
+      return { refusal: verdict === undefined ? await this.judge([], failed) : verdict, resource };
     });
     return items.filter((_item, i) => {
       // eslint-disable-next-line security/detect-object-injection -- i is the filter index into the parallel verdicts array

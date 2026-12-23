@@ -7,7 +7,7 @@ import { withPolicyEnforcement } from '../../services/policyEnforcement.js';
 import { resolveMailFolderName } from '../../services/containerResolver.js';
 import { assertOpaqueId } from '../../services/opaqueId.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
-import { LabelGate } from '../../services/sensitivityLabels.js';
+import { LabelGate, ListingInspectionBudget } from '../../services/sensitivityLabels.js';
 import { withSecurity } from '../../services/securityHeaders.js';
 import { withImmutableIds } from '../../services/immutableIds.js';
 import { readMailAttachment } from '../../services/mailAttachmentContent.js';
@@ -57,8 +57,10 @@ async function getAttachmentHandler(
 
   // The attachment list and an attachment's content are both refused when the
   // message carries a blocked sensitivity label; the attachment's own label is checked below.
+  // The list's label checks run under one budget whose deadline covers the message's label read too.
   const gate = new LabelGate({ tenantId: await getTenantId(userId), session: auth.session, subject: denySubject, operation: 'mail.get', source: 'http' });
-  await gate.assertOutlookItem(mail, basePath);
+  const budget = new ListingInspectionBudget();
+  await gate.assertOutlookItem(mail, basePath, budget.signal);
 
   if (attachmentId) {
     // Fetch a specific attachment (file bytes, or raw MIME for an attached email).
@@ -73,7 +75,7 @@ async function getAttachmentHandler(
       .get();
 
     // An attachment whose own label is blocked or unreadable is dropped from the list.
-    const listed = await gate.filterAttachments(mail, basePath, result.value ?? []);
+    const listed = await gate.filterAttachments(mail, basePath, result.value ?? [], budget);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const attachments = listed.map((a: any) => ({
       id: a.id,

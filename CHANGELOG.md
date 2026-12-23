@@ -642,6 +642,19 @@ forward on its image alone.
 
 ### Security
 
+- An attachment list's label check had no bound on its time or its total
+  bytes. With a label blocked, `get_attachments` without `attachmentId` (and
+  `GET /api/mail/messages/{id}/attachments`) reads each attachment to judge
+  its own label, and a Graph request or stream that stalled held the request
+  until the ingress timeout. The check now runs under one deadline per list
+  (`LABEL_LISTING_DEADLINE_MS`, default 60 s), which starts before the parent
+  message's label read. Every added Graph request carries the deadline's
+  signal, and every wait on it is raced against the signal, so a request that
+  never answers or a stream that stops yielding is released on time. A total
+  byte allowance per list (`LABEL_LISTING_MAX_TOTAL_BYTES`, default 64 MiB)
+  sits on top of the per-attachment inspection bound. An attachment the
+  deadline or the allowance cuts off is dropped and audited, never listed
+  unchecked.
 - The sync copy kept reading a chosen site while a rebuild of that site, or a
   firm-wide clear, waited for the index to record it, because only mailbox
   reads checked the holds in the stop record. A site open, every operation on
