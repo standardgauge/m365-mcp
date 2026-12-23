@@ -109,6 +109,7 @@ export function labelledMime(labelId: string): Buffer {
 const END = 0xfffffffe;
 const FREE = 0xffffffff;
 const FAT_SECTOR = 0xfffffffd;
+const DIFAT_SECTOR = 0xfffffffc;
 
 /**
  * A version 3 compound file (512-byte sectors) holding the given streams under
@@ -140,7 +141,17 @@ export function compoundFile(streams: Record<string, Buffer>, storages: string[]
   const miniDataSectors = Math.ceil(miniData.length / SECTOR);
   const largeSectors = large.map((n) => Math.ceil(streams[n].length / SECTOR));
   const contentSectors = dirSectors + miniFatSectors + miniDataSectors + largeSectors.reduce((a, b) => a + b, 0);
-  const fatSectors = Math.ceil((contentSectors + 1) / (SECTOR / 4 - 1)) || 1;
+  // The FAT covers every sector, its own and the DIFAT's included; past 109 FAT
+  // sectors the rest are listed in DIFAT sectors, 127 to a sector.
+  let fatSectors = 1;
+  let difatSectors = 0;
+  for (;;) {
+    const fatNeeded = Math.ceil((contentSectors + fatSectors + difatSectors) / (SECTOR / 4));
+    const difatNeeded = fatNeeded > 109 ? Math.ceil((fatNeeded - 109) / (SECTOR / 4 - 1)) : 0;
+    if (fatNeeded === fatSectors && difatNeeded === difatSectors) break;
+    fatSectors = fatNeeded;
+    difatSectors = difatNeeded;
+  }
   const fat: number[] = [];
   const run = (count: number): number => {
     const start = fat.length;
@@ -148,6 +159,7 @@ export function compoundFile(streams: Record<string, Buffer>, storages: string[]
     return count ? start : END;
   };
   for (let i = 0; i < fatSectors; i++) fat.push(FAT_SECTOR);
+  for (let i = 0; i < difatSectors; i++) fat.push(DIFAT_SECTOR);
   const dirStart = run(dirSectors);
   const miniFatStart = run(miniFatSectors);
   const miniDataStart = run(miniDataSectors);
@@ -165,11 +177,20 @@ export function compoundFile(streams: Record<string, Buffer>, storages: string[]
   header.writeUInt32LE(4096, 0x38);
   header.writeUInt32LE(miniFatStart, 0x3c);
   header.writeUInt32LE(miniFatSectors, 0x40);
-  header.writeUInt32LE(END, 0x44);
+  header.writeUInt32LE(difatSectors ? fatSectors : END, 0x44);
+  header.writeUInt32LE(difatSectors, 0x48);
   for (let i = 0; i < 109; i++) header.writeUInt32LE(i < fatSectors ? i : FREE, 0x4c + i * 4);
 
   const fatBuf = Buffer.alloc(fatSectors * SECTOR, 0xff);
   fat.forEach((v, i) => fatBuf.writeUInt32LE(v, i * 4));
+  const difatBuf = Buffer.alloc(difatSectors * SECTOR, 0xff);
+  for (let d = 0; d < difatSectors; d++) {
+    for (let k = 0; k < SECTOR / 4 - 1; k++) {
+      const n = 109 + d * (SECTOR / 4 - 1) + k;
+      if (n < fatSectors) difatBuf.writeUInt32LE(n, d * SECTOR + k * 4);
+    }
+    difatBuf.writeUInt32LE(d === difatSectors - 1 ? END : fatSectors + d + 1, d * SECTOR + SECTOR - 4);
+  }
 
   const dir = Buffer.alloc(dirSectors * SECTOR);
   const entry = (i: number, name: string, type: number, start: number, size: number) => {
@@ -194,7 +215,7 @@ export function compoundFile(streams: Record<string, Buffer>, storages: string[]
   miniFat.forEach((v, k) => miniFatBuf.writeUInt32LE(v, k * 4));
   const pad = (b: Buffer, sectors: number) => { const out = Buffer.alloc(sectors * SECTOR); b.copy(out); return out; };
   return Buffer.concat([
-    header, fatBuf, dir, miniFatBuf, pad(miniData, miniDataSectors),
+    header, fatBuf, difatBuf, dir, miniFatBuf, pad(miniData, miniDataSectors),
     ...large.map((n, k) => pad(streams[n], largeSectors[k])),
   ]);
 }
@@ -219,6 +240,41 @@ export function labelledLegacyDoc(labelId: string, opts: { unicode?: boolean; la
     WordDocument: Buffer.alloc(600, 1),
     [DSI_STREAM]: summaryInformationStream(labelId, opts.unicode ?? true, opts.large ? 5000 : 0),
   });
+}
+
+/**
+ * A labelled .doc padded to `size` bytes whose DIFAT is crafted. With
+ * `repeat`, every padding sector is a DIFAT sector listing FAT sector 0 127 times,
+ * chained one to the next with no loop, so a reader that builds the FAT from the
+ * list copies one sector about 127 times per sector of file. With `distinct`, a
+ * DIFAT chain lists more distinct in-range sectors than a FAT for a file this
+ * size could need.
+ */
+export function craftedDifatDoc(labelId: string, size: number, mode: 'repeat' | 'distinct'): Buffer {
+  const base = labelledLegacyDoc(labelId);
+  const out = Buffer.alloc(size);
+  base.copy(out);
+  const sectors = Math.floor(size / 512) - 1;
+  const per = 512 / 4 - 1;
+  const at = (n: number) => (n + 1) * 512;
+  if (mode === 'repeat') {
+    const first = Math.ceil(base.length / 512);
+    for (let p = first; p < sectors; p++) {
+      for (let k = 0; k < per; k++) out.writeUInt32LE(0, at(p) + k * 4);
+      out.writeUInt32LE(p === sectors - 1 ? END : p + 1, at(p) + per * 4);
+    }
+    out.writeUInt32LE(first, 0x44);
+  } else {
+    const chainLen = Math.ceil(sectors / 128 / per) + 1;
+    const first = sectors - chainLen;
+    let listed = 1000;
+    for (let d = 0; d < chainLen; d++) {
+      for (let k = 0; k < per; k++) out.writeUInt32LE(listed++, at(first + d) + k * 4);
+      out.writeUInt32LE(d === chainLen - 1 ? END : first + d + 1, at(first + d) + per * 4);
+    }
+    out.writeUInt32LE(first, 0x44);
+  }
+  return out;
 }
 
 export function unlabelledLegacyDoc(): Buffer {

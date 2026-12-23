@@ -654,6 +654,15 @@ forward on its image alone.
   longer starts, and a site open and every operation on an open site refuse
   as `suspended`, while the sync copy is suspended or its newest switch row
   can't be read. The chosen rows are kept, and reads resume after Resume.
+- A crafted legacy Office file (`.doc`, `.xls`, `.ppt`) could take the label
+  check to well over a gigabyte: its DIFAT could list the same FAT sector
+  thousands of times, and the reader copied it once per listing. A 10 MB file
+  reached 1.3 GB, past the 1 GiB a replica runs in. The reader now refuses a
+  DIFAT that lists a FAT sector twice or lists more than the file's size can
+  need, refuses a sector chain that comes back on itself, and reads the mini
+  stream and its FAT in place rather than copying them, so a file at the full
+  read size is checked in a few megabytes. A refused file is unreadable, so a
+  read is still refused while a label is blocked.
 - The sync copy kept reading a chosen site while a rebuild of that site, or a
   firm-wide clear, waited for the index to record it, because only mailbox
   reads checked the holds in the stop record. A site open, every operation on

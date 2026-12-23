@@ -35,7 +35,7 @@ import { deflateSync } from 'node:zlib';
 import { GraphError } from '@microsoft/microsoft-graph-client';
 import {
   labelledDocx, labelInfoDocx, unlabelledDocx, encryptedOfficeFile, labelledPdf, prefixedPdf, encryptedPdf,
-  msipLabelsHeader, labelledMime, zip, compoundFile, labelledLegacyDoc, unlabelledLegacyDoc, DSI_STREAM,
+  msipLabelsHeader, labelledMime, zip, compoundFile, labelledLegacyDoc, unlabelledLegacyDoc, DSI_STREAM, craftedDifatDoc, summaryInformationStream,
   compressedMetadataPdf, objectStreamInfoPdf, pdfWithStream, labelledXmp,
 } from './fixtures/labelledFiles.js';
 
@@ -56,6 +56,8 @@ import {
   readEmbeddedFileLabels, labelsFromMsipText, isLabelCapableFile, GRAPH_LABEL_EXTENSIONS,
 } from '../services/embeddedLabels.js';
 import { normalizeLabelId, validateDenyEntryValue } from '../services/denyList.js';
+import { DEFAULT_MAX_READ_FILE_BYTES } from '../services/driveFileRead.js';
+import { MAX_ATTACHMENT_BYTES } from '../services/mailAttachments.js';
 import { LabelGate, SensitivityLabelBlockedError, LABEL_REFUSAL_PREFIX, MSIP_LABELS_PROPERTY_ID } from '../services/sensitivityLabels.js';
 
 // ── A scripted Graph client ──
@@ -184,6 +186,44 @@ describe('embedded labels', () => {
       .toEqual({ kind: 'unreadable', reason: 'protected Office file with no readable label' });
     // An Open XML package saved as .doc is read as one.
     expect(readEmbeddedFileLabels('a.doc', labelledDocx(BLOCKED))).toEqual({ kind: 'labels', labels: [BLOCKED] });
+  });
+
+  describe('legacy Office working memory', () => {
+    // External memory (Buffers) allocated by one read, garbage included: a parser
+    // that copies the same sectors over and over shows here before any GC.
+    const grownBy = (read: () => unknown): number => {
+      const before = process.memoryUsage().arrayBuffers;
+      read();
+      return process.memoryUsage().arrayBuffers - before;
+    };
+
+    it.each(['repeat', 'distinct'] as const)('refuses a crafted DIFAT (%s) before copying the FAT, and stays blocked', (mode) => {
+      const file = craftedDifatDoc(BLOCKED, 10 * 1024 * 1024, mode);
+      let result: unknown;
+      const grown = grownBy(() => { result = readEmbeddedFileLabels('a.doc', file); });
+      expect(grown).toBeLessThan(8 * 1024 * 1024);
+      expect(result).toMatchObject({ kind: 'unreadable', reason: expect.stringMatching(/FAT sector/) });
+    });
+
+    it('refuses a sector chain that loops back on itself', () => {
+      const file = Buffer.from(labelledLegacyDoc(BLOCKED));
+      const dirStart = file.readUInt32LE(0x30);
+      file.writeUInt32LE(dirStart, 512 + dirStart * 4);
+      expect(readEmbeddedFileLabels('a.doc', file)).toMatchObject({ kind: 'unreadable', reason: expect.stringMatching(/broken sector chain/) });
+    });
+
+    it('reads the label of a legacy file at the largest size a read permits, in a fraction of its size', () => {
+      const cap = Math.max(DEFAULT_MAX_READ_FILE_BYTES, MAX_ATTACHMENT_BYTES);
+      // The FAT and DIFAT add 1/128 or so, plus the directory and mini stream.
+      const body = Math.floor(((cap - 64 * 1024) * 128) / 129 / 512) * 512;
+      const file = compoundFile({ WordDocument: Buffer.alloc(body, 1), [DSI_STREAM]: summaryInformationStream(BLOCKED) });
+      expect(file.length).toBeLessThanOrEqual(cap);
+      expect(file.length).toBeGreaterThan(cap - 1024 * 1024);
+      let result: unknown;
+      const grown = grownBy(() => { result = readEmbeddedFileLabels('a.doc', file); });
+      expect(result).toEqual({ kind: 'labels', labels: [BLOCKED] });
+      expect(grown).toBeLessThan(16 * 1024 * 1024);
+    });
   });
 
   it('reads a PDF label inside a compressed metadata stream or object stream', () => {

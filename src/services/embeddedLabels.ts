@@ -680,42 +680,54 @@ function readOle(buf: Buffer): OleFile {
     return buf.subarray(at, Math.min(at + sectorSize, buf.length));
   };
 
-  // The FAT's own sectors: 109 in the header, the rest in a DIFAT chain.
+  // The FAT's own sectors: 109 in the header, the rest in a DIFAT chain. A FAT
+  // sector maps sectorSize / 4 sectors, so a file of sectorCount sectors needs no
+  // more than this many; a DIFAT that lists more, or lists one twice, is crafted
+  // to make the table below copy the same bytes over and over, and is
+  // refused before anything is copied. That keeps the FAT near 1/128 of the file.
+  // One sector of slack covers a writer that left the file's last free sectors off.
+  const maxFatSectors = Math.ceil(sectorCount / (sectorSize / 4)) + 1;
   const fatSectors: number[] = [];
-  for (let i = 0; i < 109; i++) {
-    const s = buf.readUInt32LE(0x4c + i * 4);
-    if (s !== OLE_FREE) fatSectors.push(s);
-  }
+  const seenFat = new Set<number>();
+  const addFatSector = (s: number) => {
+    if (s === OLE_FREE) return;
+    if (s >= sectorCount) throw new OleReadError('sector out of range');
+    if (seenFat.has(s)) throw new OleReadError('FAT sector listed twice');
+    if (fatSectors.length >= maxFatSectors) throw new OleReadError('more FAT sectors than the file can need');
+    seenFat.add(s);
+    fatSectors.push(s);
+  };
+  for (let i = 0; i < 109; i++) addFatSector(buf.readUInt32LE(0x4c + i * 4));
   let difat = buf.readUInt32LE(0x44);
   for (let guard = 0; difat !== OLE_END_OF_CHAIN && difat !== OLE_FREE; guard++) {
     if (guard > sectorCount) throw new OleReadError('DIFAT loop');
     const sec = sectorAt(difat);
     const per = sectorSize / 4 - 1;
-    for (let i = 0; i < per; i++) {
-      const s = sec.readUInt32LE(i * 4);
-      if (s !== OLE_FREE) fatSectors.push(s);
-    }
+    for (let i = 0; i < per; i++) addFatSector(sec.readUInt32LE(i * 4));
     difat = sec.readUInt32LE(per * 4);
   }
   const fat = Buffer.concat(fatSectors.map(sectorAt));
-  const next = (table: Buffer, n: number): number => {
-    if (n * 4 + 4 > table.length) throw new OleReadError('chain out of range');
-    return table.readUInt32LE(n * 4);
+  type Table = (n: number) => number;
+  const fatNext: Table = (n) => {
+    if (n * 4 + 4 > fat.length) throw new OleReadError('chain out of range');
+    return fat.readUInt32LE(n * 4);
   };
-  const chain = (table: Buffer, start: number, read: (n: number) => Buffer, limit: number): Buffer => {
-    const parts: Buffer[] = [];
-    let total = 0;
-    for (let s = start, guard = 0; s !== OLE_END_OF_CHAIN; s = next(table, s), guard++) {
-      if (s === OLE_FREE || guard > table.length / 4) throw new OleReadError('broken sector chain');
-      const part = read(s);
-      parts.push(part);
-      total += part.length;
-      if (total > limit) throw new OleReadError('stream too large');
+  // The sector numbers of a chain, without copying a byte. A chain that comes back
+  // to a sector it already visited is a loop, refused at once, so no chain is
+  // longer than the sectors that exist and no sector is read twice.
+  const chainSectors = (next: Table, start: number, limit: number): number[] => {
+    const out: number[] = [];
+    const seen = new Set<number>();
+    for (let s = start; s !== OLE_END_OF_CHAIN; s = next(s)) {
+      if (s === OLE_FREE || seen.has(s)) throw new OleReadError('broken sector chain');
+      if (out.length >= limit) throw new OleReadError('stream too large');
+      seen.add(s);
+      out.push(s);
     }
-    return Buffer.concat(parts);
+    return out;
   };
 
-  const dir = chain(fat, buf.readUInt32LE(0x30), sectorAt, 16 * 1024 * 1024);
+  const dir = Buffer.concat(chainSectors(fatNext, buf.readUInt32LE(0x30), (16 * 1024 * 1024) / sectorSize).map(sectorAt));
   const entries: OleEntry[] = [];
   for (let at = 0; at + 128 <= dir.length; at += 128) {
     const type = dir[at + 0x42];
@@ -731,12 +743,23 @@ function readOle(buf: Buffer): OleFile {
   const root = entries.find((e) => e.type === 5);
   if (!root) throw new OleReadError('no root entry');
   const cutoff = buf.readUInt32LE(0x38);
-  let mini: { fat: Buffer; data: Buffer } | undefined;
+  // The mini stream holds every small stream in the file, and it and its FAT can
+  // be most of a large file. Both are read in place through their sector lists,
+  // never copied whole.
+  const inPlace = (sectors: number[], at: number, len: number): Buffer => {
+    const host = sectors.at(Math.floor(at / sectorSize));
+    if (host === undefined) throw new OleReadError('mini sector out of range');
+    const sec = sectorAt(host);
+    const off = at % sectorSize;
+    if (off + len > sec.length) throw new OleReadError('mini sector out of range');
+    return sec.subarray(off, off + len);
+  };
+  let mini: { next: Table; sectors: number[] } | undefined;
   const miniTables = () => {
-    mini ??= {
-      fat: chain(fat, buf.readUInt32LE(0x3c), sectorAt, 64 * 1024 * 1024),
-      data: chain(fat, root.start, sectorAt, 64 * 1024 * 1024),
-    };
+    if (!mini) {
+      const fatList = chainSectors(fatNext, buf.readUInt32LE(0x3c), sectorCount);
+      mini = { next: (n) => inPlace(fatList, n * 4, 4).readUInt32LE(0), sectors: chainSectors(fatNext, root.start, sectorCount) };
+    }
     return mini;
   };
   return {
@@ -744,17 +767,14 @@ function readOle(buf: Buffer): OleFile {
     stream(entry) {
       if (entry.size > MAX_OLE_STREAM_BYTES) throw new OleReadError(`${entry.name} is too large`);
       if (entry.size === 0) return Buffer.alloc(0);
-      const data = entry.size < cutoff
-        ? (() => {
-          const m = miniTables();
-          return chain(m.fat, entry.start, (n) => {
-            const at = n * 64;
-            if (at + 64 > m.data.length) throw new OleReadError('mini sector out of range');
-            return m.data.subarray(at, at + 64);
-          }, MAX_OLE_STREAM_BYTES + 64);
-        })()
-        : chain(fat, entry.start, sectorAt, MAX_OLE_STREAM_BYTES + sectorSize);
-      return data.subarray(0, entry.size);
+      let parts: Buffer[];
+      if (entry.size < cutoff) {
+        const m = miniTables();
+        parts = chainSectors(m.next, entry.start, Math.ceil(MAX_OLE_STREAM_BYTES / 64) + 1).map((n) => inPlace(m.sectors, n * 64, 64));
+      } else {
+        parts = chainSectors(fatNext, entry.start, Math.ceil(MAX_OLE_STREAM_BYTES / sectorSize) + 1).map(sectorAt);
+      }
+      return Buffer.concat(parts).subarray(0, entry.size);
     },
   };
 }
