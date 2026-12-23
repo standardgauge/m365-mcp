@@ -1,11 +1,13 @@
 import { app, HttpRequest, HttpResponseInit, InvocationContext } from '@azure/functions';
-import { getValidAccessTokenForSession } from '../../services/tokenCache.js';
+import { getValidAccessTokenForSession, getTenantId } from '../../services/tokenCache.js';
 import { createGraphClient } from '../../services/graphClient.js';
 import { withPolicyEnforcement } from '../../services/policyEnforcement.js';
 import { assertOpaqueId } from '../../services/opaqueId.js';
 import { collectPage } from '../../services/graphPaging.js';
 import type { AuthResult } from '../../services/authMiddleware.js';
 import { withSecurity } from '../../services/securityHeaders.js';
+import { LabelGate } from '../../services/sensitivityLabels.js';
+import { listItemLabelPlan } from '../../services/listItemLabels.js';
 
 // Per-page $top used when walking the list-items collection for offset paging.
 const LIST_ITEMS_PAGE_SIZE = 200;
@@ -31,14 +33,18 @@ async function listListItemsHandler(
 
   // Offset paging: the collection has no $skip, so walk nextLink pages
   // internally to reach an item deep in a multi-thousand-item list.
+  // A document library's rows name its files: a row whose file label is blocked is dropped.
+  const userId = auth.userId;
+  const gate = new LabelGate({ tenantId: await getTenantId(userId), session: auth.session, subject: userId, operation: 'sharepoint.listItems', source: 'http' });
+  const labels = await listItemLabelPlan(graph, gate, siteId, listId);
   const listPath = `/sites/${siteId}/lists/${listId}/items`;
-  const fetchFirst = () => graph.api(listPath).expand('fields').top(LIST_ITEMS_PAGE_SIZE).get();
+  const fetchFirst = () => graph.api(listPath).expand(labels.expand).top(LIST_ITEMS_PAGE_SIZE).get();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const fetchNext = (link: string) => graph.api(link).get() as Promise<any>;
   const page = await collectPage(fetchFirst, fetchNext, offset, maxResults);
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const items = (page.items as any[]).map((item: any) => ({
+  const items = (await labels.filter(page.items as any[])).map((item: any) => ({
     id: item.id,
     fields: item.fields ?? {},
     createdDateTime: item.createdDateTime,

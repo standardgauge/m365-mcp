@@ -7,6 +7,7 @@
 
 import { jest } from '@jest/globals';
 import { Readable } from 'node:stream';
+import { GraphError } from '@microsoft/microsoft-graph-client';
 import type { HttpRequest, InvocationContext } from '@azure/functions';
 import type { AuthResult } from '../services/authMiddleware.js';
 import { labelledDocx, msipLabelsHeader, prefixedPdf, unlabelledDocx } from './fixtures/labelledFiles.js';
@@ -59,11 +60,27 @@ function messageResource(id: string) {
   };
 }
 
+/**
+ * SharePoint lists: `lib` is a document library (drive `d1`) whose rows are a
+ * blocked file, an allowed file and a folder; `plain` has no drive; `broken`'s
+ * drive lookup fails. A row carries its drive item only when the read expands it.
+ */
+const LIST_ROWS: Record<string, Array<{ id: string; fields: Record<string, string>; driveItem?: Record<string, unknown> }>> = {
+  lib: [
+    { id: '1', fields: { FileLeafRef: 'deal.docx' }, driveItem: { id: 'f1', name: 'deal.docx', size: 10 } },
+    { id: '2', fields: { FileLeafRef: 'ok.docx' }, driveItem: { id: 'f2', name: 'ok.docx', size: 10 } },
+    { id: '3', fields: { FileLeafRef: 'Board' }, driveItem: { id: 'fo1', name: 'Board', folder: { childCount: 1 } } },
+  ],
+  plain: [{ id: '1', fields: { Title: 'Row one' } }, { id: '2', fields: { Title: 'Row two' } }],
+  broken: [{ id: '1', fields: { Title: 'Row one' } }],
+};
+
 function graphApi(path: string) {
   let expanded = false;
+  let expandArg = '';
   const chain = {
     select: () => chain,
-    expand: () => { expanded = true; return chain; },
+    expand: (arg?: string) => { expanded = true; expandArg = arg ?? ''; return chain; },
     orderby: () => chain,
     top: () => chain,
     filter: () => chain,
@@ -102,6 +119,17 @@ function graphApi(path: string) {
     },
     get: async () => {
       graphCalls.push(`GET ${path}`);
+      const listDrive = /^\/sites\/s1\/lists\/([^/]+)\/drive$/.exec(path);
+      if (listDrive) {
+        if (listDrive[1] === 'lib') return { id: 'd1' };
+        if (listDrive[1] === 'plain') throw new GraphError(404, 'itemNotFound');
+        throw new GraphError(500, 'generalException');
+      }
+      const listItems = /^\/sites\/s1\/lists\/([^/]+)\/items$/.exec(path);
+      if (listItems) {
+        const withDriveItem = expandArg.includes('driveItem');
+        return { value: (LIST_ROWS[listItems[1]] ?? []).map(({ driveItem, ...row }) => (withDriveItem && driveItem ? { ...row, driveItem } : row)) };
+      }
       if (path === '/me/drive/items/item-1') {
         return { id: 'item-1', name: fileName, size: 10, file: { mimeType: 'application/octet-stream' }, parentReference: { path: '/drive/root:' } };
       }
@@ -235,6 +263,7 @@ import '../functions/mail/moveMessage.js';
 import '../functions/mail/updateMessage.js';
 import '../functions/calendar/updateEvent.js';
 import '../functions/sharepoint/searchSharepoint.js';
+import '../functions/sharepoint/listListItems.js';
 import { LABEL_REFUSAL_PREFIX } from '../services/sensitivityLabels.js';
 
 type Handler = (req: HttpRequest, ctx: InvocationContext) => Promise<{ status: number; jsonBody?: unknown }>;
@@ -422,6 +451,53 @@ describe('search hits Graph reports no label for', () => {
 });
 
 describe('listings', () => {
+  describe('SharePoint list items', () => {
+    const rowIds = (text: string) => (JSON.parse(text) as { items: Array<{ id: string }> }).items.map((i) => i.id);
+    const listRequest = (listId: string) => ({ ...restRequest({}), query: new URLSearchParams({ siteId: 's1', listId }) }) as unknown as HttpRequest;
+
+    it('MCP list_sharepoint_list_items drops a library row whose file label is blocked, keeps other files and folders, and audits the drop', async () => {
+      fileLabelsById = { f1: [BLOCKED], f2: [ALLOWED] };
+      const r = await callTool('list_sharepoint_list_items', { siteId: 's1', listId: 'lib' });
+      expect(r.isError).toBe(false);
+      expect(rowIds(r.text)).toEqual(['2', '3']);
+      expect(r.text).not.toContain('deal.docx');
+      // One label lookup per file; the folder row costs none, and nothing is downloaded.
+      expect(graphCalls.filter((c) => c.startsWith('POST'))).toEqual(['f1', 'f2'].map((id) => `POST /drives/d1/items/${id}/extractSensitivityLabels`));
+      expect(graphCalls.some((c) => c.startsWith('STREAM'))).toBe(false);
+      expect(deniedRows()).toEqual([expect.objectContaining({ operation: 'list_sharepoint_list_items', resource: '/drives/d1/items/f1', reason: `sensitivity label ${BLOCKED} blocked` })]);
+    });
+
+    it('REST GET /api/sharepoint/lists/items drops a blocked library row', async () => {
+      fileLabelsById = { f1: [BLOCKED], f2: [ALLOWED] };
+      const res = await route('listListItems')(listRequest('lib'), ctx);
+      expect(res.status).toBe(200);
+      expect((res.jsonBody as { items: Array<{ id: string }> }).items.map((i) => i.id)).toEqual(['2', '3']);
+      expect(JSON.stringify(res.jsonBody)).not.toContain('deal.docx');
+      expect(deniedRows()).toEqual([expect.objectContaining({ operation: 'sharepoint.listItems', source: 'http', resource: '/drives/d1/items/f1' })]);
+    });
+
+    it('returns a plain list\'s rows with no label lookup', async () => {
+      const r = await callTool('list_sharepoint_list_items', { siteId: 's1', listId: 'plain' });
+      expect(rowIds(r.text)).toEqual(['1', '2']);
+      expect(graphCalls.some((c) => c.startsWith('POST'))).toBe(false);
+      expect(deniedRows()).toEqual([]);
+    });
+
+    it('drops every row when it can\'t tell whether the list is a library (fail closed)', async () => {
+      const r = await callTool('list_sharepoint_list_items', { siteId: 's1', listId: 'broken' });
+      expect(rowIds(r.text)).toEqual([]);
+      expect(r.text).not.toContain('Row one');
+      expect(deniedRows()).toEqual([expect.objectContaining({ reason: expect.stringMatching(/could not be addressed/) })]);
+    });
+
+    it('makes no extra Graph call with no label blocked', async () => {
+      mockBlocked = new Set();
+      const r = await callTool('list_sharepoint_list_items', { siteId: 's1', listId: 'lib' });
+      expect(rowIds(r.text)).toEqual(['1', '2', '3']);
+      expect(graphCalls).toEqual(['GET /sites/s1/lists/lib/items']);
+    });
+  });
+
   it('MCP list_onedrive drops a file with a blocked label, keeps folders and other files, and audits the drop', async () => {
     fileLabelsById = { 'item-1': [BLOCKED], 'item-2': [ALLOWED] };
     const r = await callTool('list_onedrive', {});
