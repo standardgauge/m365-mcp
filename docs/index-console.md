@@ -209,13 +209,18 @@ it.
 Two switches, in the admin console and in the [incident
 response](incident-response.md#the-search-index) steps:
 
-- **Suspend** stops the sync copy reading anything and keeps every grant, so a
-  suspected compromise can be contained without making everyone opt in again.
-  It is kept as append-only rows in the stop record, which the sync copy reads
-  before every read; the newest row decides, and a row it can't read counts as
+- **Suspend** stops the sync copy reading anything, mail and chosen sites
+  alike, and keeps every grant and every chosen site, so a suspected
+  compromise can be contained without making everyone opt in again or
+  choosing the sites again. It is kept as append-only rows in the stop record,
+  which the sync copy reads before every read: before a grant or a site is
+  opened, before every operation on one already open, and before a site sync
+  cycle starts, so neither the tripwire nor the label proof reads anything
+  while it is on. The newest row decides, and a row it can't read counts as
   suspended. A row written in the same millisecond as the newest one is keyed
   one millisecond after it, so a resume straight after a suspend always wins.
-  Refused reads say `suspended`.
+  Refused reads say `suspended`. After Resume the next work reads again, the
+  sites included.
 - **End all** is a clear and stop of the whole firm: every grant is ended in
   this server's record, every site is removed, and the index is asked to
   empty and stop everything.

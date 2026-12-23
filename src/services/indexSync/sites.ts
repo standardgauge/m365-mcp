@@ -17,8 +17,12 @@
  * under that number, within its lifetime, on the allow-list and granted, and
  * checks all of it again before every operation (siteUse.ts), so a renewal
  * while the work runs refuses its next read as `opt-in-mismatch`. A refusal that is about the cycle rather than
- * one site (the switch, the copy, the tripwire, the label proof, the cycle's
- * age) drops the cycle, so the next work starts a new one.
+ * one site (the chosen-sites switch, the copy, the tripwire, the label proof, the cycle's
+ * age) drops the cycle, so the next work starts a new one. An administrator's
+ * suspend refuses every open and operation as `suspended` and keeps the cycle,
+ * since each of them reads the switch again; a cycle that couldn't start
+ * because of it is tried again at the next work rather than after
+ * CYCLE_RETRY_MS, so Resume brings sync back at once.
  */
 
 import { activeChosenSite, expiredChosenSites } from '../siteIndex/chosenSites.js';
@@ -33,6 +37,7 @@ export const CYCLE_RETRY_MS = 5 * 60_000;
 const SITE_REFUSALS: ReadonlySet<SiteRefusal> = new Set<SiteRefusal>([
   'site-not-chosen',
   'opt-in-mismatch',
+  'suspended',
   'held',
   'site-not-granted',
   'site-not-allowed',
@@ -85,7 +90,8 @@ export class SiteCycles {
       if (this.failed && this.deps.now() < this.failed.until) throw this.failed.err;
       this.failed = null;
       const started = this.deps.startCycle().catch((err: unknown) => {
-        this.failed = { err, until: this.deps.now() + CYCLE_RETRY_MS };
+        // Suspended costs one storage read to check again, and Resume should bring sync back at once.
+        if (!(err instanceof SiteRefused && err.reason === 'suspended')) this.failed = { err, until: this.deps.now() + CYCLE_RETRY_MS };
         throw err;
       });
       this.current = started;

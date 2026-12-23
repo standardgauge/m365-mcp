@@ -430,6 +430,13 @@ of the person's folders, read with the sync copy's own site identity
   again before every operation, the number included. A site renewed while a
   work is open refuses that work's next read as `opt-in-mismatch`; only work
   the index names under the new number reads it.
+- **Suspend.** While an administrator has suspended the sync copy, or the
+  newest switch row can't be read, no cycle starts, no site is opened and
+  every operation of a work already open is refused as `suspended`, as a
+  mailbox's are. The work is left unread, nothing is sent to the index, the
+  tripwire isn't run and the cycle is kept. A cycle refused as suspended isn't
+  held off for the retry wait, so after Resume the next work reads the site,
+  still chosen.
 - **Clears waiting for the index.** While a clear covering the site, or the
   whole firm, waits for the index to record it, the site is opened by nothing
   and every operation of a work already open is refused as `held`, as a

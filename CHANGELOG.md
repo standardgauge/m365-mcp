@@ -642,6 +642,12 @@ forward on its image alone.
 
 ### Security
 
+- The administrator's Suspend stopped only mailbox reads: the sync copy kept
+  reading chosen sites while syncing was suspended, though the console and
+  threat model row 19.6 said Suspend stops every read. A site sync cycle no
+  longer starts, and a site open and every operation on an open site refuse
+  as `suspended`, while the sync copy is suspended or its newest switch row
+  can't be read. The chosen rows are kept, and reads resume after Resume.
 - The sync copy kept reading a chosen site while a rebuild of that site, or a
   firm-wide clear, waited for the index to record it, because only mailbox
   reads checked the holds in the stop record. A site open, every operation on
