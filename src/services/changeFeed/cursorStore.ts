@@ -99,6 +99,8 @@ function issuedFor(scope: CursorScope, handle: string): boolean {
   const m = HANDLE_RE.exec(handle);
   if (!m) return false;
   const tag = Buffer.from(m[2], 'base64url');
+  // Base64url decoding ignores the final character's padding bits, so several spellings decode to one tag. Only the one this server writes is issued.
+  if (tag.toString('base64url') !== m[2]) return false;
   const expected = handleTag(scope, m[1]);
   return tag.length === expected.length && timingSafeEqual(tag, expected);
 }

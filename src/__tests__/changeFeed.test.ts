@@ -294,6 +294,18 @@ describe('cursor retention', () => {
     expect((await refusal(readChanges(other, INBOX, p0.cursor, T0))).reason).toBe('cursor-invalid');
   });
 
+  it('refuses a handle whose tag differs from an issued one only in its final character\'s padding bits', async () => {
+    const g = grant(mailbox({ pages: twoPages }), []);
+    const p0 = await readChanges(g, INBOX, undefined, T0);
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const last = p0.cursor.slice(-1);
+    const respelled = p0.cursor.slice(0, -1) + alphabet[alphabet.indexOf(last) ^ 1];
+    // The same 16 tag bytes, under a handle string this server never issued and has no row for.
+    expect(Buffer.from(respelled.slice(-22), 'base64url').equals(Buffer.from(p0.cursor.slice(-22), 'base64url'))).toBe(true);
+    expect((await refusal(readChanges(g, INBOX, respelled, T0))).reason).toBe('cursor-invalid');
+    expect((await readChanges(g, INBOX, p0.cursor, T0)).changes).toBeDefined();
+  });
+
   it('does not expire a handle whose successor was never used', async () => {
     const g = grant(mailbox({ pages: twoPages }), []);
     const p0 = await readChanges(g, INBOX, undefined, T0);
