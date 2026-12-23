@@ -43,9 +43,9 @@ chmod +x "${WORK}/bin/gh"
 
 fixture() { printf '%s\n' "$2" > "${FIXTURES}/$(tr '/?=&' '____' <<< "$1")"; }
 
-# setup <behind_by|-> [comments JSON]: one within-policy, all-green Dependabot
+# setup <behind_by|-> [comments JSON] [merge token login|-]: one within-policy, all-green Dependabot
 # pull request whose head is <behind_by> commits behind main (- for no compare
-# response at all).
+# response at all; - for a merge token whose /user can't be read).
 setup() {
   FIXTURES="$(mktemp -d "${WORK}/case.XXXX")"
   export FIXTURES
@@ -66,6 +66,7 @@ setup() {
     '{commit: {message: $m, committer: {date: "2026-12-20T10:00:00Z"}}}')"
   if [ "$1" != - ]; then fixture "repos/${REPO}/compare/main...${SHA}" "{\"behind_by\": $1, \"ahead_by\": 1}"; fi
   fixture "repos/${REPO}/issues/7/comments" "${2:-[]}"
+  if [ "${3-merge-bot}" != - ]; then fixture user "{\"login\": \"${3-merge-bot}\"}"; fi
 }
 
 # check <case> <wanted exit> <wanted merges> <wanted rebase requests> [MERGE_TOKEN]
@@ -91,11 +92,17 @@ check 'up to date with main and green merges' 0 1 0
 setup 1
 check 'one commit behind main is not merged, and Dependabot is asked to rebase' 0 0 1
 
-setup 1 '[{"body": "@dependabot rebase", "created_at": "2026-12-21T09:00:00Z"}]'
-check 'behind main with a rebase already asked since the head was written asks again for nothing' 0 0 0
+setup 1 '[{"body": "@dependabot rebase", "created_at": "2026-12-21T09:00:00Z", "user": {"login": "merge-bot"}}]'
+check 'behind main with a rebase already asked by the merge token since the head was written asks again for nothing' 0 0 0
 
-setup 1 '[{"body": "@dependabot rebase", "created_at": "2026-12-19T09:00:00Z"}]'
+setup 1 '[{"body": "@dependabot rebase", "created_at": "2026-12-19T09:00:00Z", "user": {"login": "merge-bot"}}]'
 check 'behind main with only a rebase request older than the head asks again' 0 0 1
+
+setup 1 '[{"body": "@dependabot rebase", "created_at": "2026-12-21T09:00:00Z", "user": {"login": "stranger"}}]'
+check 'behind main with a rebase request from someone else still asks with the merge token' 0 0 1
+
+setup 1 '[{"body": "@dependabot rebase", "created_at": "2026-12-21T09:00:00Z", "user": {"login": "merge-bot"}}]' -
+check 'behind main when the merge token login cannot be read asks again' 0 0 1
 
 setup 3
 check 'behind main with no merge token is not merged and asks nothing' 0 0 0 ''

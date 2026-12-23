@@ -25,7 +25,8 @@
 #      GitHub calls a stale head mergeable, and green checks on it say nothing
 #      about the commit a squash would make on today's `main`. A stale head
 #      gets one `@dependabot rebase` comment, made with the merge token, since
-#      Dependabot only takes commands from someone with write access. The
+#      Dependabot only takes commands from someone with write access; only an
+#      earlier request by that same token stops it asking again. The
 #      rebase pushes a new head, its checks run, and those runs call this
 #      again. Checked last, so `main` has the least time to move before the
 #      merge.
@@ -130,10 +131,19 @@ behind="$(gh api "repos/${REPO}/compare/${base_ref}...${head_sha}" --jq '.behind
 if [ "${behind}" -ne 0 ]; then
   why="${head_sha:0:12} is ${behind} commit(s) behind ${base_ref}, so its checks did not test what a merge would make"
   [ -n "${MERGE_TOKEN:-}" ] || leave "${why}; DEPENDABOT_MERGE_TOKEN is not set, so nothing can ask Dependabot to rebase"
-  since="$(jq -r '.commit.committer.date' <<< "${commit}")"
-  asked="$(gh api --paginate "repos/${REPO}/issues/${number}/comments" \
-    --jq "[.[] | select((.body | startswith(\"@dependabot rebase\")) and .created_at >= \"${since}\")] | length" \
-    | awk '{ n += $1 } END { print n + 0 }')"
+  # Only a request this token already made counts. Anyone can comment on a
+  # public repository, and Dependabot ignores a command from someone without
+  # write access, so a stranger's `@dependabot rebase` must not stand in for
+  # ours. If the token's own login can't be read (an App token has no /user),
+  # nothing counts and it asks again: a repeated request costs a comment.
+  asked=0
+  me="$(GH_TOKEN="${MERGE_TOKEN}" gh api user --jq .login 2>/dev/null || true)"
+  if [ -n "${me}" ]; then
+    since="$(jq -r '.commit.committer.date' <<< "${commit}")"
+    asked="$(gh api --paginate "repos/${REPO}/issues/${number}/comments" \
+      --jq "[.[] | select(.user.login == \"${me}\" and (.body | startswith(\"@dependabot rebase\")) and .created_at >= \"${since}\")] | length" \
+      | awk '{ n += $1 } END { print n + 0 }')"
+  fi
   if [ "${asked}" -eq 0 ]; then
     GH_TOKEN="${MERGE_TOKEN}" gh api -X POST "repos/${REPO}/issues/${number}/comments" \
       -f body='@dependabot rebase' >/dev/null

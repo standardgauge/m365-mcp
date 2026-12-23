@@ -32,7 +32,12 @@ and, for every one of them:
   that passed on an older `main` say nothing about the commit the merge makes.
   A stale pull request gets one `@dependabot rebase` comment, made with the
   merge token (Dependabot only takes commands from someone with write access),
-  and merges once the rebased head's checks pass.
+  and merges once the rebased head's checks pass. Only an earlier request made
+  by that same token stops it asking again: anyone can comment on this public
+  repository, and Dependabot ignores a stranger's command, so a stranger's
+  comment can't stand in for the workflow's. With an App token, whose login the
+  workflow can't read from `/user`, it asks again on every run that finds the
+  head stale.
 
 **Majors never merge on their own.** TypeScript and the React packages don't
 even get major pull requests (`ignore` in `dependabot.yml`): those upgrades need
