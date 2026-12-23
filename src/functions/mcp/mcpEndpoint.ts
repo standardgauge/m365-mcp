@@ -73,7 +73,7 @@ import { readMailAttachment } from '../../services/mailAttachmentContent.js';
 import { extractText, textFormatOf, unsupportedFormatError } from '../../services/textExtraction.js';
 import { LabelGate } from '../../services/sensitivityLabels.js';
 import { withImmutableIds } from '../../services/immutableIds.js';
-import { evalSearchEnabled, searchByMeaning, searchByMeaningEnabled, type MeaningArgs } from '../../services/meaningSearch.js';
+import { evalSearchEnabled, searchByMeaning, searchByMeaningEnabled, type MeaningArgs, type MeaningContext, type MeaningMode } from '../../services/meaningSearch.js';
 import { configuredBackend, MAX_SITES_PER_QUESTION, QUESTION_MAX_CHARS } from '../../services/meaningBackend.js';
 import { MAX_FILTER_TAGS, tagSettings, tagsEnabled } from '../../services/tagList.js';
 import type { AgentKeyContext } from '../../services/agentKeys.js';
@@ -676,6 +676,31 @@ function evalSearchOffered(session: { agentKey?: AgentKeyContext } | null | unde
   return evalSearchEnabled() && session?.agentKey?.evalParticipant === true;
 }
 
+/**
+ * The per-request context for search_by_meaning and eval_search. Both tools
+ * build it here, so the Graph client is made from this caller's token on every
+ * call and the wrong-sign-in mutation (dev/access-test-mutations.js) covers
+ * both. The caller's token goes only to Microsoft Graph, through the live read;
+ * the index is asked with this server's own managed identity
+ * (meaningBackend.ts) and never sees it.
+ */
+async function meaningContext(session: UserSession, mode: MeaningMode): Promise<MeaningContext> {
+  const tenantId = getTenantIdFromSession(session);
+  const access = await meaningServices(tenantId, session.userId, session.agentKey);
+  const token = await getValidAccessTokenForSession(session);
+  const tags = tagSettings();
+  return {
+    mode,
+    graph: createGraphClient(token),
+    tenantId,
+    session,
+    backend: configuredBackend(),
+    ...access,
+    tenantAllowedSites: await getAllowedSites(tenantId),
+    ...(tags.enabled ? { tags: { location: tags.location } } : {}),
+  };
+}
+
 const tools: ToolDef[] = [
   // SharePoint
   {
@@ -1215,19 +1240,7 @@ const tools: ToolDef[] = [
       required: ['question'],
     },
     handler: async (args, session) => {
-      const tenantId = getTenantIdFromSession(session);
-      const access = await meaningServices(tenantId, session.userId, session.agentKey);
-      const token = await getValidAccessTokenForSession(session);
-      const tags = tagSettings();
-      return searchByMeaning(args as MeaningArgs, {
-        graph: createGraphClient(token),
-        tenantId,
-        session,
-        backend: configuredBackend(),
-        ...access,
-        tenantAllowedSites: await getAllowedSites(tenantId),
-        ...(tags.enabled ? { tags: { location: tags.location } } : {}),
-      });
+      return searchByMeaning(args as MeaningArgs, await meaningContext(session, 'search_by_meaning'));
     },
   },
   {
@@ -1255,22 +1268,7 @@ const tools: ToolDef[] = [
     handler: async (args, session) => {
       // The listing and the call gate both check this; checked again here so the handler can't run without it.
       if (!evalSearchOffered(session)) throw new ToolCallError('eval_search is not available to this caller.');
-      const tenantId = getTenantIdFromSession(session);
-      const access = await meaningServices(tenantId, session.userId, session.agentKey);
-      const token = await getValidAccessTokenForSession(session);
-      const tags = tagSettings();
-      // The caller's token goes only to Microsoft Graph, through the live read. The index is asked
-      // with this server's own managed identity (meaningBackend.ts) and never sees it.
-      return searchByMeaning(args as MeaningArgs, {
-        mode: 'eval_search',
-        graph: createGraphClient(token),
-        tenantId,
-        session,
-        backend: configuredBackend(),
-        ...access,
-        tenantAllowedSites: await getAllowedSites(tenantId),
-        ...(tags.enabled ? { tags: { location: tags.location } } : {}),
-      });
+      return searchByMeaning(args as MeaningArgs, await meaningContext(session, 'eval_search'));
     },
   },
   {

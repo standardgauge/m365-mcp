@@ -243,10 +243,20 @@ export default function AgentKeyPolicy({ userId, enabledServices, allowedSites }
 
       {showEval && (
         <p className="section-hint" style={{ marginTop: 14 }}>
-          <strong>Index evaluation.</strong> eval_search is on. Tick <em>participant</em> on the key of the person taking
-          part in a short-lived evaluation of a search index, and their agent is offered eval_search on its next call.
-          No other key, and no signed-in session, is offered it. Clear the mark, and turn EVAL_SEARCH_ENABLED off,
-          when the evaluation ends.
+          <strong>Index evaluation.</strong>{' '}
+          {evalOn ? (
+            <>
+              eval_search is on. Tick <em>participant</em> on the key of the person taking part in a short-lived
+              evaluation of a search index, and their agent is offered eval_search on its next call. No other key, and
+              no signed-in session, is offered it. Clear the mark, and turn EVAL_SEARCH_ENABLED off, when the
+              evaluation ends.
+            </>
+          ) : (
+            <>
+              eval_search is off, so no key is offered it. Some keys are still marked <em>participant</em>; clear the
+              remaining marks.
+            </>
+          )}
         </p>
       )}
       <div className="service-name" style={{ margin: '14px 0 4px' }}>

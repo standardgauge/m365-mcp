@@ -10,7 +10,9 @@
  *
  *   live-read-removed     every hit is returned as found, with no live read
  *   wrong-sign-in         the Graph client of the first person to ask is kept
- *                         and used for everyone after them
+ *                         and used for everyone after them (search_by_meaning
+ *                         and eval_search build it in one place, so this
+ *                         covers both)
  *   refused-item-counted  `count` includes the hits the live read refused
  *   tag-list-shared       the first person's read of the tag list is kept and
  *                         used for everyone after them (tag wall test)
@@ -65,13 +67,13 @@ const MUTANTS = [
     edits: [
       {
         file: 'src/functions/mcp/mcpEndpoint.ts',
-        find: 'const tools: ToolDef[] = [',
-        replace: 'let meaningGraph: ReturnType<typeof createGraphClient> | undefined;\nconst tools: ToolDef[] = [',
+        find: 'async function meaningContext(',
+        replace: 'let meaningGraph: ReturnType<typeof createGraphClient> | undefined;\nasync function meaningContext(',
       },
       {
         file: 'src/functions/mcp/mcpEndpoint.ts',
-        find: '        graph: createGraphClient(token),',
-        replace: '        graph: (meaningGraph ??= createGraphClient(token)),',
+        find: '    graph: createGraphClient(token),',
+        replace: '    graph: (meaningGraph ??= createGraphClient(token)),',
       },
     ],
   },

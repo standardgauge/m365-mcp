@@ -172,4 +172,18 @@ describe('AgentKeyPolicy: the index evaluation mark', () => {
     await user.click(marked);
     await waitFor(() => expect(calls.find((c) => c.method === 'PATCH')?.body).toEqual({ evalParticipant: false }));
   });
+
+  it('says eval_search is off, not on, while only stale marks keep the column showing', async () => {
+    server({ keys: [{ ...OTHERS_KEY, evalParticipant: true }], evalSearchEnabled: false });
+    renderPolicy();
+    expect(await screen.findByText(/eval_search is off, so no key is offered it\. .*clear the\s+remaining marks\./)).toBeInTheDocument();
+    expect(screen.queryByText(/eval_search is on/)).not.toBeInTheDocument();
+  });
+
+  it('says eval_search is on while the setting is on', async () => {
+    server({ keys: [OTHERS_KEY], evalSearchEnabled: true });
+    renderPolicy();
+    expect(await screen.findByText(/eval_search is on\. Tick/)).toBeInTheDocument();
+    expect(screen.queryByText(/eval_search is off/)).not.toBeInTheDocument();
+  });
 });
