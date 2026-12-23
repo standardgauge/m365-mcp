@@ -152,10 +152,33 @@ class FakeTableClient {
     };
   }
 
-  async submitTransaction(actions: Array<[string, Entity]>): Promise<void> {
-    for (const [op, e] of actions) {
-      if (op === 'delete') await this.deleteEntity(e.partitionKey, e.rowKey);
-      else await this.upsertEntity(e, 'Replace');
+  /**
+   * All or nothing, as an entity group transaction is: every action is checked
+   * against the rows as they stand before any is applied, so a create on a
+   * taken row (409) or an update under a stale ETag (412) fails the whole
+   * batch and writes nothing. One partition only, as the service requires.
+   */
+  async submitTransaction(actions: Array<[string, Entity, ('Merge' | 'Replace')?, { etag?: string }?]>): Promise<void> {
+    if (new Set(actions.map(([, e]) => e.partitionKey)).size > 1) throw new Error('All operations in a transaction must target the same partitionKey');
+    for (const [op, e] of actions) if (op === 'create') await memoryTables.beforeCreate?.(this.name, e);
+    const t = memoryTables.table(this.name);
+    for (const [op, e, , opts] of actions) {
+      const existing = t.get(key(e.partitionKey, e.rowKey));
+      if (op === 'create' && existing) throw Object.assign(new Error('EntityAlreadyExists'), { statusCode: 409 });
+      if ((op === 'update' || op === 'delete') && !existing) throw notFound();
+      if (op === 'update' && existing) checkEtag(existing, opts?.etag);
+    }
+    for (const [op, e, mode] of actions) {
+      if (op === 'delete') {
+        memoryTables.beforeWrite?.(this.name, 'delete', e);
+        t.delete(key(e.partitionKey, e.rowKey));
+        memoryTables.afterWrite?.(this.name, 'delete', e);
+        continue;
+      }
+      const existing = t.get(key(e.partitionKey, e.rowKey));
+      const merge = (op === 'update' || op === 'upsert') && (mode ?? 'Merge') === 'Merge' && existing ? existing : {};
+      const { etag: _e, timestamp: _t, ...rest } = { ...merge, ...structuredClone(e) } as Entity;
+      this.write(op, e, rest as Entity);
     }
   }
 }

@@ -11,6 +11,13 @@ export const INDEX_CHANGES_ENV = 'MCP_INDEX_CHANGES_ENABLED';
 export const VOLUME_ALERT_ENV = 'MCP_INDEX_CHANGES_ALERT_PER_HOUR';
 /** Extra audiences an Entra token for this server may carry, comma separated. */
 export const EXTRA_AUDIENCES_ENV = 'MCP_INDEX_CHANGES_AUDIENCES';
+/**
+ * Lets an administrator issue Entra credentials. Off until the operator has
+ * confirmed no revision from before reservations is still running
+ * (docs/index-changes.md, "Turning on Entra credentials"): such a revision
+ * writes a credential with no reservation, which the reservation can't fence.
+ */
+export const ENTRA_ISSUE_ENV = 'MCP_INDEX_CHANGES_ENTRA_ISSUE';
 
 export const DEFAULT_VOLUME_ALERT_PER_HOUR = 60;
 
@@ -39,6 +46,12 @@ export const DEFAULT_SECRET_DAYS = 90;
 export function indexChangesEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   // eslint-disable-next-line security/detect-object-injection -- INDEX_CHANGES_ENV is a constant
   return indexGrantsEnabled(env) && (env[INDEX_CHANGES_ENV] ?? '').trim().toLowerCase() === 'true';
+}
+
+/** True when MCP_INDEX_CHANGES_ENTRA_ISSUE is `true`. Read on every issue. */
+export function entraIssueEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  // eslint-disable-next-line security/detect-object-injection -- ENTRA_ISSUE_ENV is a constant
+  return (env[ENTRA_ISSUE_ENV] ?? '').trim().toLowerCase() === 'true';
 }
 
 export function volumeAlertPerHour(env: NodeJS.ProcessEnv = process.env): number {

@@ -1,10 +1,12 @@
 import { createHmac, randomBytes } from 'crypto';
 import { deriveFromHmacKey } from '../credentialCrypto.js';
 import { getTableClient } from '../storageClient.js';
-import { grantTenant } from '../indexGrants/config.js';
+import { GrantRefused, grantTenant } from '../indexGrants/config.js';
 import {
   CHANGE_ACTIONS,
   DEFAULT_SECRET_DAYS,
+  ENTRA_ISSUE_ENV,
+  entraIssueEnabled,
   isChangeAction,
   MAX_SECRET_DAYS,
   type ChangeAction,
@@ -34,12 +36,37 @@ import {
  *    invalidates every secret with it; issue new ones after a rotation.
  *
  * Revoking marks the row; a revoked credential is refused from the next call.
+ *
+ * One live credential per Entra identity is held by the table, not by a read
+ * before the write: each identity has a reservation row, `entra_<object id>`,
+ * naming the credential that holds it. The reservation and the credential are
+ * written in one entity group transaction, so two administrators issuing for
+ * the same identity at once can't both succeed; the second's create of the
+ * reservation is refused (409) and nothing of it is written. Once that
+ * credential is revoked, the next issue takes the reservation over under its
+ * ETag, in the same transaction as its own row, so two takeovers race the
+ * same way (412) and one wins.
+ *
+ * Authentication honours the reservation too. Once an identity has one, the
+ * credential it names is the only one that can authenticate, and only while
+ * it is live: a revoked, missing or unreadable holder refuses the identity,
+ * whatever other rows name it. The exactly-one-live-row rule applies only to
+ * an identity with no reservation, which means rows from before reservations.
+ *
+ * A revision from before reservations writes a random row the transaction
+ * doesn't collide with, so issuing Entra credentials stays off
+ * (MCP_INDEX_CHANGES_ENTRA_ISSUE) until the operator has confirmed no such
+ * revision is still running. The upgrade is staged; the reservation is not
+ * asked to fence a writer that doesn't use it.
  */
 
 const TABLE = 'IndexChangeSystems';
 const SECRET_PURPOSE = 'index-changes-system-secret';
 const OBJECT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SYSTEM_ID = /^sys_[A-Za-z0-9_-]{16,64}$/;
+const RESERVATION_PREFIX = 'entra_';
+/** How many times an issue reads a changed reservation again before giving up. */
+const RESERVE_ATTEMPTS = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** At most this many people may be named on one credential. More than that, use `any`. */
@@ -184,9 +211,19 @@ export async function issueSystem(input: IssueInput): Promise<{ system: SystemCr
   let entity: SystemEntity;
   let secret: string | null = null;
   if (a.kind === 'entra' && typeof a.objectId === 'string' && OBJECT_ID.test(a.objectId.toLowerCase())) {
+    if (!entraIssueEnabled()) {
+      throw new GrantRefused('misconfigured', `Entra credentials can't be issued until ${ENTRA_ISSUE_ENV} is on, once no revision from before reservations is running`);
+    }
     // One live credential per identity, so a token always names exactly one.
-    if (await systemForObjectId(tenantId, a.objectId)) return null;
+    // This read only refuses early, and catches rows issued before
+    // reservations, including two left live by the race they replace; the
+    // reservation is what holds it. Any live match refuses, not only one.
+    if ((await liveSystemsForObjectId(tenantId, a.objectId)).length > 0) return null;
     entity = { ...base, authKind: 'entra', objectId: a.objectId.toLowerCase() };
+    if (!(await createReserved(tenantId, entity))) return null;
+    const system = viewOf(entity);
+    if (!system) throw new Error('issued credential could not be read back');
+    return { system, secret: null };
   } else if (a.kind === 'secret') {
     const days = a.days === undefined ? DEFAULT_SECRET_DAYS : a.days;
     if (typeof days !== 'number' || !Number.isSafeInteger(days) || days < 1 || days > MAX_SECRET_DAYS) return null;
@@ -200,11 +237,47 @@ export async function issueSystem(input: IssueInput): Promise<{ system: SystemCr
   return { system, secret };
 }
 
+/**
+ * Write an Entra credential with its identity's reservation, in one
+ * transaction. False when another live credential holds the identity.
+ */
+async function createReserved(tenantId: string, entity: SystemEntity): Promise<boolean> {
+  const client = await table();
+  const rowKey = `${RESERVATION_PREFIX}${entity.objectId as string}`;
+  const reservation = { partitionKey: tenantId, rowKey, systemId: entity.systemId as string };
+  for (let attempt = 0; attempt < RESERVE_ATTEMPTS; attempt++) {
+    let held: SystemEntity | null = null;
+    try {
+      held = (await client.getEntity<SystemEntity>(tenantId, rowKey)) as SystemEntity;
+    } catch (err) {
+      if (statusOf(err) !== 404) throw err;
+    }
+    if (held && typeof held.systemId === 'string') {
+      const holder = isSystemId(held.systemId) ? await loadSystem(tenantId, held.systemId) : null;
+      if (holder && holder.system.revokedAt === null) return false;
+    }
+    try {
+      await client.submitTransaction(
+        held
+          ? [['update', reservation, 'Replace', { etag: held.etag as string }], ['create', entity]]
+          : [['create', reservation], ['create', entity]],
+      );
+      return true;
+    } catch (err) {
+      // Someone else reserved or took over the identity since the read: read it again.
+      const status = statusOf(err);
+      if (status !== 409 && status !== 412) throw err;
+    }
+  }
+  return false;
+}
+
 /** Every credential for the tenant, revoked ones included, newest first. Never a secret. */
 export async function listSystems(tenantIdIn?: string): Promise<SystemCredential[]> {
   const tenantId = grantTenant(tenantIdIn);
   const out: SystemCredential[] = [];
   for await (const e of (await table()).listEntities<SystemEntity>({ queryOptions: { filter: `PartitionKey eq '${tenantId.replace(/'/g, "''")}'` } })) {
+    if (!isSystemId(e.rowKey)) continue; // a reservation
     const v = viewOf(e as SystemEntity);
     if (v) out.push(v);
   }
@@ -240,9 +313,45 @@ export async function loadSystem(tenantIdIn: string | undefined, systemId: strin
   return { system, secret: system.auth.kind === 'secret' ? secretFor(systemId, e.salt as string) : null };
 }
 
-/** The credential an Entra token's object id belongs to, or null. More than one live match is none: ambiguous. */
-export async function systemForObjectId(tenantIdIn: string | undefined, objectId: string): Promise<SystemCredential | null> {
+/** Every live credential issued to an Entra object id. More than one only for rows issued before reservations. */
+async function liveSystemsForObjectId(tenantIdIn: string | undefined, objectId: string): Promise<SystemCredential[]> {
   const id = objectId.toLowerCase();
-  const matches = (await listSystems(tenantIdIn)).filter((s) => s.revokedAt === null && s.auth.kind === 'entra' && s.auth.objectId === id);
+  return (await listSystems(tenantIdIn)).filter((s) => s.revokedAt === null && s.auth.kind === 'entra' && s.auth.objectId === id);
+}
+
+/**
+ * What an identity's reservation says. `none`: there is no reservation row.
+ * Otherwise the credential it names, or null when that credential is
+ * revoked, missing, unreadable or not this identity's.
+ */
+async function reservedHolder(tenantId: string, objectId: string): Promise<{ reserved: false } | { reserved: true; holder: SystemCredential | null }> {
+  let held: SystemEntity;
+  try {
+    held = (await (await table()).getEntity<SystemEntity>(tenantId, `${RESERVATION_PREFIX}${objectId}`)) as SystemEntity;
+  } catch (err) {
+    if (statusOf(err) === 404) return { reserved: false };
+    throw err;
+  }
+  if (!isSystemId(held.systemId)) return { reserved: true, holder: null };
+  const holder = (await loadSystem(tenantId, held.systemId))?.system ?? null;
+  if (!holder || holder.revokedAt !== null || holder.auth.kind !== 'entra' || holder.auth.objectId !== objectId) return { reserved: true, holder: null };
+  return { reserved: true, holder };
+}
+
+/**
+ * The credential an Entra token's object id belongs to, or null.
+ *
+ * Once the identity has a reservation, the credential it names while it is
+ * live, and no other: a revoked or unreadable holder is null, never a
+ * fall back to some other row naming the identity. Only an identity with no
+ * reservation, whose rows all predate reservations, is matched by listing,
+ * and more than one live match is none: ambiguous.
+ */
+export async function systemForObjectId(tenantIdIn: string | undefined, objectId: string): Promise<SystemCredential | null> {
+  const tenantId = grantTenant(tenantIdIn);
+  const id = objectId.toLowerCase();
+  const reservation = await reservedHolder(tenantId, id);
+  if (reservation.reserved) return reservation.holder;
+  const matches = await liveSystemsForObjectId(tenantId, id);
   return matches.length === 1 ? matches[0] : null;
 }
