@@ -23,6 +23,17 @@ passage in each result comes from that read, never from the backend.
 | `SEARCH_BY_MEANING_INDEX_AUDIENCE` | The index's Entra audience. The server asks its managed identity for a token for `{audience}/.default`. |
 | `SEARCH_BY_MEANING_INDEX_IDENTITY_CLIENT_ID` | Optional. A user-assigned managed identity to call the index with. Unset uses the system-assigned identity. |
 
+The templates set the index's address and audience from
+`searchByMeaningIndexUrl` and `searchByMeaningIndexAudience`, only when they
+are given, and the app calls the index with its system-assigned identity. The
+deployment refuses one without the other, since the server would take that as
+no index and answer by keyword, and refuses a URL that isn't `https`, carries
+user info, a query or a fragment, or names an address outside the private
+ranges the sync copy's writer is held to
+([index sync: settings](index-sync.md#settings)). The server itself only
+requires `https` here; the template holds the console's and the questions'
+index to the same private rule as the writer's.
+
 Tags have settings of their own, off by default: see [tags](search-by-meaning-tags.md).
 For a short-lived evaluation of an index, [`eval_search`](eval-search.md) runs
 the same path without keyword search, for one marked agent key.

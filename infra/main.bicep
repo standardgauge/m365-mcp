@@ -16,6 +16,7 @@
 //     --parameters infra/parameters.dev.json
 
 import { sameKey } from 'key-checks.bicep'
+import { indexUrlProblem } from 'index-address.bicep'
 
 @description('Azure region for all resources.')
 param location string = resourceGroup().location
@@ -133,6 +134,19 @@ param mcpIndexMailWindowDays int = 0
 @description('Sync operations one grant may run in a UTC day (MCP_INDEX_GRANT_DAILY_OPERATIONS). 0 leaves the code\'s default of 10,000.')
 param mcpIndexGrantDailyOperations int = 0
 
+// The index (docs/search-by-meaning.md, docs/index-sync.md). Each pair is set
+// on its app only when it is given, so an install that leaves them empty
+// deploys exactly what it did before. A URL the image would refuse or ignore is
+// refused here, wherever a template can tell (infra/index-address.bicep).
+@description('HTTPS base address of the index the answering app calls for search by meaning and the index console (SEARCH_BY_MEANING_INDEX_URL), at a private address. Empty sets nothing. Give it with searchByMeaningIndexAudience. The app calls the index with its system-assigned identity.')
+param searchByMeaningIndexUrl string = ''
+@description('The index\'s Entra audience (SEARCH_BY_MEANING_INDEX_AUDIENCE). Needed with searchByMeaningIndexUrl.')
+param searchByMeaningIndexAudience string = ''
+@description('The index writer\'s base URL, which the sync copy\'s loop calls (MCP_INDEX_WRITER_URL): https, at a private address. Used only with syncCopy; empty sets nothing. Give it with mcpIndexWriterAudience. The loop calls the writer as the sync copy\'s own identity, <appName>-sync.')
+param mcpIndexWriterUrl string = ''
+@description('The Entra audience the index writer checks tokens against (MCP_INDEX_WRITER_AUDIENCE). Needed with mcpIndexWriterUrl.')
+param mcpIndexWriterAudience string = ''
+
 // ── Derived names ──────────────────────────────────────────────────────────────
 var acrName = replace('${appName}acr', '-', '')
 var storageAccountName = replace('st${appName}', '-', '')    // e.g. stm365mcp
@@ -167,6 +181,14 @@ var companionEvaluationNsgName = '${appName}-companion-evaluation-nsg'
 // converges the same definition onto apps that were never deployed from Bicep;
 // src/__tests__/containerPortInvariant.test.ts holds its port to the image's.
 var probes = loadJsonContent('probes.json')
+
+// The answering app's index settings, only when given. Both or neither: the
+// image takes a URL without an audience, or one that isn't https, as no index
+// at all, and answers by keyword without saying why (src/services/meaningBackend.ts).
+var searchByMeaningIndexEnv = (empty(trim(searchByMeaningIndexUrl)) && empty(trim(searchByMeaningIndexAudience))) ? [] : [
+  { name: 'SEARCH_BY_MEANING_INDEX_URL',      value: empty(indexUrlProblem(searchByMeaningIndexUrl)) ? trim(searchByMeaningIndexUrl) : fail('searchByMeaningIndexUrl ${indexUrlProblem(searchByMeaningIndexUrl)}') }
+  { name: 'SEARCH_BY_MEANING_INDEX_AUDIENCE', value: empty(trim(searchByMeaningIndexAudience)) ? fail('searchByMeaningIndexAudience is needed with searchByMeaningIndexUrl') : trim(searchByMeaningIndexAudience) }
+]
 
 // Server-side default deny entries (src/services/denyList.ts), enforced on top
 // of the admin-managed tables: unreachable before an admin seeds them, and
@@ -684,7 +706,7 @@ resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
             { name: 'SETTINGS_BACKUP_RETENTION_DAYS',   value: string(settingsBackup.outputs.retentionDays) }
             { name: 'FUNCTIONS_EXTENSION_VERSION',      value: '~4' }
             { name: 'WEBSITE_NODE_DEFAULT_VERSION',     value: '~22' }
-          ], defaultDenyEnv)
+          ], searchByMeaningIndexEnv, defaultDenyEnv)
         }
       ]
       scale: {
@@ -742,6 +764,8 @@ module syncCopyApp 'sync-copy.bicep' = if (syncCopy) {
     grantClientSecret: mcpIndexGrantClientSecret
     mailWindowDays: mcpIndexMailWindowDays
     dailyOperations: mcpIndexGrantDailyOperations
+    writerUrl: mcpIndexWriterUrl
+    writerAudience: mcpIndexWriterAudience
   }
 }
 

@@ -92,6 +92,11 @@ parameter, `false` by default. With it set to `true` they also deploy
   secret, a grant client id equal to `azureClientId`, or a window outside 1
   to 3650 days, and the app refuses to start without them
   ([index grants, Settings](index-grants.md#settings)).
+- **The sync loop's writer settings**, only when `mcpIndexWriterUrl` and
+  `mcpIndexWriterAudience` are given: `MCP_INDEX_WRITER_URL`,
+  `MCP_INDEX_WRITER_AUDIENCE`, and `MCP_INDEX_WRITER_IDENTITY_CLIENT_ID` set
+  to the `<appName>-sync` identity below ([index sync,
+  Settings](index-sync.md#settings)).
 - **Three identities:** the image-pull identity the answering app already
   uses, which holds only `AcrPull` on the registry, and two user-assigned
   identities that belong to this app alone:

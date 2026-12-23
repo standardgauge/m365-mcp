@@ -39,6 +39,7 @@
 // may read.
 
 import { isHexKey } from 'key-checks.bicep'
+import { indexUrlProblem } from 'index-address.bicep'
 
 @description('Azure region.')
 param location string
@@ -89,6 +90,12 @@ param mailWindowDays int
 
 @description('MCP_INDEX_GRANT_DAILY_OPERATIONS: sync operations one grant may run in a UTC day. 0 leaves it unset, so the code\'s default applies.')
 param dailyOperations int = 0
+
+@description('MCP_INDEX_WRITER_URL: the index writer\'s base URL, https, at a private address. Empty, with writerAudience empty too, sets none of the writer settings (docs/index-sync.md).')
+param writerUrl string = ''
+
+@description('MCP_INDEX_WRITER_AUDIENCE: the Entra audience the index writer checks tokens against. Needed with writerUrl.')
+param writerAudience string = ''
 
 @description('The default deny entries the answering app carries, as Container App env entries (name and value), from the settings src/services/denyList.ts reads its defaults from. Pass the same value the answering app gets; src/__tests__/syncCopyDefaultsInvariant.test.ts holds the two equal.')
 param defaultDenyEnv array
@@ -230,6 +237,18 @@ var dailyOperationsEnv = dailyOperations > 0 ? [
   { name: 'MCP_INDEX_GRANT_DAILY_OPERATIONS', value: string(dailyOperations) }
 ] : []
 
+// The sync loop's writer settings, only when given (docs/index-sync.md). The
+// image refuses to start with the loop on and a writer URL it won't call, so
+// the deployment refuses that URL first, wherever a template can tell
+// (infra/index-address.bicep). The loop calls the writer as this app's own
+// identity, the one the index lets in, so the client id is that identity's and
+// not a parameter: an identity this app doesn't carry couldn't get a token.
+var writerEnv = (empty(trim(writerUrl)) && empty(trim(writerAudience))) ? [] : [
+  { name: 'MCP_INDEX_WRITER_URL',                value: empty(indexUrlProblem(writerUrl)) ? trim(writerUrl) : fail('mcpIndexWriterUrl ${indexUrlProblem(writerUrl)}') }
+  { name: 'MCP_INDEX_WRITER_AUDIENCE',           value: empty(trim(writerAudience)) ? fail('mcpIndexWriterAudience is needed with mcpIndexWriterUrl') : trim(writerAudience) }
+  { name: 'MCP_INDEX_WRITER_IDENTITY_CLIENT_ID', value: syncIdentity.properties.clientId }
+]
+
 // ── The sync copy ──────────────────────────────────────────────────────────────
 resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
   name: syncAppName
@@ -314,7 +333,7 @@ resource syncApp 'Microsoft.App/containerApps@2023-05-01' = {
             { name: 'AZURE_STORAGE_IDENTITY_CLIENT_ID', value: syncStorageIdentity.properties.clientId }
             { name: 'FUNCTIONS_EXTENSION_VERSION', value: '~4' }
             { name: 'WEBSITE_NODE_DEFAULT_VERSION', value: '~22' }
-          ], dailyOperationsEnv, defaultDenyEnv)
+          ], dailyOperationsEnv, writerEnv, defaultDenyEnv)
         }
       ]
       // Exactly one replica, always running. With no ingress there is no
