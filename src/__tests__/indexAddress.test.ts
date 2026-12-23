@@ -47,8 +47,13 @@ function imageAccepts(url: string): boolean {
 // would accept these; the template asks for the plain form instead. Nothing
 // the image refuses may be listed here: the test above holds that.
 // It also refuses every xn-- label, a well-formed one included, rather than
-// decode punycode.
-const STRICTER = ['three parts', 'one number', 'IPv4-mapped, private', 'a well-formed punycode label'];
+// decode punycode, asks for a port as at most five plain digits, and asks for a
+// name in letters, digits, dots, hyphens and underscores without decoding %2e
+// or mapping a non-ASCII name.
+const STRICTER = [
+  'three parts', 'one number', 'IPv4-mapped, private', 'a well-formed punycode label',
+  'a port with leading zeros', 'a percent-encoded name', 'a non-ASCII name', 'a symbol the parser keeps',
+];
 
 describe('infra/index-address.bicep, evaluated', () => {
   it('every case comes out as wanted', () => {
@@ -85,6 +90,10 @@ describe('infra/index-address.bicep, evaluated', () => {
       // Names, as a class: the xn-- form the parser decodes, and what it leaves alone.
       'a bare xn-- label:false', 'a malformed punycode label:false', 'a malformed punycode label in the middle:false',
       'a malformed punycode label in capitals:false', 'a label with -- that is not xn--:true',
+      // More of the authority: ports, unbracketed and malformed IPv6.
+      'an empty port with no path:true', 'a signed port:false', 'a port on an IPv4 host that is not a number:false',
+      'unbracketed IPv6 with a path:false', 'IPv6 with too few groups:false', 'IPv6 with three colons in a row:false',
+      'unique local ending in a double colon:true', 'a name with an underscore:true',
     ]));
   });
 });

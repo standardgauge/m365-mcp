@@ -67,4 +67,16 @@ param urlCases = [
   { label: 'a malformed punycode label in the middle', url: 'https://index.xn--a.example.com', want: false }
   { label: 'a malformed punycode label in capitals', url: 'https://XN--ABC.example.com', want: false }
   { label: 'a well-formed punycode label', url: 'https://xn--ls8h.example.com', want: false }
+  { label: 'unique local ending in a double colon', url: 'https://[fc00::]', want: true }
+  { label: 'a name with an underscore', url: 'https://index_1.example.com', want: true }
+  { label: 'an empty port with no path', url: 'https://index.example.com:', want: true }
+  { label: 'a signed port', url: 'https://index.example.com:+443', want: false }
+  { label: 'a port on an IPv4 host that is not a number', url: 'https://10.1.2.3:x', want: false }
+  { label: 'unbracketed IPv6 with a path', url: 'https://fd12:3456::1/v1', want: false }
+  { label: 'IPv6 with too few groups', url: 'https://[fc00:1]', want: false }
+  { label: 'IPv6 with three colons in a row', url: 'https://[fc00:::1]', want: false }
+  { label: 'a port with leading zeros', url: 'https://index.example.com:008443', want: false }
+  { label: 'a percent-encoded name', url: 'https://index%2eexample.com', want: false }
+  { label: 'a non-ASCII name', url: 'https://índex.example.com', want: false }
+  { label: 'a symbol the parser keeps', url: 'https://in*dex.example.com', want: false }
 ]
