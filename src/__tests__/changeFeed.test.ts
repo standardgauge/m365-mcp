@@ -228,6 +228,8 @@ describe('substituted cursors', () => {
     const g = grant(mailbox({ folders: { inbox1: 'Inbox', archive1: 'Archive' }, pages: twoPages }), calls);
     const forged = 'cf1_' + randomBytes(32).toString('base64url');
     expect((await refusal(readChanges(g, INBOX, forged, T0))).reason).toBe('cursor-invalid');
+    const forgedTagged = 'cf2_' + randomBytes(32).toString('base64url') + randomBytes(16).toString('base64url');
+    expect((await refusal(readChanges(g, INBOX, forgedTagged, T0))).reason).toBe('cursor-invalid');
 
     // Moving a handle to another source by editing its row fails authentication.
     const first = await readChanges(g, INBOX, undefined, T0);
@@ -281,6 +283,29 @@ describe('cursor retention', () => {
     expect((await refusal(readChanges(g, INBOX, h1, usedAt + CURSOR_RETENTION_MS))).reason).toBe('cursor-expired');
   });
 
+  it('refuses a handle it issued whose row is gone as expired, and another grant\'s or source\'s as invalid', async () => {
+    const g = grant(mailbox({ folders: { inbox1: 'Inbox', archive1: 'Archive' }, pages: twoPages }), []);
+    const p0 = await readChanges(g, INBOX, undefined, T0);
+    // As the purge of expired handles, or the end of the grant, leaves it.
+    memoryTables.table('IndexChangeCursors').clear();
+    expect((await refusal(readChanges(g, INBOX, p0.cursor, T0))).reason).toBe('cursor-expired');
+    expect((await refusal(readChanges(g, ARCHIVE, p0.cursor, T0))).reason).toBe('cursor-invalid');
+    const other = grant(mailbox({ pages: twoPages }), [], { grantId: 'grant-other', ownerId: OTHER_OWNER });
+    expect((await refusal(readChanges(other, INBOX, p0.cursor, T0))).reason).toBe('cursor-invalid');
+  });
+
+  it('refuses a handle whose tag differs from an issued one only in its final character\'s padding bits', async () => {
+    const g = grant(mailbox({ pages: twoPages }), []);
+    const p0 = await readChanges(g, INBOX, undefined, T0);
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const last = p0.cursor.slice(-1);
+    const respelled = p0.cursor.slice(0, -1) + alphabet[alphabet.indexOf(last) ^ 1];
+    // The same 16 tag bytes, under a handle string this server never issued and has no row for.
+    expect(Buffer.from(respelled.slice(-22), 'base64url').equals(Buffer.from(p0.cursor.slice(-22), 'base64url'))).toBe(true);
+    expect((await refusal(readChanges(g, INBOX, respelled, T0))).reason).toBe('cursor-invalid');
+    expect((await readChanges(g, INBOX, p0.cursor, T0)).changes).toBeDefined();
+  });
+
   it('does not expire a handle whose successor was never used', async () => {
     const g = grant(mailbox({ pages: twoPages }), []);
     const p0 = await readChanges(g, INBOX, undefined, T0);
@@ -307,7 +332,7 @@ describe('pages', () => {
     const g = grant(mailbox({ pages: twoPages }), calls);
     const p0 = await readChanges(g, INBOX, undefined, T0);
     expect(p0).toMatchObject({ complete: false, changes: [{ id: 'm1', change: 'upsert', lastModified: '2026-11-30T10:00:00Z', received: '2026-11-30T09:00:00Z' }] });
-    expect(p0.cursor).toMatch(/^cf1_/);
+    expect(p0.cursor).toMatch(/^cf2_/);
     expect(p0.cursor).not.toContain('graph');
     const p1 = await readChanges(g, INBOX, p0.cursor, T0);
     expect(p1).toMatchObject({ complete: true, changes: [{ id: 'm2', change: 'upsert' }] });

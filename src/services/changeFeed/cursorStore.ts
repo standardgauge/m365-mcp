@@ -17,6 +17,13 @@
  *    fails to decrypt. Not the session store's data key: the sync copy, which
  *    uses the feed, must not hold that one (indexGrants/config.ts).
  *
+ * A handle also carries a tag keyed under the grant key over its grant, owner
+ * and source, so the server can tell one it issued for that grant and source
+ * from anything else without its row. That matters once a row is gone: an
+ * expired handle whose row was deleted is still refused as expired, so the
+ * caller walks the source again, while a handle it never issued for them is
+ * refused as invalid and never leads to a walk (docs/index-change-feed.md).
+ *
  * A handle stays valid until 8 days after its successor is first used. Until
  * then a sync pass that crashed can repeat a step, and an index restored from
  * a backup can carry on from where the backup stopped. Using a handle also
@@ -26,7 +33,7 @@
  * grant's rows go when the grant ends (deleteGrantCursors).
  */
 
-import { randomBytes } from 'crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import { odata } from '@azure/data-tables';
 import { getTableClient } from '../storageClient.js';
 import { boundColumnsAad, decryptWithKey, encryptWithKey, envelopeAad } from '../credentialCrypto.js';
@@ -39,8 +46,12 @@ const COLUMN = 'link';
 /** How long a handle stays valid once its successor has been used. */
 export const CURSOR_RETENTION_MS = 8 * 24 * 60 * 60 * 1000;
 
-const HANDLE_PREFIX = 'cf1_';
-const HANDLE_RE = /^cf1_[A-Za-z0-9_-]{43}$/;
+/** Handles issued before they carried a tag. Still read; a missing row can't be told apart from a forgery. */
+const LEGACY_HANDLE_RE = /^cf1_[A-Za-z0-9_-]{43}$/;
+const HANDLE_PREFIX = 'cf2_';
+/** The prefix, 32 random bytes and a 16-byte tag, base64url. */
+const HANDLE_RE = /^cf2_([A-Za-z0-9_-]{43})([A-Za-z0-9_-]{22})$/;
+const TAG_LABEL = 'm365-mcp/v1/IndexChangeCursors/handle-tag';
 
 export type LinkKind = 'next' | 'delta';
 
@@ -72,9 +83,26 @@ export interface StoredCursor {
   parent: string;
 }
 
-/** True for a string shaped like a handle this module issues. */
+/** True for a string shaped like a handle this module issues, or issued before handles carried a tag. */
 export function isHandleShaped(value: unknown): value is string {
-  return typeof value === 'string' && HANDLE_RE.test(value);
+  return typeof value === 'string' && (HANDLE_RE.test(value) || LEGACY_HANDLE_RE.test(value));
+}
+
+/** The tag that binds a handle's random part to its grant, owner and source. */
+function handleTag(scope: CursorScope, nonce: string): Buffer {
+  const key = createHmac('sha256', grantKey()).update(TAG_LABEL).digest();
+  return createHmac('sha256', key).update(JSON.stringify([scope.grantId, scope.ownerId, scope.source, nonce])).digest().subarray(0, 16);
+}
+
+/** True when `handle` carries the tag this server would give it for `scope`. */
+function issuedFor(scope: CursorScope, handle: string): boolean {
+  const m = HANDLE_RE.exec(handle);
+  if (!m) return false;
+  const tag = Buffer.from(m[2], 'base64url');
+  // Base64url decoding ignores the final character's padding bits, so several spellings decode to one tag. Only the one this server writes is issued.
+  if (tag.toString('base64url') !== m[2]) return false;
+  const expected = handleTag(scope, m[1]);
+  return tag.length === expected.length && timingSafeEqual(tag, expected);
 }
 
 function aad(grantId: string, handle: string, row: Pick<CursorEntity, 'source' | 'ownerId' | 'parent' | 'linkKind'>): string {
@@ -101,7 +129,8 @@ function statusOf(err: unknown): number | undefined {
 /** Store `link` and return a new handle for it. `parent` is the handle used to reach it, or ''. */
 export async function mintCursor(scope: CursorScope, link: string, kind: LinkKind, parent: string, now: number): Promise<string> {
   await ensureTable();
-  const handle = HANDLE_PREFIX + randomBytes(32).toString('base64url');
+  const nonce = randomBytes(32).toString('base64url');
+  const handle = HANDLE_PREFIX + nonce + handleTag(scope, nonce).toString('base64url');
   const bound = { source: scope.source, ownerId: scope.ownerId, parent, linkKind: kind };
   const envelope = encryptWithKey(grantKey(), link, aad(scope.grantId, handle, bound));
   const entity: CursorEntity = {
@@ -117,17 +146,24 @@ export async function mintCursor(scope: CursorScope, link: string, kind: LinkKin
 
 /**
  * The link behind `handle`, when it was issued to this grant for this source
- * and has not expired. Refuses otherwise, before anything reaches Graph.
+ * and has not expired. Refuses otherwise, before anything reaches Graph: a
+ * handle issued for them whose row is gone as expired, anything else as invalid.
  */
 export async function loadCursor(scope: CursorScope, handle: unknown, now: number): Promise<StoredCursor> {
   if (!isHandleShaped(handle)) {
     throw new ChangeFeedRefused('cursor-invalid', 'the cursor is not a handle this server issued');
+  }
+  const tagged = HANDLE_RE.test(handle);
+  if (tagged && !issuedFor(scope, handle)) {
+    throw new ChangeFeedRefused('cursor-invalid', 'the cursor was not issued to this grant for this source');
   }
   let row: CursorEntity;
   try {
     row = await getTableClient(TABLE).getEntity<CursorEntity>(scope.grantId, handle);
   } catch (err) {
     const status = statusOf(err);
+    // Its tag says this server issued it for this grant and source, so a missing row was deleted: expired, or the grant's ended.
+    if (status === 404 && tagged) throw new ChangeFeedRefused('cursor-expired', 'the cursor has expired; start the source again');
     if (status === 404) throw new ChangeFeedRefused('cursor-invalid', 'the cursor was not issued to this grant');
     throw err;
   }

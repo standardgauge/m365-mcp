@@ -88,6 +88,14 @@ forward on its image alone.
   Keys**, `PATCH /api/manage/agent-keys` with `{ evalParticipant }`). The
   index is asked with this server's managed identity; the key never leaves
   this server ([docs/eval-search.md](docs/eval-search.md)).
+- A chosen site's file writes carry the text of the library columns an
+  administrator names for tags in `INDEX_SYNC_TAG_COLUMNS` (internal column
+  names, separated by commas, at most 20), so a file is tagged by a client or
+  deal its library records and its text never names. The batch read takes them
+  from the file's list item after every control has passed, only for a file
+  sent with text, and never for mail. Unset, nothing is read. The sync copy
+  refuses to start on a name that isn't an internal column name
+  ([docs/index-sync.md](docs/index-sync.md#a-chosen-sites-work)).
 - `search_by_meaning` shows the caller's own mailbox's coverage and
   first-pass state beside its age, as the index's `find` reports them under
   contract 7.0.0, in `index.mailbox`, and names any searched partition whose
@@ -557,6 +565,16 @@ forward on its image alone.
   and `search_by_meaning`'s keyword search asks for immutable ids too, so a
   message found by both the index and keyword search is one result where it
   was two ([immutable message ids](docs/index-change-feed.md#immutable-message-ids)).
+- The sync loop never follows a cursor the change feed didn't issue for that
+  grant and that folder or drive, and no longer walks the source from the
+  start in its place: the source is left for that step and nothing is written
+  for it. A cursor that is dead still walks the source again. The feed's
+  handles now carry a tag keyed under the grant key, so a handle it issued
+  whose row has since been deleted is refused as expired, not invalid. A
+  handle issued before this release whose row is gone stays invalid, and its
+  source waits for the index's next walk from the start
+  ([docs/index-change-feed.md](docs/index-change-feed.md#cursors)).
+
 - The sync loop's mailbox writes carry the whole tag list for name matching,
   where they carried no entries, so mail is tagged by name. The index stores
   only entry numbers, and a question can filter only by entries the asker can

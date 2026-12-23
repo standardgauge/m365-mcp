@@ -26,7 +26,10 @@
  *     grant's owner, or as the site identity, in groups of at most 20 in the
  *     order the index gave them, and each group's answers go back in one call.
  *  5. Each folder or drive is followed from its cursor, or walked from the start when
- *     the index gave none (counted against the full-resync cap), and each
+ *     the index gave none or its cursor is dead (counted against the full-resync
+ *     cap). A cursor the change feed didn't issue for that grant and that folder
+ *     or drive is never followed and never leads to a walk: the source is left
+ *     for the step, and nothing is written for it. Each
  *     page goes to the index as clean chunks, with the tag list. Pinned work
  *     is no different: the index lists the cursors stored during the walk
  *     pinned to the same version, so a pinned walk longer than one hold
@@ -545,7 +548,13 @@ class WorkRun {
         if (why) throw new Halt({ outcome: 'dropped', why });
         if (err instanceof ChangeFeedRefused) {
           if (err.reason === 'disabled') throw new Halt({ outcome: 'halted', why: 'disabled' });
-          const dead = err.reason === 'cursor-invalid' || err.reason === 'cursor-expired' || err.reason === 'resync-required' || err.reason === 'link-refused';
+          // Not a handle the feed issued for this grant and source: another source's, another grant's, or a URL.
+          // It isn't followed, and a walk from the start in its place would write the source on the index's mistake.
+          if (err.reason === 'cursor-invalid') {
+            console.warn('[indexSync] the index sent a cursor the change feed did not issue for that source; the source is left for this step');
+            return;
+          }
+          const dead = err.reason === 'cursor-expired' || err.reason === 'resync-required' || err.reason === 'link-refused';
           if (dead && from !== null && (await this.mayWalkFromStart(folderId))) {
             from = null;
             continue;
@@ -611,7 +620,10 @@ class WorkRun {
       if (o.names.subject !== undefined) names.subject = o.names.subject;
       if (o.names.title !== undefined) names.title = o.names.title;
       if (o.names.path !== undefined) names.path = o.names.path;
-      items.push({ change: 'changed', itemId: o.itemId, contentVersion: o.contentVersion, itemDate: o.itemDate, names, chunks: o.chunks.map((c) => ({ number: c.number, text: c.text })) });
+      const item: Extract<WriteItem, { change: 'changed' }> = { change: 'changed', itemId: o.itemId, contentVersion: o.contentVersion, itemDate: o.itemDate, names, chunks: o.chunks.map((c) => ({ number: c.number, text: c.text })) };
+      // A file's library column text, as read. Never on mail, where the index refuses it.
+      if (this.reader.sourceRef(folderId).kind === 'drive' && o.columns && o.columns.length > 0) item.columns = [...o.columns];
+      items.push(item);
     }
     return items;
   }

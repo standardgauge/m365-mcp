@@ -98,7 +98,12 @@ its newest for the partition, or whose hold has ended. In order, the loop:
    counts as the index being unavailable.
 5. **Follows each folder** from the cursor the index holds for it, folders the
    index already follows first. A folder with no cursor, or whose cursor is
-   dead, is walked from the start, which counts against the cap below. Each
+   dead, is walked from the start, which counts against the cap below. A
+   cursor the change feed refuses as not issued for that grant and that
+   folder (another folder's, another grant's, or a URL) is never followed and
+   doesn't lead to a walk: the folder is left for the step and nothing is
+   written for it, since a walk in its place would write the folder on the
+   index's mistake. Each
    change feed page asks Graph for at most 20 items, one write's worth; the
    changed messages are read through the batch read as clean chunks, and the
    page goes to the index with its new cursor in one write. A page with a
@@ -353,7 +358,8 @@ Every answer is checked field by field before the loop acts on it. One that
 doesn't fit, or speaks another major version of the protocol, is the index
 being unavailable: a misbehaving index can only make the loop wait. A cursor
 the index hands back is an opaque handle the change feed issued for that grant
-and that folder; anything else is refused before any Graph request
+and that folder; anything else is refused before any Graph request, and the
+loop leaves that folder for the step rather than walking it from the start
 ([index change feed](index-change-feed.md#cursors)).
 
 ## Tags
@@ -436,9 +442,14 @@ of the person's folders, read with the sync copy's own site identity
   the site on this one.
 - **No presence check yet.** There is no listing of a site's recent files, so
   a site's weekly presence check isn't answered and stays due.
-- **No tag entries.** A site's write carries none, unlike a mailbox's, and no
-  library column text. So a site's pinned walk needs no list kept for it, and
-  never reports one lost.
+- **No tag entries.** A site's write carries none, unlike a mailbox's. So a
+  site's pinned walk needs no list kept for it, and never reports one lost.
+- **Library column text.** When `INDEX_SYNC_TAG_COLUMNS` names columns, each
+  file sent with text carries the text its library holds in them, as read and
+  in the order named, for the index to match against tag names. The batch
+  read takes it from the file's list item after every control has passed
+  ([index batch read](index-batch.md#library-columns)). A file whose library
+  holds none in them carries none, and mail never does.
 
 ## Settings
 
@@ -450,6 +461,7 @@ of the person's folders, read with the sync copy's own site identity
 | `MCP_INDEX_WRITER_IDENTITY_CLIENT_ID` | The client id of the user-assigned identity the sync copy calls the writer with |
 | `MCP_INDEX_SYNC_WORKERS` | Partitions one replica works at once, 1 to 4. Default 1 |
 | `MCP_SYNC_GRAPH_IDENTITY_CLIENT_ID` | The client id of the sync copy's Graph identity (`<appName>-sync`), which reads the tag list. Only when tags are on |
+| `INDEX_SYNC_TAG_COLUMNS` | The library columns that hold a client, deal or subject, by internal name, separated by commas, at most 20. Unset reads none. The image refuses to start on a name that isn't an internal column name |
 
 The templates don't set these yet, as they don't yet set the grant
 registration's settings ([sync-only copy](sync-copy.md#deploying-it)). The
@@ -501,13 +513,14 @@ sits behind a grant (the folder list, change feed, batch read and batch
 check, and the presence listing) answered by a double over the kit's
 synthetic fixture, and the asks to check now are kept in memory instead of in
 `IndexCheckAsks`; a chosen site is answered by the same double, through the
-work's site reader. 32 of the 36 cases pass, among them a list of 45 to check
+work's site reader. 34 of the 36 cases pass, among them a list of 45 to check
 answered in three calls, the weekly presence check, the policy revision sent
 before `due`, `check_now` split into calls of 200 and sent again after a
 passing refusal, files written under their own drive when two drives of a site
 hold the same id, a site's ended grant, the list read again after a stale
-refusal, and a pinned walk tagged with its kept list that reports the list lost
-after a restart. The other 4 are listed in the test
+refusal, a pinned walk tagged with its kept list that reports the list lost
+after a restart, a handle the change feed didn't issue never followed, and a
+file's library column text. The other 2 are listed in the test
 with the reason each fails, and run as expected failures, so one that starts
 passing has to come off the list:
 
@@ -515,10 +528,6 @@ passing has to come off the list:
   case on the entries a holder can open expects only the entries the mailbox's
   person can open, which this contract version still says. It changes when the
   index's contract says what was decided for mail.
-- The batch read reads no library column, so a file's write carries no column
-  text.
-- A handle the change feed didn't issue for that source is refused as
-  invalid, and the loop then walks the source from the start, which writes it.
 - The opt-in screen is the answering copy's console, whose own tests cover
   it. It isn't wired to this harness.
 
@@ -533,7 +542,7 @@ the loop sees.
 
 ## What it doesn't do
 
-- **A site's presence check, tag entries and library columns.** See
+- **A site's presence check and tag entries.** See
   [a chosen site's work](#a-chosen-sites-work).
 - **Confirming pending stops with the index.** Passing a stop on is the
   answering copy's call, not the sync copy's.

@@ -88,6 +88,8 @@ interface Item {
   deleted: boolean;
   transient: boolean;
   textless: 'no_text' | 'too_large' | 'unreadable' | null;
+  /** A file's text in the library columns named for tags, as the batch read reads it. */
+  readonly columns?: readonly string[];
 }
 
 interface Handle {
@@ -142,7 +144,7 @@ class Tenant {
       for (const f of part.sources) {
         const items = new Map<string, Item>();
         for (const it of f.items) {
-          items.set(it.itemId, { itemId: it.itemId, folderId: f.id, itemDate: it.itemDate, names: { ...it.names }, labels: new Set(it.labels), chunks: [...it.chunks], version: 1, changedAt: Date.parse(it.itemDate), deleted: false, transient: false, textless: null });
+          items.set(it.itemId, { itemId: it.itemId, folderId: f.id, itemDate: it.itemDate, names: { ...it.names }, labels: new Set(it.labels), chunks: [...it.chunks], version: 1, changedAt: Date.parse(it.itemDate), deleted: false, transient: false, textless: null, ...(it.columns === undefined ? {} : { columns: [...it.columns] }) });
         }
         folders.set(f.id, items);
         this.logs.set(`${part.key}|${f.id}`, []);
@@ -268,7 +270,7 @@ class Tenant {
           const base = { itemId, outcome: 'changed' as const, contentVersion: `v${item.version}`, itemDate: item.itemDate, names: { ...item.names } };
           if (item.textless === 'too_large') return { ...base, chunks: [], tooLarge: true };
           if (item.textless !== null) return { ...base, chunks: [] };
-          return { ...base, chunks: item.chunks.map((text, number) => ({ number, text })) };
+          return { ...base, chunks: item.chunks.map((text, number) => ({ number, text })), ...(item.columns === undefined ? {} : { columns: [...item.columns] }) };
         }),
       batchCheck: (folderId: string, ids: readonly string[]) =>
         ids.map((itemId): CheckOutcome => {
@@ -458,9 +460,7 @@ async function makeSide(fixture: Fixture): Promise<McpSide> {
  * expected failures, so one that starts passing fails until it comes off.
  */
 const NOT_YET: ReadonlyMap<string, string> = new Map<string, string>([
-  ['never follows a handle it did not issue for that grant and that folder or drive: another source\'s, another grant\'s, or a URL', 'the change feed refuses a handle it did not issue as invalid, and the loop then walks that source from the start, which writes it'],
   ['sends with each write the tag list its grant\'s holder can open, and a rename keeps the number', 'a mailbox write carries the whole list, as decided for mail, where this version of the case expects only the entries the person can open; and a site write carries none'],
-  ['sends the text of the library columns named for tags with files, and none with mail', 'the batch read reads no library column, so a file\'s write carries none'],
   ['reads the newest record number from status when it shows the opt-in screen and sends that number when the person agrees, however the record has grown since; after a refusal for good it sends nothing until the screen is shown again, which reads the number again', 'the opt-in screen is the answering copy\'s console, not the sync loop, and is not wired to this harness'],
 ]);
 

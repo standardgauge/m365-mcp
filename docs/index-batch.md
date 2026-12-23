@@ -67,7 +67,7 @@ is read, so one moved between the two reads returns nothing.
 
 | Outcome | Read | Check | Meaning |
 |---|---|---|---|
-| `changed` | Yes | | Allowed. Carries the chunks, a content version, the item's date and its names for tag matching |
+| `changed` | Yes | | Allowed. Carries the chunks, a content version, the item's date and its names for tag matching, and for a file the text of its library columns named for tags |
 | `allowed` | | Yes | Allowed. Nothing else |
 | `removed` | Yes | Yes | Gone, elsewhere, or refused by a control. The index deletes it |
 | `try_again` | Yes | Yes | No verdict now, with a reason code. The index keeps it and asks again |
@@ -164,6 +164,27 @@ version, whatever characters the text holds. Change the rules only together with
 A label refusal is audited as it is on a read tool, with source `sync`,
 operation `index.batch_read` or `index.batch_check`, the resource path and the
 label id. No content reaches the audit log or the application log.
+
+## Library columns
+
+A firm's libraries often record the client, deal or subject of a file in a
+column, where the file's own text never names it. `INDEX_SYNC_TAG_COLUMNS`
+names those columns by internal name, separated by commas, at most 20. For
+each file read with text, the batch read then reads the file's list item with
+only those fields (`/listItem?$expand=fields($select=...)`) and returns their
+text in `columns`, in the order named: a text or choice value as it is, each
+of several choices, and a managed metadata term's label. Empty values, and
+values longer than 1,024 characters, which can't equal a tag's name, are left
+out, and at most 20 are returned. A file whose columns hold nothing returns
+none.
+
+The columns are read after every control has passed and the file's text has
+been read, so a file a control refuses has none of its columns read. Mail,
+checks, and files sent without text read none. Graph throttling or failing the
+read makes the file `try_again`; Graph refusing it (any other 4xx, a column
+the library doesn't have among them) sends the file without columns. A name
+that isn't an internal column name makes every file of a drive `try_again`
+(`policy_unavailable`), and the sync copy refuses to start on one.
 
 ## What it doesn't do
 

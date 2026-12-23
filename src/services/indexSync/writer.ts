@@ -340,6 +340,8 @@ export type WriteItem =
       itemDate: string;
       names: { title?: string; subject?: string; path?: string };
       chunks: Array<{ number: number; text: string }>;
+      /** Files only: the text of the library columns named for tags. Never on mail. */
+      columns?: string[];
     }
   | { change: 'without_text'; itemId: string; contentVersion: string; itemDate: string; reason: 'no_text' | 'too_large' | 'unreadable' }
   | { change: 'removed'; itemId: string };

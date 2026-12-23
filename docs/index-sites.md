@@ -27,7 +27,8 @@ page is mostly about keeping it narrow and noticing if it isn't.
 
 ## What it reaches
 
-- **The picked sites, read-only.** Files, the change feed and labels. Not any
+- **The picked sites, read-only.** Files, their list items' library columns
+  named for tags, the change feed and labels. Not any
   other site, not mail, not OneDrive, not the directory, not search. The sync
   copy's Graph client builds no request outside the picked site's own drives
   and sends nothing but reads. The one POST it allows is Graph's
