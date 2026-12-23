@@ -795,6 +795,88 @@ describe('restore safety', () => {
     expect(canonicalJson(await settings())).toBe(canonicalJson(target.snapshot.tables));
   });
 
+  // The storage client resends a request whose response was lost. When the
+  // first attempt committed, the resend is refused: 409 on an add, 412 on an
+  // update or delete (the first attempt changed the ETag), 404 on a delete.
+  const committedThenRefused = (op: string): Error =>
+    Object.assign(new Error(op === 'create' ? 'EntityAlreadyExists' : 'UpdateConditionNotSatisfied'), { statusCode: op === 'create' ? 409 : 412 });
+
+  it('counts a loosening write whose resend was refused as landed when a later loosening write conflicts', async () => {
+    const target = await snapshotThenLoosenThenTighten();
+    setNow(T0 + 6 * MIN);
+    await setOutboundPolicy(TENANT, { scope: 'tenant' }, { teamsMessages: 'block' }, 'admin');
+    const plan = await planRestore(target.snapshot, target.ref.name);
+    expect(plan.loosening).toBe(2);
+    const looseningTables = new Set(plan.changes.filter((c) => c.loosens).map((c) => c.table as string));
+    let first: string | null = null;
+    memoryTables.afterWrite = (table, op) => {
+      if (!looseningTables.has(table) || first) return;
+      first = table;
+      // Another writer changes the other loosening row before the restore gets to it.
+      for (const other of looseningTables) {
+        if (other === table) continue;
+        const rows = memoryTables.table(other);
+        for (const [k, row] of rows) rows.set(k, memoryTables.stamp(row));
+      }
+      throw committedThenRefused(op);
+    };
+    const err = await applyRestore(target.snapshot, { name: target.ref.name, actor: ACTOR, store, acknowledgeLoosening: true }).catch((e: unknown) => e);
+    memoryTables.afterWrite = null;
+    expect(err).toBeInstanceOf(RestoreInterrupted);
+    // The first loosening write landed and is counted; the second definitely did not.
+    expect(restoreProgressOf(err)).toEqual({ applied: 2, total: 3, looseningApplied: 1, looseningTotal: 2, uncertain: null });
+    const outboundGone = memoryTables.rows('OutboundPolicy').length === 0;
+    const draftOff = memoryTables.rows('EmailOutputModePolicy')[0]?.enforceDraft === false;
+    expect([outboundGone, draftOff].filter(Boolean)).toHaveLength(1);
+    const words = describeStoppedRestore(restoreProgressOf(err));
+    expect(words).toMatch(/1 of the 2 acknowledged change\(s\) that loosen access, so settings may now be looser than before it started/);
+    expect(words).not.toMatch(/no looser/);
+    await new Promise((r) => setImmediate(r));
+    expect(memoryTables.rows('auditLog').some((r) => r.operation === 'policy.settings.restore' && r.result === 'denied' && String(r.reason).includes('may now be looser'))).toBe(true);
+    // What was written gets a snapshot like any other change.
+    expect((await listSnapshotRefs(store)).some((r) => r.reason === 'change' && r.takenAt > target.ref.takenAt)).toBe(true);
+  });
+
+  it('finishes a restore whose loosening write committed and whose resend was refused', async () => {
+    const target = await snapshotThenLoosenThenTighten();
+    const plan = await planRestore(target.snapshot, target.ref.name);
+    const looseningTables = new Set(plan.changes.filter((c) => c.loosens).map((c) => c.table as string));
+    let fired = false;
+    memoryTables.afterWrite = (table, op) => {
+      if (!looseningTables.has(table) || fired) return;
+      fired = true;
+      throw committedThenRefused(op);
+    };
+    const result = await applyRestore(target.snapshot, { name: target.ref.name, actor: ACTOR, store, acknowledgeLoosening: true });
+    memoryTables.afterWrite = null;
+    expect(fired).toBe(true);
+    expect(result.applied).toBe(plan.changes.length);
+    expect(canonicalJson(await settings())).toBe(canonicalJson(target.snapshot.tables));
+  });
+
+  it('counts a refused loosening write as uncertain when the row cannot be read back', async () => {
+    const target = await snapshotThenLoosenThenTighten();
+    const plan = await planRestore(target.snapshot, target.ref.name);
+    const looseningTables = new Set(plan.changes.filter((c) => c.loosens).map((c) => c.table as string));
+    let refused: string | null = null;
+    memoryTables.afterWrite = (table, op) => {
+      if (!looseningTables.has(table) || refused) return;
+      refused = table;
+      throw committedThenRefused(op);
+    };
+    memoryTables.beforeGet = (table) => {
+      if (table === refused) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+    };
+    const err = await applyRestore(target.snapshot, { name: target.ref.name, actor: ACTOR, store, acknowledgeLoosening: true }).catch((e: unknown) => e);
+    memoryTables.afterWrite = null;
+    memoryTables.beforeGet = null;
+    expect(err).not.toBeInstanceOf(RestoreInterrupted);
+    const progress = restoreProgressOf(err);
+    expect(progress).toMatchObject({ looseningApplied: 0, uncertain: 'loosening' });
+    expect(describeStoppedRestore(progress)).toMatch(/may now be looser than before it started/);
+    expect((await listSnapshotRefs(store)).some((r) => r.reason === 'change' && r.takenAt > target.ref.takenAt)).toBe(true);
+  });
+
   it('says it is no looser when it stops before any loosening change', async () => {
     expect(describeStoppedRestore({ applied: 1, total: 2, looseningApplied: 0, looseningTotal: 1, uncertain: null })).toMatch(/before any change that loosens access, so settings are no looser/);
     expect(describeStoppedRestore({ applied: 1, total: 2, looseningApplied: 0, looseningTotal: 1, uncertain: 'tightening' })).toMatch(/so settings are no looser than before it started\. One more, which tightens access, .* may have landed/);
