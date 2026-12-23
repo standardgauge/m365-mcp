@@ -10,6 +10,7 @@ import {
   SNAPSHOT_TABLES,
   tablesDigest,
   toEntity,
+  toSnapshotRow,
 } from './settingsSnapshot.js';
 import type { SettingsSnapshot, SnapshotRow, SnapshotTable, SnapshotTables } from './settingsSnapshot.js';
 import { listSnapshotRefs } from './settingsSnapshotStore.js';
@@ -454,16 +455,33 @@ export class RestoreInterrupted extends Error {
 // Every write is conditional on the row being as the restore read it under
 // the lease: an update or delete carries the row's ETag, an add must find no
 // row. A failed condition means some other writer got in, so stop.
+//
+// A failed condition is not proof the write did not land, though. The storage
+// client retries a request whose response was lost, and when the first attempt
+// committed, the resend is the one refused: an add finds the row it just
+// wrote (409), an update or delete finds the ETag its first attempt changed
+// (412), a delete finds no row (404). So on a refusal the row is read back. If
+// it is already what the restore meant to write, the write landed and counts
+// as applied. If it cannot be read, the original error is thrown as it is, and
+// the caller counts the write as uncertain. Only a row that is readable and
+// not what the restore wrote is a definite conflict.
 async function applyChange(change: RestoreChange, etags: Map<string, string>): Promise<void> {
   const client = getTableClient(change.table);
   const etag = etags.get(rowEtagKey(change.table, change.partitionKey, change.rowKey));
   const where = `${change.table} ${change.partitionKey}/${change.rowKey}`;
-  const conflict = (err: unknown): never => {
+  const conflict = async (err: unknown): Promise<void> => {
     const status = (err as { statusCode?: number }).statusCode;
-    if (status === 409 || status === 412 || status === 404) {
-      throw new RestoreInterrupted(`${where} changed while the restore was running`);
+    if (status !== 409 && status !== 412 && status !== 404) throw err;
+    let now: SnapshotRow | null;
+    try {
+      now = toSnapshotRow(await client.getEntity(change.partitionKey, change.rowKey) as Record<string, unknown>);
+    } catch (readErr) {
+      if ((readErr as { statusCode?: number }).statusCode !== 404) throw err;
+      now = null;
     }
-    throw err;
+    const intended = change.restored;
+    if (now === null ? intended === null : intended !== null && canonicalJson(now.properties) === canonicalJson(intended.properties)) return;
+    throw new RestoreInterrupted(`${where} changed while the restore was running`);
   };
   if (change.restored) {
     const entity = toEntity(change.restored) as { partitionKey: string; rowKey: string };
@@ -564,9 +582,10 @@ async function applyUnderLease(
   const ordered = [...plan.changes.filter((c) => !c.loosens), ...plan.changes.filter((c) => c.loosens)];
   let applied = 0;
   let looseningApplied = 0;
-  // The change being written. Only a refusal the service answered with (a
-  // failed condition, RestoreInterrupted from applyChange) proves it did not
-  // commit; any other failure of its write leaves it uncertain.
+  // The change being written. Only RestoreInterrupted from applyChange (a
+  // failed condition, with the row read back and found not to be what the
+  // restore wrote) proves it did not commit; any other failure of its write
+  // leaves it uncertain.
   let inFlight: RestoreChange | null = null;
   let uncertain: RestoreProgress['uncertain'] = null;
   try {

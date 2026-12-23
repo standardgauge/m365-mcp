@@ -637,6 +637,14 @@ forward on its image alone.
 
 ### Fixed
 
+- A settings restore took a refusal from storage on one of its writes (409,
+  412 or 404) as proof the write had not landed. The storage client resends
+  a request whose response was lost, and when the first attempt committed the
+  resend is refused, so a loosening change could land while the console and
+  the restore command said settings were no looser than before, and no change
+  snapshot was taken. On a refusal the restore now reads the row back: a row
+  already as the restore meant to write it counts as written, and a row it
+  cannot read leaves the write uncertain.
 - `read_file` and `read_onedrive_file` decoded every file typed
   `application/vnd.ms-excel` as UTF-8, because Windows uses that type for CSV
   files. A real legacy `.xls` carries the same type and is binary, so its bytes

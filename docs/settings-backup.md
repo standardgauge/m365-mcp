@@ -319,8 +319,14 @@ refused unless `--force-tenant` is given.
   where it started**. A write whose response was lost, timed out or came back
   as a server error may have committed even though it reported failure, so
   the restore counts it as uncertain rather than as not applied; if it was a
-  loosening change, the restore says settings may be looser. Only a refusal
-  storage actually answered (a failed condition) counts as not written. The
+  loosening change, the restore says settings may be looser. A refusal from
+  storage (a failed condition: the row already exists, has a newer ETag, or
+  is gone) is not proof either: the storage client resends a request whose
+  response was lost, and when the first attempt committed, the resend is the
+  one refused. So on a refusal the restore reads the row back. A row already
+  as the restore meant to write it counts as written, and a row it cannot
+  read leaves the write uncertain. Only a row that is readable and not what
+  the restore wrote counts as not written. The
   console, the restore command and the audit row say which case it is: how
   many changes landed, how many of the acknowledged loosening changes among
   them, and whether one more may have landed. Run the restore again to finish it, or
