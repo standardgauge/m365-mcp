@@ -8,7 +8,7 @@
 # which failed CI and the deploy on a tracking fork and held the release.
 # The runtime image is pulled from MCR on every build already. Keep the tag and
 # digest identical to stage 2 and bump both together.
-FROM mcr.microsoft.com/azure-functions/node:4.1056.250-3-node22@sha256:c2063781244f31c893bab9c28f315fa9160e0946cbb275a2e9d69a813a0c6f76 AS builder
+FROM mcr.microsoft.com/azure-functions/node:4.1056.260-0-node22@sha256:0935c6156fa43bad8ffc6f29804cddf225af11b8cf8b373b4f48be56d6172c19 AS builder
 WORKDIR /build
 
 COPY package*.json ./
@@ -41,7 +41,7 @@ RUN npm run build:admin
 # 4.1055.300-3 carried 22.23.4, the October 2026 Node security release (read with
 # `node --version`). This one, 4.1055.300-8, is pinned for .NET 8.0.34: -3 and -4
 # ship 8.0.33, which fails the scan on three HIGH ASP.NET Core advisories.
-FROM mcr.microsoft.com/azure-functions/node:4.1056.250-3-node22@sha256:c2063781244f31c893bab9c28f315fa9160e0946cbb275a2e9d69a813a0c6f76
+FROM mcr.microsoft.com/azure-functions/node:4.1056.260-0-node22@sha256:0935c6156fa43bad8ffc6f29804cddf225af11b8cf8b373b4f48be56d6172c19
 
 # The Azure Functions host defaults to binding privileged port 80. A non-root
 # user (see USER below, F8 /) cannot bind ports < 1024, so point
