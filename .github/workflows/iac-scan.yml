@@ -18,10 +18,12 @@ on:
 permissions:
   contents: read
 
+# Where the jobs run: CI_RUNNER, as in ci.yml.
+
 jobs:
   checkov:
     name: Checkov (Bicep / ARM)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     # upload-sarif needs security-events: write, plus actions: read to read
     # the run's metadata. Nothing here comments on a PR.
     permissions:

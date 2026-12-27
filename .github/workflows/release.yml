@@ -22,6 +22,9 @@ name: Release artifacts
 # Enterprise Cloud). A private fork runs everything up to the SBOM and skips
 # the signing; its own deploys carry build provenance in the registry instead
 # (deploy.yml, `provenance: mode=max`).
+#
+# Where the jobs run: CI_RUNNER, as in ci.yml. The release path calls gh,
+# and only this repository publishes, with CI_RUNNER unset.
 on:
   release:
     types: [published]
@@ -39,7 +42,7 @@ permissions:
 jobs:
   build:
     name: SBOM and build provenance
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     # Up to 20 of these are the source check waiting for CI on a fresh merge.
     timeout-minutes: 45
     permissions:
@@ -194,7 +197,7 @@ jobs:
     name: Attach to the release
     needs: build
     if: github.event_name == 'release'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: write  # gh release upload
