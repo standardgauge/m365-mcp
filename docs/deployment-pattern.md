@@ -35,15 +35,18 @@ ways to make following upstream cheaper than forking it.
   and an optional functional smoke makes one real Graph read per service. With
   `AUTO_UPDATE` unset the instance is pinned, and only a manual dispatch
   deploys.
-- **The fork's CI can run on its own runners.** Every job in `ci.yml`,
+- **The fork's CI can run on its own runners.** Nearly every job in `ci.yml`,
   `iac-scan.yml` and `release.yml` reads its runner from the Actions variable
   `CI_RUNNER`, set on the fork or on its organization. A private fork's jobs
   on GitHub's machines spend its owner's metered minutes on every sync, so a
   fork whose owner has self-hosted Linux runners sets it to their label. Unset,
   the jobs run on `ubuntu-latest`, which is where upstream's own CI runs; a
   pull request from a fork runs there whatever the variable says. The runner
-  needs Docker, `curl`, `jq` and `python3`. `deploy.yml` still runs on
-  GitHub's machines: it needs the Azure CLI and `gh`.
+  needs Docker, `curl` and `jq`. CI's Test and Container Boot jobs stay on
+  `ubuntu-latest`, because the installer tests and the installer release gates
+  run `python3` and `pwsh` on the runner and a stock self-hosted runner image
+  ships neither. `deploy.yml` still runs on GitHub's machines: it needs the
+  Azure CLI and `gh`.
 - **The fork re-runs the suite upstream already passed.** A sync moves the
   fork's `main` to a commit that has already passed upstream's CI, and CI
   reads no variable or secret that differs per fork, so the fork's run proves

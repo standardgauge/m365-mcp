@@ -580,7 +580,9 @@ forward on its image alone.
 
 - CI, the IaC scan and the release build read their runner from the Actions
   variable `CI_RUNNER`, so a deployment fork can run them on its own runners
-  instead of spending metered minutes on every sync. Unset, nothing changes,
+  instead of spending metered minutes on every sync. CI's Test and Container
+  Boot jobs stay on `ubuntu-latest`: they need `python3` and `pwsh`. Unset,
+  nothing changes,
   and a pull request from a fork always runs on `ubuntu-latest`
   ([docs/deployment-pattern.md](docs/deployment-pattern.md#how-deployments-track-upstream-today)).
 - `read_message`, `get_attachments`, their REST routes, the

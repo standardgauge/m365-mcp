@@ -6,11 +6,14 @@ on:
   pull_request:
 
 # Where the jobs run. A deployment whose organization has its own runners sets
-# the Actions variable CI_RUNNER to their label, and every job here runs there.
+# the Actions variable CI_RUNNER to their label, and every job here but two runs there.
 # Unset, the jobs run on ubuntu-latest, which is where this repository's own CI
 # runs. A pull request from a fork always runs on ubuntu-latest, whatever the
 # variable says, so a stranger's code never reaches a deployment's runners.
-# A runner needs Docker, curl, jq and python3; actions/setup-node brings Node.
+# A runner needs Docker, curl and jq; actions/setup-node brings Node.
+# Test and Container Boot stay on ubuntu-latest: the installer tests and the
+# installer release gates run python3 and pwsh on the runner, and a stock
+# self-hosted runner image ships neither.
 
 # Read-only by default. A job that needs more asks for it itself (codeql).
 permissions:
@@ -234,7 +237,8 @@ jobs:
 
   test:
     name: Test
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    # ubuntu-latest, not CI_RUNNER: needs python3 and pwsh (header).
+    runs-on: ubuntu-latest
     continue-on-error: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -336,7 +340,8 @@ jobs:
   #      installers write holds no token.
   container-boot:
     name: Container Boot (PR)
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    # ubuntu-latest, not CI_RUNNER: needs python3 and pwsh (header).
+    runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
     timeout-minutes: 20
     permissions:
