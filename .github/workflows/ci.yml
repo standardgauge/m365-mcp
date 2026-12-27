@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+# Where the jobs run. A deployment whose organization has its own runners sets
+# the Actions variable CI_RUNNER to their label, and every job here runs there.
+# Unset, the jobs run on ubuntu-latest, which is where this repository's own CI
+# runs. A pull request from a fork always runs on ubuntu-latest, whatever the
+# variable says, so a stranger's code never reaches a deployment's runners.
+# A runner needs Docker, curl, jq and python3; actions/setup-node brings Node.
+
 # Read-only by default. A job that needs more asks for it itself (codeql).
 permissions:
   contents: read
@@ -12,7 +19,7 @@ permissions:
 jobs:
   lint-and-type-check:
     name: Lint & Type Check
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     continue-on-error: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,7 +56,7 @@ jobs:
 
   dependency-audit:
     name: Dependency Audit
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     continue-on-error: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,7 +74,7 @@ jobs:
 
   secrets-scan:
     name: Secrets Scan (TruffleHog)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     continue-on-error: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,7 +94,7 @@ jobs:
 
   identifier-scan:
     name: Identifier Scan
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     continue-on-error: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -106,7 +113,7 @@ jobs:
   # checksum, because a different release can evaluate differently.
   template-snapshots:
     name: Template Snapshots
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     continue-on-error: false
     env:
       BICEP_VERSION: v0.48.1
@@ -130,7 +137,7 @@ jobs:
   # repairing either (docs/releasing.md). release.yml runs it again with --tag.
   release-check:
     name: Changelog and Version
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     continue-on-error: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -149,7 +156,7 @@ jobs:
   # (the comment at the top of dco-check.sh has the exact conditions).
   dco:
     name: DCO Sign-off
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     continue-on-error: false
     if: github.event_name == 'pull_request'
     steps:
@@ -173,7 +180,7 @@ jobs:
   # it does.
   dependabot-policy:
     name: Dependabot Merge Policy
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     continue-on-error: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -186,7 +193,7 @@ jobs:
 
   codeql:
     name: CodeQL SAST
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     continue-on-error: false
     permissions:
       security-events: write
@@ -227,7 +234,7 @@ jobs:
 
   test:
     name: Test
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     continue-on-error: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -276,7 +283,7 @@ jobs:
   # is the pinned devDependency, the same command the script's header gives.
   two-replica:
     name: Two-Replica Check
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     continue-on-error: false
     timeout-minutes: 15
     steps:
@@ -329,7 +336,7 @@ jobs:
   #      installers write holds no token.
   container-boot:
     name: Container Boot (PR)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     if: github.event_name == 'pull_request'
     timeout-minutes: 20
     permissions:
@@ -584,7 +591,7 @@ jobs:
 
   container-scan:
     name: Container Scan (Trivy)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.CI_RUNNER || 'ubuntu-latest' }}
     continue-on-error: false
     # Vulnerability scan on push to main only; it is too slow for every PR.
     # PRs still build and boot the image in container-boot above.
