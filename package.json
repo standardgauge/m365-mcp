@@ -113,7 +113,7 @@
       "@azure/msal-node": "$@azure/msal-node"
     },
     "glob": "^14.0.7",
-    "minimatch": "^11.0.10",
+    "minimatch": "^11.0.31",
     "cross-spawn": "^7.1.2",
     "@opentelemetry/instrumentation-http": "^0.223.2"
   }
