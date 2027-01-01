@@ -5,14 +5,25 @@
 This is the development repository: every change lands here first and every
 deployment tracks it. Outside pull requests are welcome.
 
-Contributions arrive under the licence this project already uses. There is no
-contributor licence agreement to sign and nothing is assigned to anyone. The
-project is AGPL-3.0, your contribution is AGPL-3.0, and your copyright stays
-yours. That is possible because there is no proprietary edition of this server
-and no plan to relicense it, so no one needs rights beyond the AGPL to keep the
-project's options open.
+The project is AGPL-3.0, your contribution is published under AGPL-3.0, and
+your copyright stays yours. There is no separate agreement to sign.
 
-What stands in place of an agreement is a sign-off on each commit.
+### What you agree to
+
+Standard Gauge, LLC doesn't offer a commercial licence for this server today,
+but it is open to it and may offer one later, alongside the AGPL. That only
+works if it has permission to license every line that way. So by opening a pull
+request you:
+
+- contribute your change under AGPL-3.0, and
+- give Standard Gauge, LLC a perpetual, worldwide, non-exclusive, royalty-free,
+  irrevocable licence to use, modify and distribute your change, and to license
+  it to others under other terms, a commercial licence included.
+
+You can still use your own work however you like. If you can't agree to the
+second point, open an issue describing the change instead.
+
+Each commit also carries a sign-off.
 
 ### Sign your commits
 
@@ -96,5 +107,5 @@ evaluating exactly as configured.
 ## Licence
 
 This project is AGPL-3.0. By filing an issue you are not assigning anything; by
-opening a pull request you are contributing under that licence, and saying so
-with the sign-off above.
+opening a pull request you are contributing on the terms in
+[What you agree to](#what-you-agree-to).
