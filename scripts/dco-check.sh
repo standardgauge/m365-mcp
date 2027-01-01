@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # dco-check.sh: refuse a range whose commits are not signed off.
 #
-# Contributions to this repository arrive under the licence it already uses, so
-# there is no contributor licence agreement and nothing is assigned. What stands
-# in its place is a Developer Certificate of Origin sign-off on every commit,
-# which puts the origin of each line on the record. CONTRIBUTING.md has what a
-# contributor is certifying; https://developercertificate.org/ has the DCO text.
+# Every commit carries a Developer Certificate of Origin sign-off, which puts the
+# origin of each line on the record. CONTRIBUTING.md has what a contributor is
+# certifying and the terms a contribution arrives under;
+# https://developercertificate.org/ has the DCO text.
 #
 # The sign-off address must match the commit author: a trailer naming someone
 # else certifies nothing about the person who wrote the commit.

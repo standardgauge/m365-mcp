@@ -5,14 +5,34 @@
 This is the development repository: every change lands here first and every
 deployment tracks it. Outside pull requests are welcome.
 
-Contributions arrive under the licence this project already uses. There is no
-contributor licence agreement to sign and nothing is assigned to anyone. The
-project is AGPL-3.0, your contribution is AGPL-3.0, and your copyright stays
-yours. That is possible because there is no proprietary edition of this server
-and no plan to relicense it, so no one needs rights beyond the AGPL to keep the
-project's options open.
+The project is AGPL-3.0, your contribution is published under AGPL-3.0, and
+your copyright stays yours. There is no separate agreement to sign.
 
-What stands in place of an agreement is a sign-off on each commit.
+### What you agree to
+
+Standard Gauge, LLC doesn't offer a commercial licence for this server today,
+but it is open to it and may offer one later, alongside the AGPL. That only
+works if it has permission to license every line that way. So by opening a pull
+request you:
+
+- contribute your change under AGPL-3.0, and
+- give Standard Gauge, LLC a perpetual, worldwide, non-exclusive, royalty-free,
+  irrevocable licence to use, modify and distribute your change, and to license
+  it to others under other terms, a commercial licence included.
+
+You can still use your own work however you like. If you can't agree to the
+second point, open an issue describing the change instead.
+
+Opening the pull request also confirms that you can give both permissions for
+**everything in it**: your own work, anything your employer owns, and any
+commit or code written by someone else. A co-author's `Signed-off-by` doesn't
+cover this. The sign-off certifies the right to submit under the project's
+open-source licence, not the second permission. If part of the pull request is
+owned by someone you can't speak for, say so in the pull request. A maintainer
+gets that rights holder's written agreement to these terms, on the pull
+request, before merging, or the work comes out of the pull request.
+
+Each commit also carries a sign-off.
 
 ### Sign your commits
 
@@ -55,8 +75,10 @@ CI runs the same script on every pull request, as the `DCO Sign-off` job, over
 the commits between the pull request's base and head.
 
 **If your employer owns the code you write, the sign-off says you have their
-permission to send it.** Some employers restrict contributing to AGPL projects
-specifically. Find that out before you write the change rather than after.
+permission to send it, and opening the pull request says they agree to both
+permissions in [What you agree to](#what-you-agree-to).** Some employers
+restrict contributing to AGPL projects specifically, or won't grant the second
+permission. Find that out before you write the change rather than after.
 
 An unsigned commit is a mechanical problem with a mechanical fix: `git commit
 --amend -s` for the last one (a merge commit included), or rebase and sign the
@@ -96,5 +118,5 @@ evaluating exactly as configured.
 ## Licence
 
 This project is AGPL-3.0. By filing an issue you are not assigning anything; by
-opening a pull request you are contributing under that licence, and saying so
-with the sign-off above.
+opening a pull request you are contributing on the terms in
+[What you agree to](#what-you-agree-to).
