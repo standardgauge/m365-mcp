@@ -23,6 +23,15 @@ request you:
 You can still use your own work however you like. If you can't agree to the
 second point, open an issue describing the change instead.
 
+Opening the pull request also confirms that you can give both permissions for
+**everything in it**: your own work, anything your employer owns, and any
+commit or code written by someone else. A co-author's `Signed-off-by` doesn't
+cover this. The sign-off certifies the right to submit under the project's
+open-source licence, not the second permission. If part of the pull request is
+owned by someone you can't speak for, say so in the pull request. A maintainer
+gets that rights holder's written agreement to these terms, on the pull
+request, before merging, or the work comes out of the pull request.
+
 Each commit also carries a sign-off.
 
 ### Sign your commits
@@ -66,8 +75,10 @@ CI runs the same script on every pull request, as the `DCO Sign-off` job, over
 the commits between the pull request's base and head.
 
 **If your employer owns the code you write, the sign-off says you have their
-permission to send it.** Some employers restrict contributing to AGPL projects
-specifically. Find that out before you write the change rather than after.
+permission to send it, and opening the pull request says they agree to both
+permissions in [What you agree to](#what-you-agree-to).** Some employers
+restrict contributing to AGPL projects specifically, or won't grant the second
+permission. Find that out before you write the change rather than after.
 
 An unsigned commit is a mechanical problem with a mechanical fix: `git commit
 --amend -s` for the last one (a merge commit included), or rebase and sign the
